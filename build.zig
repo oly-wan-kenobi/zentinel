@@ -70,10 +70,13 @@ fn addIntegrationTest(
 ) void {
     const opts = b.addOptions();
     opts.addOptionPath("zentinel_exe", exe.getEmittedBin());
-    opts.addOption([]const u8, "fixture_dir", b.pathFromRoot("test/fixtures/integration/sample"));
-    // The emitted-binary path is relative to the build root; pass the absolute
-    // root so the test can resolve it regardless of the spawned child's cwd.
-    opts.addOption([]const u8, "root_dir", b.pathFromRoot("."));
+    // The fixture directory is a tracked input: editing a fixture file re-runs
+    // the integration test instead of serving a stale cached result.
+    opts.addOptionPathDirectory("fixture_dir", b.path("test/fixtures/integration/sample"));
+    // The emitted-binary path may be relative to the build root; pass the root
+    // so the test can resolve it regardless of the spawned child's cwd. Only the
+    // path string is needed (the root's contents are not an input).
+    opts.addOptionPathUntracked("root_dir", b.path("."));
 
     const integration_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -123,15 +126,25 @@ fn addDiscoveredTests(
     // test -- `catch return` turned a wrong build root or partial checkout into a
     // green `zig build test` that ran zero discovered tests. Consistent with the
     // walk-failure panics below.
-    var test_dir = b.build_root.handle.openDir(io, "test", .{ .iterate = true }) catch
+    var test_dir = b.root.openDir(io, "test", .{ .iterate = true }) catch
         @panic("test/ directory not found or unreadable -- zig build test cannot discover unit tests");
     defer test_dir.close(io);
+
+    // The configure phase is cached since Zig 0.17. Discovery reads directory
+    // listings, so declare every walked directory as a configure input; adding,
+    // removing, or renaming a test file anywhere under test/ then re-runs this
+    // discovery instead of reusing a stale test list.
+    b.dependOnDirectoryContents(b.path("test"));
 
     var paths_buf: [512][]const u8 = undefined;
     var count: usize = 0;
     var walker = test_dir.walk(b.allocator) catch @panic("failed to walk test/");
     defer walker.deinit();
     while (walker.next(io) catch @panic("failed to walk test/")) |entry| {
+        if (entry.kind == .directory) {
+            b.dependOnDirectoryContents(b.path(b.fmt("test/{s}", .{entry.path})));
+            continue;
+        }
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
         // The real-binary integration test is wired explicitly (addIntegrationTest)

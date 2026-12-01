@@ -14,7 +14,7 @@ exclude = [".zig-cache/**", "zig-out/**", "test/**"]
 # Zig toolchain policy.
 [zig]
 # Only accepted Zig policy version for this zentinel release.
-version = "0.16.0"
+version = "0.17.1"
 # Optimization/safety modes to run: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall.
 modes = ["Debug"]
 

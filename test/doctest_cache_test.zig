@@ -17,7 +17,7 @@ const base_inputs = cache.DoctestKeyInputs{
     .line_end = 10,
     .block_content_hash = "1111",
     .expectation_hash = "2222",
-    .zig_version = "0.16.0",
+    .zig_version = "0.17.1",
     .command_kind = "cli",
     .config_hash = "sha256:cfg",
 };
@@ -78,7 +78,7 @@ test "cached results cannot be reused across Zig or doctest engine versions" {
     const a = arena.allocator();
     const base = try cache.computeDoctestKey(a, base_inputs);
     var zig_bump = base_inputs;
-    zig_bump.zig_version = "0.16.1";
+    zig_bump.zig_version = "0.17.2";
     var engine_bump = base_inputs;
     engine_bump.engine_version = "0.2.0";
     try expect(!std.mem.eql(u8, base, try cache.computeDoctestKey(a, zig_bump)));
@@ -91,7 +91,7 @@ test "doctest cache metadata snapshot" {
     const a = arena.allocator();
     const path = "test/fixtures/doctest/extraction/cases.md";
     const src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, std.Io.Limit.limited(1 << 20));
-    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.16.0", .config_hash = "sha256:deadbeef" });
+    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.17.1", .config_hash = "sha256:deadbeef" });
     const json = try cache.doctestMetadataToJson(a, md);
     try expectEqualStrings(metadata_snapshot, json);
 }
@@ -102,7 +102,7 @@ test "doctest cache is metadata-only and does not change extracted cases" {
     const a = arena.allocator();
     const path = "test/fixtures/doctest/extraction/cases.md";
     const src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, std.Io.Limit.limited(1 << 20));
-    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.16.0", .config_hash = "sha256:deadbeef" });
+    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.17.1", .config_hash = "sha256:deadbeef" });
     // Conservative: keys are computed but reuse is disabled, so no cache hit can
     // ever change a doctest report.
     try expectEqual(report.CacheMode.metadata_only, md.mode);
@@ -125,7 +125,7 @@ test "the doctest block index is built once per document, not once per case" {
     // whole document so each case's block lookup is an O(1) map get rather than a
     // fresh O(B) scan per expectation ref (the old O(C*(1+R)*B) behavior).
     dcache.block_index_builds = 0;
-    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.16.0", .config_hash = "sha256:deadbeef" });
+    const md = try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.17.1", .config_hash = "sha256:deadbeef" });
     try expect(md.case_keys.len == 4);
     try expectEqual(@as(usize, 1), dcache.block_index_builds);
 }
@@ -136,8 +136,8 @@ test "property: cache metadata is deterministic across repeated builds" {
     const a = arena.allocator();
     const path = "test/fixtures/doctest/extraction/cases.md";
     const src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, std.Io.Limit.limited(1 << 20));
-    const j1 = try cache.doctestMetadataToJson(a, try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.16.0", .config_hash = "sha256:deadbeef" }));
-    const j2 = try cache.doctestMetadataToJson(a, try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.16.0", .config_hash = "sha256:deadbeef" }));
+    const j1 = try cache.doctestMetadataToJson(a, try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.17.1", .config_hash = "sha256:deadbeef" }));
+    const j2 = try cache.doctestMetadataToJson(a, try dcache.buildMetadataFromSource(a, path, src, .{ .zig_version = "0.17.1", .config_hash = "sha256:deadbeef" }));
     try expectEqualStrings(j1, j2);
 }
 

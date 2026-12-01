@@ -5,7 +5,7 @@
     "status": "completed",
     "error": null,
     "zentinel_version": "0.0.0",
-    "zig_version": "0.16.0",
+    "zig_version": "0.17.1",
     "command": "zentinel run --config test/fixtures/dogfood/production/config.toml --report json",
     "config_hash": "sha256:dogfoodprod0001",
     "project_root": "<project>",

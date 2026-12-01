@@ -9,7 +9,7 @@
 const std = @import("std");
 
 /// The one compiled-in supported Zig version for this zentinel release.
-pub const supported_version = "0.16.0";
+pub const supported_version = "0.17.1";
 
 /// Result of attempting to discover the local Zig version. Produced by the
 /// adapter; consumed by the pure classification below.
@@ -45,7 +45,7 @@ pub const Version = struct {
     minor: u16,
     patch: u16,
     /// True when the string carries a pre-release or build suffix (`-`/`+`),
-    /// e.g. a nightly `0.16.0-dev.*`. Such builds are never the pinned release.
+    /// e.g. a nightly `0.17.1-dev.*`. Such builds are never the pinned release.
     pre: bool,
 };
 
@@ -69,12 +69,22 @@ pub fn parseVersion(s: []const u8) ?Version {
     return .{ .major = major, .minor = minor, .patch = patch, .pre = pre };
 }
 
+/// `supported_version` parsed at compile time, so the numeric comparison below
+/// can never drift from the pinned string (a pin bump is a one-line change).
+const pinned: Version = blk: {
+    const v = parseVersion(supported_version) orelse
+        @compileError("supported_version is not MAJOR.MINOR.PATCH: " ++ supported_version);
+    if (v.pre) @compileError("supported_version must be a release, not a pre-release: " ++ supported_version);
+    break :blk v;
+};
+
 /// The single source of truth for "is this exactly the pinned supported release":
-/// `0.16.0` with no pre-release/build suffix. Operates on an already-parsed
-/// `Version` so `classify` (which parses to detect `malformed` first) does not
-/// parse twice.
+/// `supported_version` with no pre-release/build suffix. Operates on an
+/// already-parsed `Version` so `classify` (which parses to detect `malformed`
+/// first) does not parse twice.
 fn versionIsSupported(parsed: Version) bool {
-    return parsed.major == 0 and parsed.minor == 16 and parsed.patch == 0 and !parsed.pre;
+    return parsed.major == pinned.major and parsed.minor == pinned.minor and
+        parsed.patch == pinned.patch and !parsed.pre;
 }
 
 /// Whether a discovered version string is exactly the pinned supported release.
@@ -131,7 +141,8 @@ pub fn statusLine(arena: std.mem.Allocator, discovery: Discovery) std.mem.Alloca
 }
 
 /// Return the discovered version only when it is the pinned supported Zig. This
-/// prevents execution reports from synthesizing `0.16.0` when Zig is missing.
+/// prevents execution reports from synthesizing the pinned version when Zig is
+/// missing.
 pub fn supportedLabel(discovery: Discovery) ?[]const u8 {
     return switch (discovery) {
         // Already inside the matched `.version` arm: check `v` directly via the

@@ -93,7 +93,7 @@ fn observation() rc.Observation {
         .started_at = "1970-01-01T00:00:00Z",
         .project_root = "<project>",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .config_hash = "sha256:0000000000000000",
         .duration_ms = 0,
     };

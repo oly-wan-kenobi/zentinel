@@ -119,7 +119,7 @@ fn boundedExcerpt(arena: std.mem.Allocator, scratch: std.mem.Allocator, text: []
 }
 
 /// Markers that distinguish a Zig compile failure from a post-compile test
-/// failure in pinned Zig 0.16 `zig test`/`zig build test` output
+/// failure in pinned Zig 0.17.1 `zig test`/`zig build test` output
 /// (docs/REPORT_FORMAT.md, I-010). A compile failure emits compiler diagnostics of
 /// the form `<path>:<line>:<col>: error: ...` and never runs the test binary, so
 /// neither test-runner completion summary below is present.

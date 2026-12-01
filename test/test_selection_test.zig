@@ -191,7 +191,7 @@ fn mutantRunSpecsFn(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, comma
 }
 
 fn runObservation() rc.Observation {
-    return .{ .run_id = "run_sel", .started_at = "1970-01-01T00:00:00Z", .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .config_hash = "sha256:0", .duration_ms = 0 };
+    return .{ .run_id = "run_sel", .started_at = "1970-01-01T00:00:00Z", .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .config_hash = "sha256:0", .duration_ms = 0 };
 }
 
 test "run integrates same-file selection with a passing preflight" {

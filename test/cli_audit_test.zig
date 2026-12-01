@@ -63,7 +63,7 @@ test "runIdWithNonce is pure: same inputs match, different nonces differ" {
 }
 
 test "runIdWithNonce clamps a negative timestamp to zero" {
-    const nonce = [_]u8{0} ** 8;
+    const nonce: [8]u8 = @splat(0);
     const id = try zentinel.runIdWithNonce(std.testing.allocator, "run", -1, nonce);
     defer std.testing.allocator.free(id);
     try std.testing.expectEqualStrings("run_0_0000000000000000", id);

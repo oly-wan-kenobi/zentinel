@@ -54,7 +54,7 @@ test "version prints the pinned policy label without invoking zig" {
         "zentinel " ++ zentinel.version ++ "\nzig " ++ zentinel.supported_zig_version ++ "\n",
         zentinel.version_text,
     );
-    try std.testing.expectEqualStrings("0.16.0", zentinel.supported_zig_version);
+    try std.testing.expectEqualStrings("0.17.1", zentinel.supported_zig_version);
 }
 
 test "init refuses to overwrite an existing config without --force" {

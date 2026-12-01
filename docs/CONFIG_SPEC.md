@@ -60,7 +60,7 @@ exclude = [".zig-cache/**", "zig-out/**", "test/**"]
 # Zig toolchain policy.
 [zig]
 # Only accepted Zig policy version for this zentinel release.
-version = "0.16.0"
+version = "0.17.1"
 # Optimization/safety modes to run: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall.
 modes = ["Debug"]
 
@@ -168,7 +168,7 @@ The default exclude list is exact for v1. Agents must not silently add or remove
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `version` | string | `0.16.0` | Only accepted policy value for this zentinel version. |
+| `version` | string | `0.17.1` | Only accepted policy value for this zentinel version. |
 | `modes` | list(enum) | `["Debug"]` | Zig optimization/safety modes to execute. |
 
 Allowed modes:

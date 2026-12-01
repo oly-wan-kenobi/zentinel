@@ -6,6 +6,7 @@
 // effects beyond the caller-provided arena.
 const std = @import("std");
 const toml = @import("config_toml.zig");
+const zig_policy = @import("zig_version.zig");
 
 pub const Code = enum {
     parse_error,
@@ -353,9 +354,9 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     }
 
     // [zig]
-    const zig_version = try look.getString("zig", "version", "0.16.0", diag);
-    if (!std.mem.eql(u8, zig_version, "0.16.0")) {
-        return fail(diag, .invalid_value, "zig", "version", "only Zig 0.16.0 is supported");
+    const zig_version = try look.getString("zig", "version", zig_policy.supported_version, diag);
+    if (!std.mem.eql(u8, zig_version, zig_policy.supported_version)) {
+        return fail(diag, .invalid_value, "zig", "version", "only Zig " ++ zig_policy.supported_version ++ " is supported");
     }
     const zig_modes = try look.getArray("zig", "modes", &.{"Debug"}, diag);
     // Multiple modes are accepted now that the safety-mode matrix exists (task

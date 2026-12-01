@@ -165,7 +165,7 @@ test "baseline command evidence matches the documented snapshot shape" {
 
 // --- Compile error vs test failure classification (audit F-2) -----
 //
-// On pinned Zig 0.16 a `zig test`/`zig build` invocation that fails to compile
+// On pinned Zig 0.17.1 a `zig test`/`zig build` invocation that fails to compile
 // emits compiler diagnostics (`<path>:<line>:<col>: error: ...`) and never runs
 // the test binary, so the test-runner completion summary
 // (`N passed; M skipped; K failed.`) is absent. A post-compile assertion failure
@@ -225,7 +225,8 @@ test "a bare non-zero exit with no compile diagnostic stays test_failure" {
 // --- `zig build test` summary form ------------------------------------
 //
 // The default configured command is `zig build test`, which uses the `--listen=-`
-// build protocol. Ground-truth capture on pinned Zig 0.16: the per-binary
+// build protocol. Ground truth (captured on Zig 0.16, re-verified unchanged on the
+// pinned Zig 0.17.1): the per-binary
 // `N passed; M skipped; K failed.` summary is NEVER forwarded under `zig build`;
 // instead the aggregated `Build Summary: .../.. tests passed (K failed|crashed)`
 // line carries the result. A runtime test failure can also legitimately print a
@@ -235,7 +236,7 @@ test "a bare non-zero exit with no compile diagnostic stays test_failure" {
 
 // Faithful excerpt of real `zig build test` stderr for a RUNTIME assertion
 // failure whose asserted text contains `path:line:col: error:` (captured Zig
-// 0.16, --listen=-): no `passed;`, a `: error: ` token, a `tests passed` clause.
+// 0.16, format re-verified on 0.17.1, --listen=-): no `passed;`, a `: error: ` token, a `tests passed` clause.
 const zig_build_test_runtime_failure_with_diagnostic =
     \\test
     \\+- run test 0 pass, 1 fail (1 total)
@@ -249,7 +250,7 @@ const zig_build_test_runtime_failure_with_diagnostic =
 ;
 
 // Faithful excerpt of real `zig build test` stderr for a runtime PANIC/crash
-// (captured Zig 0.16): the `tests passed` clause reports `1 crashed`. The test
+// (captured Zig 0.16, re-verified on 0.17.1): the `tests passed` clause reports `1 crashed`. The test
 // also printed a compiler-shaped `: error: ` line before panicking, so this
 // exercises the same override path -- the crash is still a KILL, not a compile.
 const zig_build_test_runtime_crash =
@@ -261,7 +262,7 @@ const zig_build_test_runtime_crash =
 ;
 
 // Faithful excerpt of real `zig build test` stderr for a COMPILE failure
-// (captured Zig 0.16): a `: error: ` diagnostic and a Build Summary with NO
+// (captured Zig 0.16, re-verified on 0.17.1): a `: error: ` diagnostic and a Build Summary with NO
 // `tests passed` clause, because no test binary ran.
 const zig_build_test_compile_failure =
     \\test

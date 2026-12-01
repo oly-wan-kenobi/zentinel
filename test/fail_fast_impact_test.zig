@@ -148,7 +148,7 @@ fn mutantRunner(env: *Env) rc.MutantRunner {
     return .{ .ctx = env, .runFn = mutantRunFn };
 }
 fn observation() rc.Observation {
-    return .{ .run_id = "run_failfast00000000000", .started_at = "1970-01-01T00:00:00Z", .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .config_hash = "sha256:0000000000000000", .duration_ms = 0 };
+    return .{ .run_id = "run_failfast00000000000", .started_at = "1970-01-01T00:00:00Z", .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .config_hash = "sha256:0000000000000000", .duration_ms = 0 };
 }
 
 test "a fail-fast-shortened mutant records skipped commands with a documented reason" {

@@ -193,7 +193,7 @@ Rules:
 
 - durable `id` is derived by the deterministic `m_...` algorithm in `docs/ARCHITECTURE.md` (`m_ + first_26_chars(lowercase_unpadded_crockford_base32(sha256(canonical_mutant_bytes)))` over the fixed field order `zentinel.mutant.v1`, `backend_version`, `project_relative_file`, `operator`, `span_start`, `span_end`, `original`, `replacement`); implementations must not invent a different hash, encoding, or field order
 - `display_id` is assigned after canonical sorting for report rendering and is stable only within that report
-- `backend_version` is the deterministic backend contract string used for identity and cache keys, for example `ast.v1.zig-0.16.0`
+- `backend_version` is the deterministic backend contract string used for identity and cache keys, for example `ast.v1.zig-0.17.1`
 - `backend_version` remains internal and is not emitted in report v1 or AI context v1
 - `backend_stability` is `stable` or `experimental`; `operator_stability` is `stable`, `preview`, or `experimental`
 - `replacement` is exact source text for AST-backed mutants

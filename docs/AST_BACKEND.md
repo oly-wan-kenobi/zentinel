@@ -13,7 +13,7 @@ The AST backend parses Zig source, identifies syntactic mutation candidates, map
 | Default status | Enabled by default once Phase 1 is complete. |
 | Report stability | Stable fields and operator names. |
 | Source mapping | Required for every mutant. |
-| Zig version coupling | Coupled to pinned Zig `0.16.0` syntax only. |
+| Zig version coupling | Coupled to pinned Zig `0.17.1` syntax only. |
 | Failure mode | Clear diagnostic; no silent candidate loss. |
 
 ## Architecture
@@ -38,11 +38,21 @@ The backend must keep parsing and mutation generation separate:
 
 ## Parser API Surface
 
-The parser layer is built on Zig's standard-library parser (`std.zig.Ast`) for the pinned Zig `0.16.0`, not a hand-rolled parser. Because `std.zig.Ast` node tags and accessors change across Zig releases, the exact API surface is a pinned contract, not an assumption:
+The parser layer is built on Zig's standard-library parser (`std.zig.Ast`) for the pinned Zig `0.17.1`, not a hand-rolled parser. Because `std.zig.Ast` node tags and accessors change across Zig releases, the exact API surface is a pinned contract, not an assumption:
 
-- The `std.zig.Ast` API surface is verified against an installed Zig `0.16.0`, recording the exact entry points used: the parse function, the node tag enumeration, token/source-location accessors, and any node-data accessors needed for span extraction.
+- The `std.zig.Ast` API surface is verified against an installed Zig `0.17.1`, recording the exact entry points used: the parse function, the node tag enumeration, token/source-location accessors, and any node-data accessors needed for span extraction.
 - The parser adapter wraps these entry points behind zentinel's own interface so a future Zig pin change is isolated to one module.
 - If the pinned `std.zig.Ast` API is unavailable or does not provide what a recognizer needs, the work stops and the limitation is recorded explicitly instead of guessing or silently degrading source mapping.
+
+Recorded surface (verified against an installed Zig `0.17.1`):
+
+| Entry point | Use |
+| --- | --- |
+| `std.zig.Ast.parse(gpa, source: [:0]const u8, .{ .mode = .zig })` | Parse. Zig 0.17 replaced the bare `Mode` argument with `ParseOptions{ .recover = true, .mode }`; zentinel keeps the default `recover = true`, which matches 0.16 diagnostics. |
+| `Ast.deinit`, `Ast.source`, `Ast.errors`, `Ast.errorOffset`, `@tagName(Error.tag)` | Diagnostics and ownership. |
+| `Ast.nodes.items(.tag)`, `nodeMainToken`, `nodeData` | Node traversal. A loop counter becomes a `Node.Index` through `@fromBackingInt` (0.17's replacement for `@enumFromInt`). |
+| `Ast.tokens.items(.tag)`, `tokenStart`, `tokenSlice`, `firstToken`, `lastToken` | Token and span extraction. |
+| `fullContainerField`, `grouped_expression` `node_and_token` data | Operator-specific recognizers (tuple-field types, null-operand unwrapping). |
 
 ## Source Mapping Strategy
 
@@ -80,7 +90,7 @@ emits:
 
 | Risk | Mitigation |
 | --- | --- |
-| Zig grammar changes | Pinned Zig `0.16.0` policy and version gate. |
+| Zig grammar changes | Pinned Zig `0.17.1` policy and version gate. |
 | Precedence changes | Renderer tests for each operator. |
 | Same-file tests mutated accidentally | AST traversal excludes `test` bodies by default. |
 | Formatting churn | Minimal token replacement only. |

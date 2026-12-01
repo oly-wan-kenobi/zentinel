@@ -146,8 +146,8 @@ test "regex engine fails closed on pathological backtracking instead of hanging"
     // (fail closed = no match) rather than spin. A correct, cheap match on the
     // same shape still succeeds.
     const pattern = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
-    const haystack = "a" ** 200; // no trailing 'b' -> never matches
-    try expect(!try matcher.match(a, .regex, pattern, haystack));
+    const haystack: [200]u8 = @splat('a'); // no trailing 'b' -> never matches
+    try expect(!try matcher.match(a, .regex, pattern, &haystack));
     try expect(try matcher.match(a, .regex, "a*b", "aaab"));
 }
 

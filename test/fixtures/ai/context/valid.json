@@ -11,7 +11,7 @@
   "project": {
     "name": "demo",
     "root_label": "<project>",
-    "zig_version": "0.16.0",
+    "zig_version": "0.17.1",
     "zentinel_version": "0.0.0"
   },
   "mutant": {

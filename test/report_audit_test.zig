@@ -26,7 +26,7 @@ fn run(status: report.RunStatus, err: ?report.RunError) report.Run {
         .status = status,
         .@"error" = err,
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .command = "zentinel run",
         .config_hash = "sha256:0000",
         .project_root = "<project>",

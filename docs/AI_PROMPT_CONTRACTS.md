@@ -66,7 +66,7 @@ Each mapping is snapshotted with the stub provider; the survivor mapping is grou
     "project": {
       "name": "example",
       "root_label": "<project>",
-      "zig_version": "0.16.0",
+      "zig_version": "0.17.1",
       "zentinel_version": "0.1.0"
     },
     "mutant": {

@@ -30,7 +30,7 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       # docs/ZIG_VERSION_POLICY.md: CI prints the resolved Zig version so an
       # unsupported toolchain is visible up front, before the build/test stages.

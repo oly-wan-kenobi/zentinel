@@ -65,7 +65,7 @@ const MockExec = struct {
                 return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = s, .stderr = "" };
             }
         }.r;
-        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel 0.0.0\nzig 0.16.0\n");
+        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel 0.0.0\nzig 0.17.1\n");
         if (argv.len >= 2 and std.mem.eql(u8, argv[1], "--help")) return out("zentinel - mutation testing\nUsage: zentinel <command>\n");
         return out("");
     }
@@ -90,7 +90,7 @@ fn obs() dc.Observation {
         .run_id = "doctest_run_test",
         .started_at = "2026-05-31T00:00:00Z",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .project_root = ".",
         .command = "zentinel doctest",
     };

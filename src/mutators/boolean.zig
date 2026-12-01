@@ -46,7 +46,7 @@ fn containerFieldNameNodes(
     const tags = tree.nodes.items(.tag);
     for (tags, 0..) |tag, i| switch (tag) {
         .container_field, .container_field_init, .container_field_align => {
-            const cf = tree.fullContainerField(@enumFromInt(@as(u32, @intCast(i)))) orelse continue;
+            const cf = tree.fullContainerField(@fromBackingInt(@intCast(i))) orelse continue;
             if (cf.ast.tuple_like) {
                 if (cf.ast.type_expr.unwrap()) |te| try list.append(alloc, te);
             }
@@ -74,7 +74,7 @@ pub fn collect(
     const li = try source_map.LineIndex.init(collector.allocator, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
         if (tag != .identifier) continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tok = parsed.tree.nodeMainToken(node);
         const text = parsed.tree.tokenSlice(tok);
         const replacement = replacementFor(text) orelse continue;

@@ -130,7 +130,7 @@ fn spanMutant(source_len: u64, byte_start: u64, byte_end: u64, original: []const
     return .{
         .id = "m_exec_audit",
         .backend = .ast,
-        .backend_version = "0.16.0",
+        .backend_version = "0.17.1",
         .backend_stability = .stable,
         .operator = "test_op",
         .operator_stability = .stable,

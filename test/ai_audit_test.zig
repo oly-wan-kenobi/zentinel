@@ -22,7 +22,7 @@ fn auditSettings() command.Settings {
         .remote_allowed = false,
         .redact_patterns = &command.default_redact_patterns,
         .project_name = "example",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .zentinel_version = "0.0.0",
     };
 }

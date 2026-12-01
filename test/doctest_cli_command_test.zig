@@ -20,7 +20,7 @@ const MockExec = struct {
                 return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = s, .stderr = "" };
             }
         }.r;
-        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel 0.0.0\nzig 0.16.0\n");
+        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel 0.0.0\nzig 0.17.1\n");
         if (argv.len >= 2 and std.mem.eql(u8, argv[1], "--help")) return out("zentinel - Zig-native mutation testing\nUsage: zentinel <command>\n");
         return out("");
     }
@@ -38,7 +38,7 @@ const RealVersionExec = struct {
                 return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = s, .stderr = "" };
             }
         }.r;
-        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel " ++ zentinel.version ++ "\nzig 0.16.0\n");
+        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "version")) return out("zentinel " ++ zentinel.version ++ "\nzig 0.17.1\n");
         return out("");
     }
 };
@@ -69,7 +69,7 @@ fn obs(command: []const u8) dc.Observation {
         .run_id = "doctest_run_test",
         .started_at = "2026-05-31T00:00:00Z",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .project_root = ".",
         .command = command,
     };
@@ -144,7 +144,7 @@ test "invalid CLI doctest reports an invalid case with a stable diagnostic code"
 
 test "internal_error doctest report requires a run.error object" {
     const ok_report = dreport.Report{
-        .run = .{ .id = "doctest_run_x", .status = .completed, .@"error" = null, .zentinel_version = "0.0.0", .zig_version = "0.16.0", .command = "zentinel doctest", .project_root = ".", .started_at = "<t>", .duration_ms = 0 },
+        .run = .{ .id = "doctest_run_x", .status = .completed, .@"error" = null, .zentinel_version = "0.0.0", .zig_version = "0.17.1", .command = "zentinel doctest", .project_root = ".", .started_at = "<t>", .duration_ms = 0 },
         .summary = .{},
         .cases = &.{},
     };
@@ -183,7 +183,7 @@ fn oneCaseReport(status: dreport.Status) dreport.Report {
         .advisory = .{},
     }};
     return .{
-        .run = .{ .id = "doctest_run_x", .status = .completed, .@"error" = null, .zentinel_version = "0.0.0", .zig_version = "0.16.0", .command = "zentinel doctest", .project_root = ".", .started_at = "<t>", .duration_ms = 0 },
+        .run = .{ .id = "doctest_run_x", .status = .completed, .@"error" = null, .zentinel_version = "0.0.0", .zig_version = "0.17.1", .command = "zentinel doctest", .project_root = ".", .started_at = "<t>", .duration_ms = 0 },
         .summary = dreport.summarize(cases),
         .cases = cases,
     };
@@ -284,8 +284,8 @@ test "property: repeated runs are equivalent except normalized observation metad
     defer arena.deinit();
     const a = arena.allocator();
     const src = try readFixture(a, "test/fixtures/doctest/cli/pass.md");
-    const r1 = try dc.run(a, .{ .file = "x" }, "test/fixtures/doctest/cli/pass.md", src, .{ .run_id = "doctest_run_aaa", .started_at = "2026-01-01T00:00:00Z", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .project_root = ".", .command = "zentinel doctest" }, deps());
-    const r2 = try dc.run(a, .{ .file = "x" }, "test/fixtures/doctest/cli/pass.md", src, .{ .run_id = "doctest_run_bbb", .started_at = "2026-12-31T23:59:59Z", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .project_root = ".", .command = "zentinel doctest" }, deps());
+    const r1 = try dc.run(a, .{ .file = "x" }, "test/fixtures/doctest/cli/pass.md", src, .{ .run_id = "doctest_run_aaa", .started_at = "2026-01-01T00:00:00Z", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .project_root = ".", .command = "zentinel doctest" }, deps());
+    const r2 = try dc.run(a, .{ .file = "x" }, "test/fixtures/doctest/cli/pass.md", src, .{ .run_id = "doctest_run_bbb", .started_at = "2026-12-31T23:59:59Z", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .project_root = ".", .command = "zentinel doctest" }, deps());
     const j1 = try dreport.normalizeForComparison(a, try dreport.toJson(a, r1.report));
     const j2 = try dreport.normalizeForComparison(a, try dreport.toJson(a, r2.report));
     try expectEqualStrings(j1, j2);

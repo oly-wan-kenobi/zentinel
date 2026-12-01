@@ -2,9 +2,9 @@
   "total": 2,
   "mutants": [
     {
-      "id": "m_pr1jnebyah9ecqy9287pmh346q",
+      "id": "m_m8ys2v5mhmnyt97h4trqqv1162",
       "backend": "ast",
-      "backend_version": "ast.v1.zig-0.16.0",
+      "backend_version": "ast.v1.zig-0.17.1",
       "backend_stability": "stable",
       "operator": "arithmetic_add_sub",
       "operator_stability": "stable",
@@ -23,9 +23,9 @@
       "equivalent_risks": []
     },
     {
-      "id": "m_7tk74ym55f6xw5m342bxvnyhe2",
+      "id": "m_6fks34adwn9tnaep40ymvhygmf",
       "backend": "ast",
-      "backend_version": "ast.v1.zig-0.16.0",
+      "backend_version": "ast.v1.zig-0.17.1",
       "backend_stability": "stable",
       "operator": "arithmetic_mul_div",
       "operator_stability": "stable",

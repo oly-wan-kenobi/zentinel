@@ -5,7 +5,7 @@
     "status": "completed",
     "error": null,
     "zentinel_version": "0.0.0",
-    "zig_version": "0.16.0",
+    "zig_version": "0.17.1",
     "command": "zentinel doctest --mutate",
     "project_root": "<project>",
     "started_at": "1970-01-01T00:00:00Z",
@@ -33,7 +33,7 @@
   },
   "cases": [
     {
-      "id": "dm_162nqd3by3svf1za4wftnkzy2w",
+      "id": "dm_fxahstd57txednd1gg7rs6b6fa",
       "file": "docs/survived.md",
       "line_start": 5,
       "line_end": 15,
@@ -52,8 +52,8 @@
       },
       "mutation": {
         "doctest_case_id": "dt_3h51e3pehabwywr7hv6fsryqdy",
-        "mutant_id": "m_8gjkdzyacjhze4s5smk9mbbgmr",
-        "operator": "comparison_boundary",
+        "mutant_id": "m_8fn2shd2pc9vhbkcevydx5avwa",
+        "operator": "integer_literal_boundary",
         "operator_stability": "stable",
         "backend": "ast",
         "backend_stability": "stable",
@@ -61,10 +61,10 @@
         "doc_line": 5,
         "source_ref": "docs/survived.md:5",
         "mutated_diff": [
-          "- >=",
-          "+ >"
+          "- 0",
+          "+ 1"
         ],
-        "survivor_ref": "ds_2xxh4aj0c4vxrpnzr204z062ep",
+        "survivor_ref": "ds_r9qfctqhapf725ygw81ma0k074",
         "runner_evidence": {
           "status": "survived",
           "command": {
@@ -89,7 +89,7 @@
       }
     },
     {
-      "id": "dm_c0t3agdetrmy94xjs97e7ajc6s",
+      "id": "dm_sq5xa9h6z6e51sgmkq89at8kes",
       "file": "docs/survived.md",
       "line_start": 5,
       "line_end": 15,
@@ -108,8 +108,8 @@
       },
       "mutation": {
         "doctest_case_id": "dt_3h51e3pehabwywr7hv6fsryqdy",
-        "mutant_id": "m_hds56dd4f1cjphfwyk4kn9me3d",
-        "operator": "integer_literal_boundary",
+        "mutant_id": "m_y392b5ew3m7jyk4d74z7yq7kdk",
+        "operator": "comparison_boundary",
         "operator_stability": "stable",
         "backend": "ast",
         "backend_stability": "stable",
@@ -117,10 +117,10 @@
         "doc_line": 5,
         "source_ref": "docs/survived.md:5",
         "mutated_diff": [
-          "- 0",
-          "+ 1"
+          "- >=",
+          "+ >"
         ],
-        "survivor_ref": "ds_ezmck61kg0r9zdzexr2eqnvv6z",
+        "survivor_ref": "ds_7gc9yrmwq492zwzh5x50aqb1sf",
         "runner_evidence": {
           "status": "survived",
           "command": {

@@ -38,5 +38,5 @@ Paste the relevant output, including any `ZNTL_...` error code. See
 ## Environment
 
 - zentinel version (`zentinel version`):
-- Zig version (`zig version`): <!-- zentinel requires Zig 0.16.0 -->
+- Zig version (`zig version`): <!-- zentinel requires Zig 0.17.1 -->
 - OS / architecture:

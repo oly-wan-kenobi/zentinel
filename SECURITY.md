@@ -4,7 +4,7 @@
 
 zentinel is pre-1.0 and under active development. Security fixes are applied to
 the latest released version and `main`. Each release pins a single supported Zig
-version (currently **0.16.0**); see
+version (currently **0.17.1**); see
 [`docs/ZIG_VERSION_POLICY.md`](docs/ZIG_VERSION_POLICY.md).
 
 | Version | Supported |

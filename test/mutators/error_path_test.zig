@@ -185,9 +185,9 @@ test "killed fixture: the catch mutant applies and is KILLED by a failing suite"
 /// catch-with-capture mutant whose handler (but not the `|err|` capture) is
 /// replaced by `unreachable`.
 fn frontendAccepts(gpa: std.mem.Allocator, mutated: []const u8) !bool {
-    const z = try gpa.dupeZ(u8, mutated);
+    const z = try gpa.dupeSentinel(u8, mutated, 0);
     defer gpa.free(z);
-    var tree = try std.zig.Ast.parse(gpa, z, .zig);
+    var tree = try std.zig.Ast.parse(gpa, z, .{ .mode = .zig });
     defer tree.deinit(gpa);
     if (tree.errors.len != 0) return false; // parse-level errors
     var zir = try std.zig.AstGen.generate(gpa, tree);

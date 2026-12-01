@@ -40,7 +40,7 @@ test "argvForMode appends the command-correct optimize flag, leaving Debug and c
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `zig test <file>` takes `-O<mode>` (valid on pinned Zig 0.16).
+    // `zig test <file>` takes `-O<mode>` (verified on pinned Zig 0.17.1).
     const t = try safety_modes.argvForMode(arena, &.{ "zig", "test", "f.zig" }, .ReleaseFast);
     try expectEqual(@as(usize, 4), t.len);
     try expectEqualStrings("zig", t[0]);

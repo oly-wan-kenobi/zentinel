@@ -66,7 +66,7 @@ When a new concept becomes part of the public contract, add it here before using
 
 **Oracle**: A source of truth for pass/fail or kill/survive classification. In zentinel, only deterministic command evidence is an oracle. AI is never an oracle.
 
-**Pinned Zig version**: The only Zig compiler version supported by one zentinel release. For this zentinel version the pin is Zig `0.16.0`.
+**Pinned Zig version**: The only Zig compiler version supported by one zentinel release. For this zentinel version the pin is Zig `0.17.1`.
 
 **Port or adapter**: A boundary module that connects the deterministic core to CLI/editor/CI presentation, filesystem or process side effects, sandbox/cache/report I/O, or advisory AI providers.
 

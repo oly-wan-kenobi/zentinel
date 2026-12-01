@@ -57,7 +57,7 @@ pub fn collect(
     const node_tags = tree.nodes.items(.tag);
     const li = try source_map.LineIndex.init(collector.allocator, tree.source);
     for (node_tags, 0..) |tag, i| {
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (tag) {
             .while_simple => try whileCond(collector, parsed, file, test_ranges, node_tags, tree.nodeData(node).node_and_node[0], li),
             .while_cont, .@"while" => try whileCond(collector, parsed, file, test_ranges, node_tags, tree.nodeData(node).node_and_extra[0], li),
@@ -78,7 +78,7 @@ fn whileCond(
     cond: std.zig.Ast.Node.Index,
     li: source_map.LineIndex,
 ) std.mem.Allocator.Error!void {
-    const ci = @intFromEnum(cond);
+    const ci = @backingInt(cond);
     if (ci >= node_tags.len) return;
     const swap = boundarySwap(node_tags[ci]) orelse return;
     const tree = parsed.tree;
@@ -119,7 +119,7 @@ fn rangeEnd(
 ) std.mem.Allocator.Error!void {
     const tree = parsed.tree;
     const end_node = (tree.nodeData(node).node_and_opt_node[1]).unwrap() orelse return; // open range `a..`
-    const ei = @intFromEnum(end_node);
+    const ei = @backingInt(end_node);
     if (ei >= node_tags.len or node_tags[ei] != .number_literal) return;
     const tok = tree.nodeMainToken(end_node);
     const start = tree.tokenStart(tok);

@@ -57,7 +57,7 @@ fn insertFlagAt(arena: std.mem.Allocator, argv: []const []const u8, at: usize, f
 /// Return `argv` with the optimize flag for `mode` inserted, so a mutant is
 /// actually evaluated under that mode -- the mode must reach the spawned process
 /// as a real argv element, not merely a `result.mode` label. The flag form
-/// is command-specific and verified against pinned Zig 0.16:
+/// is command-specific and verified against pinned Zig 0.17.1:
 ///   - `zig test ...`  takes `-O<mode>`            (e.g. `-OReleaseFast`)
 ///   - `zig build ...` takes `-Doptimize=<mode>`   (`zig build` REJECTS `-O<mode>`)
 /// `Debug` is the compiler default and any non-`zig` command has no known optimize
@@ -112,7 +112,7 @@ pub fn matrixModes(arena: std.mem.Allocator, config_modes: []const []const u8, o
         out[0] = o;
         return out;
     }
-    var present = [_]bool{false} ** canonical_order.len;
+    var present: [canonical_order.len]bool = @splat(false);
     for (config_modes) |name| {
         if (parse(name)) |m| present[rank(m)] = true;
     }

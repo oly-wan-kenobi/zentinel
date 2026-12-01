@@ -15,6 +15,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const provider = @import("provider.zig");
 const redaction = @import("redaction.zig");
+const zig_policy = @import("../zig_version.zig");
 
 pub const Mode = provider.Mode;
 
@@ -99,7 +100,7 @@ pub const Settings = struct {
     remote_allowed: bool,
     redact_patterns: []const []const u8 = &.{},
     project_name: []const u8 = "zentinel",
-    zig_version: []const u8 = "0.16.0",
+    zig_version: []const u8 = zig_policy.supported_version,
     zentinel_version: []const u8 = "0.0.0",
     /// Configured source-context window (`ai.source_context_lines`): lines before/
     /// after the mutation declared in the AI context. Default matches config.
@@ -791,7 +792,7 @@ pub const unsafe_markers = [_][]const u8{
 /// True when `text` contains any `unsafe_markers` entry (case-insensitive).
 pub fn unsafeText(text: []const u8) bool {
     for (unsafe_markers) |marker| {
-        if (std.ascii.indexOfIgnoreCase(text, marker) != null) return true;
+        if (std.ascii.findIgnoreCase(text, marker) != null) return true;
     }
     return false;
 }

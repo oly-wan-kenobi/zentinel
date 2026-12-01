@@ -14,7 +14,7 @@ zig fmt --check src test build.zig # formatting gate (CI enforces this)
 scripts/ci.sh                      # full local CI: fmt, build, tests, dogfood
 ```
 
-Requires Zig 0.16.0 exactly (see docs/ZIG_VERSION_POLICY.md).
+Requires Zig 0.17.1 exactly (see docs/ZIG_VERSION_POLICY.md).
 
 ## Orientation
 

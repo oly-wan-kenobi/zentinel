@@ -11,7 +11,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 const expectError = std.testing.expectError;
 
 const survivor_report = @embedFile("fixtures/ai/doctest_survivor/report.json");
-const survivor_ref = "ds_2xxh4aj0c4vxrpnzr204z062ep";
+const survivor_ref = "ds_r9qfctqhapf725ygw81ma0k074";
 
 fn parseValue(arena: std.mem.Allocator, src: []const u8) std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, src, .{}) catch unreachable;
@@ -24,7 +24,7 @@ fn settings() command.Settings {
         .remote_allowed = false,
         .redact_patterns = &command.default_redact_patterns,
         .project_name = "example",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .zentinel_version = "0.0.0",
     };
 }
