@@ -19,7 +19,7 @@ fn stubSettings() command.Settings {
         .remote_allowed = false,
         .redact_patterns = &command.default_redact_patterns,
         .project_name = "example",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .zentinel_version = "0.0.0",
     };
 }
@@ -281,7 +281,7 @@ test "ai.source_context_lines flows into the context window before_lines/after_l
 // surviving secret in the output came specifically through id/operator.
 const id_operator_leak_report =
     \\{
-    \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+    \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
     \\  "mutants": [
     \\    {
     \\      "id": "/Users/victim/.aws/credentials",
@@ -349,7 +349,7 @@ test "explain redacts secrets in the report mutant id and operator" {
 // came specifically through that field.
 const selection_leak_report =
     \\{
-    \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+    \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
     \\  "mutants": [
     \\    {
     \\      "id": "m_sel",
@@ -415,7 +415,7 @@ test "explain context preserves report command arrays instead of fabricating zig
 
     const command_report =
         \\{
-        \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
         \\  "baseline": { "status": "passed" },
         \\  "mutants": [
         \\    {
@@ -479,7 +479,7 @@ test "explain rejects mutants without structured command evidence instead of fab
 
     const missing_command_report =
         \\{
-        \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
         \\  "baseline": { "status": "passed" },
         \\  "mutants": [
         \\    {
@@ -517,7 +517,7 @@ test "explain rejects partial command result evidence instead of defaulting fiel
 
     const partial_command_report =
         \\{
-        \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
         \\  "baseline": { "status": "passed" },
         \\  "mutants": [
         \\    {
@@ -569,7 +569,7 @@ test "explain on an invalid (empty-commands) mutant builds context instead of re
     // misleading AiReportNotFound.
     const invalid_mutant_report =
         \\{
-        \\  "run": { "zig_version": "0.16.0", "zentinel_version": "0.0.0" },
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
         \\  "baseline": { "status": "passed" },
         \\  "mutants": [
         \\    {
@@ -613,7 +613,7 @@ test "explain context redacts project metadata before it reaches the prompt" {
     const project_secret = "ghp_projectmetadataabcdefghijklmnopqr";
     const report_with_project_metadata =
         \\{
-        \\  "run": { "zig_version": "/Users/dev/zig-ghp_projectmetadataabcdefghijklmnopqr/0.16.0", "zentinel_version": "0.0.0-ghp_projectmetadataabcdefghijklmnopqr" },
+        \\  "run": { "zig_version": "/Users/dev/zig-ghp_projectmetadataabcdefghijklmnopqr/0.17.1", "zentinel_version": "0.0.0-ghp_projectmetadataabcdefghijklmnopqr" },
         \\  "baseline": { "status": "passed" },
         \\  "mutants": [
         \\    {

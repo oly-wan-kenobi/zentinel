@@ -479,7 +479,9 @@ pub const default_config =
     \\# Zig toolchain policy.
     \\[zig]
     \\# Only accepted Zig policy version for this zentinel release.
-    \\version = "0.16.0"
+    \\version = "
+++ supported_zig_version ++
+    \\"
     \\# Optimization/safety modes to run: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall.
     \\modes = ["Debug"]
     \\

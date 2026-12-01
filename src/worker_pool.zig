@@ -25,7 +25,7 @@ pub const max_jobs: usize = 64;
 /// so the guard is not a contention bottleneck.
 ///
 /// The guard is an atomic test-and-set spinlock rather than a mutex: Zig 0.16
-/// removed `std.heap.ThreadSafeAllocator`, and `std.Io.Mutex.lock` needs an `Io`
+/// removed `std.heap.ThreadSafeAllocator` (still absent in 0.17), and `std.Io.Mutex.lock` needs an `Io`
 /// handle the allocator vtable cannot reach. Critical sections are a single arena
 /// bump, so spinning is appropriate.
 pub const LockedAllocator = struct {

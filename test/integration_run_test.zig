@@ -23,11 +23,20 @@ fn copyFixtureFile(io: std.Io, dst: std.Io.Dir, name: []const u8, a: std.mem.All
     try dst.writeFile(io, .{ .sub_path = name, .data = bytes });
 }
 
+/// Absolute project root. The build system may hand the test a root relative to
+/// the test runner's cwd (Zig 0.17 resolves build-root paths to `.`), so anchor
+/// it to the process cwd before any child process runs with a different cwd.
+fn rootDir(a: std.mem.Allocator) ![]const u8 {
+    if (std.fs.path.isAbsolute(options.root_dir)) return options.root_dir;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    return std.fs.path.resolve(a, &.{ cwd, options.root_dir });
+}
+
 fn exePath(a: std.mem.Allocator) ![]const u8 {
     return if (std.fs.path.isAbsolute(options.zentinel_exe))
         options.zentinel_exe
     else
-        try std.fs.path.join(a, &.{ options.root_dir, options.zentinel_exe });
+        try std.fs.path.resolve(a, &.{ try rootDir(a), options.zentinel_exe });
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]const u8 {
@@ -35,7 +44,7 @@ fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![
 }
 
 fn absTmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]const u8 {
-    return std.fs.path.join(a, &.{ options.root_dir, try tmpPath(a, tmp, suffix) });
+    return std.fs.path.join(a, &.{ try rootDir(a), try tmpPath(a, tmp, suffix) });
 }
 
 test "the built binary mutates a real fixture project and reports one killed and one surviving mutant" {

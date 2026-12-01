@@ -1,7 +1,7 @@
 .{
     .name = .zentinel,
     .version = "0.1.0",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0xe779f564903306e4,
     .license = "MIT",
     .paths = .{

@@ -9,6 +9,16 @@ change between minor versions; breaking changes are called out here.
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **zentinel now requires Zig 0.17.1** (ADR-0010 supersedes ADR-0007). Zig
+  0.16.0 is no longer supported. Update `[zig] version` in `zentinel.toml` to
+  `"0.17.1"`.
+- The AST/ZIR `backend_version` identity strings now embed `0.17.1`, so every
+  durable `m_`/`dm_`/`ds_` mutant id and every result-cache key changes. Results
+  cached under Zig 0.16.0 are not reused. Regenerate any baselines keyed by
+  mutant id.
+
 ### Added
 
 - `zentinel init` now writes a **commented** config — each section and key has a
@@ -20,6 +30,15 @@ change between minor versions; breaking changes are called out here.
 
 ### Changed
 
+- The pinned Zig version is declared once (`zig_version.supported_version`),
+  and the numeric version check, config default and validation, `init`
+  template, and backend identity strings are derived from it at compile time.
+  Before this, the version classifier hard-coded the minor version and could
+  drift from the declared pin.
+- `zig build test` declares the directories its test discovery walks as
+  configure inputs. Zig 0.17 caches the configure phase, and a newly added
+  `test/**/*_test.zig` file would otherwise be skipped until the cache was
+  cleared.
 - CI now runs on a Linux/macOS/Windows matrix (Windows is advisory and
   non-blocking) instead of Linux only.
 

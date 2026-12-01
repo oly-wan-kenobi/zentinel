@@ -26,7 +26,7 @@ fn stubSettings() command.Settings {
         .remote_allowed = false,
         .redact_patterns = &command.default_redact_patterns,
         .project_name = "example",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .zentinel_version = "0.0.0",
     };
 }
@@ -165,7 +165,7 @@ test "validateContext gates doctest.kind against the schema enum, failing closed
     const v = parseValue(arena_state.allocator(),
         \\{ "schema_version":"zentinel.ai.doctest.context.v1","flow":"explain_doctest_failure",
         \\  "created_by":"zentinel","provider_mode":"stub",
-        \\  "project":{"name":"p","root_label":"<project>","zig_version":"0.16.0","zentinel_version":"0.0.0"},
+        \\  "project":{"name":"p","root_label":"<project>","zig_version":"0.17.1","zentinel_version":"0.0.0"},
         \\  "doctest":{"id":null,"file":"docs/x.md","line_start":null,"line_end":null,"source_ref":null,"block_refs":[],"kind":"sk-ant-LEAKVIAKIND012345","status":"failed"},
         \\  "evidence":{"kind":"case_failure"},
         \\  "privacy":{"remote_allowed":false,"source_context_policy":"minimal","redactions_applied":[]} }
@@ -282,7 +282,7 @@ test "validateContext rejects the deferred survivor flow and survivor evidence" 
     const survivor_flow = parseValue(arena,
         \\{ "schema_version": "zentinel.ai.doctest.context.v1", "flow": "explain_doctest_survivor",
         \\  "created_by": "zentinel", "provider_mode": "stub",
-        \\  "project": {"name":"x","root_label":"<project>","zig_version":"0.16.0","zentinel_version":"0.0.0"},
+        \\  "project": {"name":"x","root_label":"<project>","zig_version":"0.17.1","zentinel_version":"0.0.0"},
         \\  "doctest": {"id":"dt_x","file":"docs/x.md","line_start":1,"line_end":2,"source_ref":"docs/x.md:1","block_refs":[],"kind":"mutation","status":"survived"},
         \\  "evidence": {"kind":"doctest_survivor"},
         \\  "privacy": {"remote_allowed":false,"source_context_policy":"none","redactions_applied":[]} }

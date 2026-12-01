@@ -27,7 +27,7 @@ Each failure mode has:
 
 **F-002. Unsupported Zig version**
 - *Phase.* Zig version.
-- *Expected outcome.* Clear diagnostic explaining the pinned Zig `0.16.0` policy. The commands that require the external Zig binary (`check`, `run`, `doctest`) fail before project analysis; `zentinel version` reports the mismatch as non-fatal environment status.
+- *Expected outcome.* Clear diagnostic explaining the pinned Zig `0.17.1` policy. The commands that require the external Zig binary (`check`, `run`, `doctest`) fail before project analysis; `zentinel version` reports the mismatch as non-fatal environment status.
 - *Code/status.* `ZNTL_ZIG_UNSUPPORTED_VERSION`.
 - *Invariants stressed.* I-006.
 - *Required test surface.* Version-policy test with stubbed older version.

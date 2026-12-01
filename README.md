@@ -12,7 +12,7 @@ whether they would *notice if it broke*.
 
 ## Status
 
-- Requires **Zig 0.16.0** (pinned; pre-1.0 Zig changes quickly, and zentinel tracks it release by release).
+- Requires **Zig 0.17.1** (pinned; pre-1.0 Zig changes quickly, and zentinel tracks it release by release).
 - The **AST backend is the stable default**. A ZIR-based backend exists for cross-checking mutation sites against the compiler's intermediate representation; ZIR is an unstable internal compiler format, so this backend is validated per Zig release and should be considered advanced/experimental.
 - AI-assisted features are **opt-in and disabled by default**. The core pipeline is deterministic and runs fully offline.
 

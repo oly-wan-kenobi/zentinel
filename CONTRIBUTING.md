@@ -7,9 +7,11 @@ orientation to the codebase, read [`AGENTS.md`](AGENTS.md) and
 
 ## Prerequisites
 
-- **Zig 0.16.0**, exactly. zentinel pins a single Zig version per release
+- **Zig 0.17.1**, exactly. zentinel pins a single Zig version per release
   because pre-1.0 Zig changes quickly; see
-  [`docs/ZIG_VERSION_POLICY.md`](docs/ZIG_VERSION_POLICY.md).
+  [`docs/ZIG_VERSION_POLICY.md`](docs/ZIG_VERSION_POLICY.md). Besides the
+  official tarballs, `python3 -m pip install "ziglang==0.17.1"` ships the same
+  binary; put its `zig` on your `PATH` (the policy doc shows how).
 - A POSIX shell to run the helper scripts under `scripts/`.
 
 ## Build and test

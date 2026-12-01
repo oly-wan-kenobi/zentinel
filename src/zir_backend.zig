@@ -15,7 +15,7 @@
 // surfaced as stderr `note[...]` lines (src/cli.zig); the schema-versioned
 // diagnostics artifact (`diagnosticsToJson` -> zentinel.experimental_backend_diagnostics.v1)
 // is defined and tested but writing it to disk is not yet implemented.
-// Targets pinned Zig 0.16.0; the version-coupled `src_node` decoding is guarded by
+// Targets the pinned Zig (zig_version.supported_version); the version-coupled `src_node` decoding is guarded by
 // `toolchainSupported` -- `listFromTrees` declines (error.UnsupportedZigVersion) on
 // any other toolchain. `fromTree` resolves instructions to distinct AST nodes by
 // maximum bipartite matching (`matchInstructions`), so it recovers every site
@@ -31,10 +31,10 @@ const zig_version = @import("zig_version.zig");
 const optional = @import("mutators/optional.zig");
 
 /// Internal deterministic backend contract string for the experimental ZIR
-/// prototype under Zig 0.16.0. It participates in durable identity (so a ZIR
+/// prototype under the pinned Zig. It participates in durable identity (so a ZIR
 /// candidate never collides with the AST candidate at the same span) and is
 /// distinct from `mutant.ast_backend_version`.
-pub const backend_version = "zir.v1.zig-0.16.0";
+pub const backend_version = "zir.v1.zig-" ++ zig_version.supported_version;
 
 /// Out-of-report backend diagnostic for a candidate the ZIR prototype cannot map
 /// to an exact source span. It is never a report v1 field.
@@ -276,7 +276,7 @@ fn comptimeBlockSpans(
     // Decl-relative offsets carried by the ZIR block_comptime instructions.
     var offsets: std.ArrayList(i32) = .empty;
     for (inst_tags, 0..) |t, i| {
-        if (t == .block_comptime) try offsets.append(arena, @intFromEnum(inst_datas[i].pl_node.src_node));
+        if (t == .block_comptime) try offsets.append(arena, @backingInt(inst_datas[i].pl_node.src_node));
     }
     if (offsets.items.len == 0) return spans.toOwnedSlice(arena);
 
@@ -295,7 +295,7 @@ fn comptimeBlockSpans(
             }
         }
         if (!confirmed) continue;
-        const ni: std.zig.Ast.Node.Index = @enumFromInt(n);
+        const ni: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(n));
         const first = tree.tokenStart(tree.firstToken(ni));
         const last_tok = tree.lastToken(ni);
         const end = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
@@ -425,7 +425,7 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
         try recognized.append(arena, .{
             .inst = @intCast(i),
             .want = want,
-            .off = @intFromEnum(inst_datas[i].pl_node.src_node),
+            .off = @backingInt(inst_datas[i].pl_node.src_node),
         });
     }
     const matching = try matchInstructions(arena, tree, is_base, recognized.items, node_count);
@@ -444,7 +444,7 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
             if (!matching.had_candidates[ri]) injected_count += 1;
             continue;
         };
-        const node: std.zig.Ast.Node.Index = @enumFromInt(n);
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(n));
         const mut = mutationFor(node_tags[n]) orelse continue; // matching guarantees a supported tag
         const op_tok = tree.nodeMainToken(node);
         const op_start = tree.tokenStart(op_tok);
@@ -525,7 +525,7 @@ pub fn backendOptedIn(cfg: config.Config, name: []const u8) bool {
 pub const ListError = error{ ExperimentalBackendNotEnabled, BackendNotImplemented, BackendParseError, UnsupportedZigVersion } || std.mem.Allocator.Error;
 
 /// 3a version guard: the ZIR path decodes `pl_node.src_node` offsets whose meaning is
-/// coupled to the exact Zig version (`backend_version` pins zig-0.16.0) -- a different
+/// coupled to the exact Zig version (`backend_version` embeds the pin) -- a different
 /// toolchain shifts AstGen's node/instruction layout and would silently mis-resolve.
 /// True only when the discovered toolchain is exactly the pinned `supported_version`;
 /// `listFromTrees` declines with `error.UnsupportedZigVersion` otherwise. Pure and
@@ -679,7 +679,7 @@ const DiagnosticsArtifact = struct {
     schema_version: []const u8 = "zentinel.experimental_backend_diagnostics.v1",
     backend: []const u8 = "zir",
     backend_stability: []const u8 = "experimental",
-    zig_version: []const u8 = "0.16.0",
+    zig_version: []const u8 = zig_version.supported_version,
     unsupported: []const Diagnostic,
 };
 

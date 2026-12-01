@@ -141,7 +141,7 @@ Deliver:
 - backend selection config
 - ZIR candidate generation prototype
 - source mapping diagnostics
-- compatibility guards for pinned Zig `0.16.0` internals
+- compatibility guards for pinned Zig `0.17.1` internals
 - backend parity tests against AST fixtures where applicable
 - experimental semantic checks for mutation-aware doctest examples where source mapping is exact
 

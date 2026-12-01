@@ -5,7 +5,7 @@
     "status": "failed",
     "error": null,
     "zentinel_version": "0.0.0",
-    "zig_version": "0.16.0",
+    "zig_version": "0.17.1",
     "command": "zentinel doctest",
     "project_root": "<project>",
     "started_at": "1970-01-01T00:00:00Z",

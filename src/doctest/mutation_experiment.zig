@@ -28,6 +28,7 @@ const parser = @import("parser.zig");
 const extractor = @import("extractor.zig");
 const case_mod = @import("case.zig");
 const mutation_id = @import("mutation_id.zig");
+const zig_policy = @import("../zig_version.zig");
 
 pub const schema_version = "zentinel.doctest.mutation_experiment.v1";
 
@@ -198,7 +199,7 @@ fn classify(arena: std.mem.Allocator, raw: runner.RawOutcome, command: StableCom
 /// substring-matched, so the words `test`/`expect` appearing in a comment or a
 /// string literal never count as an assertion (and vice versa).
 fn hasBehavioralAssertion(arena: std.mem.Allocator, snippet: []const u8) std.mem.Allocator.Error!bool {
-    const buf = try arena.dupeZ(u8, snippet);
+    const buf = try arena.dupeSentinel(u8, snippet, 0);
     var tok = std.zig.Tokenizer.init(buf);
     var saw_test = false;
     var saw_assertion = false;
@@ -260,7 +261,7 @@ pub const StableRun = struct {
     status: []const u8 = "completed",
     @"error": ?[]const u8 = null,
     zentinel_version: []const u8 = "0.0.0",
-    zig_version: []const u8 = "0.16.0",
+    zig_version: []const u8 = zig_policy.supported_version,
     command: []const u8 = "zentinel doctest --mutate",
     project_root: []const u8 = "<project>",
     started_at: []const u8 = "1970-01-01T00:00:00Z",

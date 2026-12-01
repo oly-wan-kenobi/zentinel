@@ -151,7 +151,7 @@ replacement
 
 The display ID is stable only within one report after canonical sorting. It is useful for terminal output and short CLI selectors against a selected report, but it is not a durable backend identity and must not be stored in AI context as the canonical reference.
 
-`backend_version` is an internal deterministic backend contract string, not a user-facing backend choice. For the stable AST backend under Zig `0.16.0`, `backend_version` is `ast.v1.zig-0.16.0`. ZIR may define an experimental backend version only when its experiment task documents version coupling and mapping semantics.
+`backend_version` is an internal deterministic backend contract string, not a user-facing backend choice. For the stable AST backend under Zig `0.17.1`, `backend_version` is `ast.v1.zig-0.17.1`. ZIR may define an experimental backend version only when its experiment task documents version coupling and mapping semantics.
 
 ## Pipeline
 

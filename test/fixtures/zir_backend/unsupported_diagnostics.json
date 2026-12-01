@@ -2,7 +2,7 @@
   "schema_version": "zentinel.experimental_backend_diagnostics.v1",
   "backend": "zir",
   "backend_stability": "experimental",
-  "zig_version": "0.16.0",
+  "zig_version": "0.17.1",
   "unsupported": [
     {
       "code": "ZNTL_ZIR_UNSUPPORTED",

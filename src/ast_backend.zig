@@ -1,13 +1,15 @@
 // Layer: deterministic_core
 //
 // AST parsing adapter for Phase 1 candidate discovery (docs/AST_BACKEND.md).
-// Wraps the pinned `std.zig.Ast` parser for Zig 0.16.0 behind zentinel's own
+// Wraps the pinned `std.zig.Ast` parser for Zig 0.17.1 behind zentinel's own
 // interface so a future Zig pin change is isolated to this module. This spike
 // only parses, maps locations, reports diagnostics, and exposes deterministic
 // traversal; it does not generate mutants.
 //
-// Verified `std.zig.Ast` API surface (Zig 0.16.0):
-//   - std.zig.Ast.parse(gpa, source: [:0]const u8, mode: .zig) Allocator.Error!Ast
+// Verified `std.zig.Ast` API surface (Zig 0.17.1):
+//   - std.zig.Ast.parse(gpa, source: [:0]const u8, .{ .mode = .zig }) Allocator.Error!Ast
+//     (0.17 replaced the bare `Mode` argument with `ParseOptions{ recover, mode }`;
+//     `recover` keeps its default `true` so diagnostics match 0.16 behavior)
 //   - Ast.deinit(gpa); Ast.source: [:0]const u8; Ast.errors: []const Ast.Error
 //   - Ast.errorOffset(Error) u32; Ast.Error.tag (@tagName for a stable label)
 //   - Ast.nodes: MultiArrayList(Node).Slice; nodes.items(.tag) -> []Node.Tag
@@ -71,12 +73,12 @@ pub const Parsed = struct {
 /// Parse Zig `source` for project-relative `file`. The adapter owns a
 /// null-terminated copy of the source that the returned tree references.
 pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Parsed {
-    const owned_source = try gpa.dupeZ(u8, source);
+    const owned_source = try gpa.dupeSentinel(u8, source, 0);
     errdefer gpa.free(owned_source);
     const file_owned = try gpa.dupe(u8, file);
     errdefer gpa.free(file_owned);
 
-    var tree = try std.zig.Ast.parse(gpa, owned_source, .zig);
+    var tree = try std.zig.Ast.parse(gpa, owned_source, .{ .mode = .zig });
     errdefer tree.deinit(gpa);
 
     var diags: std.ArrayList(Diagnostic) = .empty;
@@ -191,7 +193,7 @@ pub fn testDeclRanges(parsed: Parsed, arena: std.mem.Allocator) std.mem.Allocato
     const token_tags = parsed.tree.tokens.items(.tag);
     for (node_tags, 0..) |tag, i| {
         if (tag != .test_decl) continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const first_tok = parsed.tree.firstToken(node); // the `test` keyword
         const start = parsed.tree.tokenStart(first_tok);
         // Span the whole declaration through its body's matching close brace.
@@ -237,7 +239,7 @@ pub fn testDecls(parsed: Parsed, arena: std.mem.Allocator) std.mem.Allocator.Err
     const li = try source_map.LineIndex.init(arena, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
         if (tag != .test_decl) continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const test_tok = parsed.tree.firstToken(node); // the `test` keyword
         const name_tok = test_tok + 1;
         const name: []const u8 = if (name_tok < token_tags.len) switch (token_tags[name_tok]) {

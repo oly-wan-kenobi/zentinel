@@ -252,7 +252,7 @@ fn lessMutant(_: void, a: Mutant, b: Mutant) bool {
         .gt => return false,
         .eq => {},
     }
-    return @intFromEnum(a.backend) < @intFromEnum(b.backend);
+    return @backingInt(a.backend) < @backingInt(b.backend);
 }
 
 /// Sort mutants into canonical order and assign 1-based report-local display ids.

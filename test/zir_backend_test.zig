@@ -269,7 +269,7 @@ test "differentialOracle: an agreeing file has no divergence; dropping one AST s
 
 // --- Version guard ------------------------------------------------------------
 
-test "listFromTrees declines on a non-pinned toolchain and accepts Zig 0.16.0" {
+test "listFromTrees declines on a non-pinned toolchain and accepts Zig 0.17.1" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -286,7 +286,7 @@ test "listFromTrees declines on a non-pinned toolchain and accepts Zig 0.16.0" {
     // toolchain, a same-version nightly, or a missing Zig all decline.
     const older = zentinel.zig_version.Discovery{ .version = "0.15.0" };
     try std.testing.expectError(error.UnsupportedZigVersion, zir.listFromTrees(arena, cfg, older, &files, ast, "zir"));
-    const nightly = zentinel.zig_version.Discovery{ .version = "0.16.0-dev.42" };
+    const nightly = zentinel.zig_version.Discovery{ .version = "0.17.1-dev.42" };
     try std.testing.expectError(error.UnsupportedZigVersion, zir.listFromTrees(arena, cfg, nightly, &files, ast, "zir"));
     try std.testing.expectError(error.UnsupportedZigVersion, zir.listFromTrees(arena, cfg, .not_found, &files, ast, "zir"));
 

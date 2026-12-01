@@ -35,7 +35,7 @@ pub fn collect(
     const li = try source_map.LineIndex.init(collector.allocator, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
         const replacement = replacementFor(tag) orelse continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const op_tok = parsed.tree.nodeMainToken(node);
         const op_start = parsed.tree.tokenStart(op_tok);
         if (ast_backend.inTestBody(test_ranges, op_start)) continue;

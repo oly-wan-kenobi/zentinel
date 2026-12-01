@@ -5,7 +5,7 @@
     "status": "completed",
     "error": null,
     "zentinel_version": "0.0.0",
-    "zig_version": "0.16.0",
+    "zig_version": "0.17.1",
     "command": "zentinel run",
     "config_hash": "sha256:0000000000000000",
     "project_root": "<project>",
@@ -62,7 +62,7 @@
   },
   "mutants": [
     {
-      "id": "m_pr1jnebyah9ecqy9287pmh346q",
+      "id": "m_m8ys2v5mhmnyt97h4trqqv1162",
       "display_id": 1,
       "backend": "ast",
       "backend_stability": "stable",

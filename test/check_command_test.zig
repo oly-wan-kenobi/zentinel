@@ -14,7 +14,7 @@ const bad_command_cfg = @embedFile("fixtures/check/bad_command.toml");
 const include_outside_cfg = @embedFile("fixtures/check/include_outside_root.toml");
 const output_outside_cfg = @embedFile("fixtures/check/output_outside_root.toml");
 
-const ok_zig: zig_version.Discovery = .{ .version = "0.16.0" };
+const ok_zig: zig_version.Discovery = .{ .version = "0.17.1" };
 
 fn runCheck(a: std.mem.Allocator, source: ?[]const u8, zig: zig_version.Discovery) !check.Result {
     return check.run(a, .{ .config_source = source, .config_path = "zentinel.toml", .zig = zig });
@@ -153,7 +153,7 @@ test "check treats unsupported Zig as a fatal environment error" {
     try expectEqual(@as(u8, 2), r.exit_code);
     try expectEqualStrings("ZNTL_ZIG_UNSUPPORTED_VERSION", r.code);
     try expect(std.mem.indexOf(u8, r.message, "0.15.1") != null);
-    try expect(std.mem.indexOf(u8, r.message, "0.16.0") != null);
+    try expect(std.mem.indexOf(u8, r.message, "0.17.1") != null);
 }
 
 test "check rejects include paths outside the project root" {

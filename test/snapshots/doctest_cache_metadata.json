@@ -7,22 +7,22 @@
     {
       "case_id": "dt_hszypy3emq5e1qngetceqbvgj4",
       "kind": "cli",
-      "key": "f652331906aa8f9d03010ea5fc98c1156660fdb352033428564936840a8076c8"
+      "key": "30578fc5d1d780ec41bec555b8c48a56690effefaf9c3879ded2e5f7b656eeca"
     },
     {
       "case_id": "dt_bmwvqbpm44k9fzcrgy1b3xmkea",
       "kind": "config",
-      "key": "a918404b8655fb646434759015bfbeb86faba357493d6db7b43d7eaf1d99fb77"
+      "key": "8cb4a6032b0b8a90f4fed16dccde1eb772a43afc3c619644d66ffa37db3e1da3"
     },
     {
       "case_id": "dt_47aewbqh1js36dsnfnnra4z2x1",
       "kind": "zig_test",
-      "key": "4e484501703cbe154275dee680eb4324d27b056464d97f50712654cb39be08ec"
+      "key": "89051a577821b01ed65f979a80da7be77527c4c7261d89641d9001c733359590"
     },
     {
       "case_id": "dt_z0zvbqd6j2man2yxrq106c59mm",
       "kind": "mutation",
-      "key": "bf0380487ed8d5415c60e1f0c4e4ac70ebc8fc800cfdc4a778a85114911ce45e"
+      "key": "523da4a59fa38dfcd815c62b6b2c44ad4195e026accfc0753e0f8109469a789a"
     }
   ]
 }

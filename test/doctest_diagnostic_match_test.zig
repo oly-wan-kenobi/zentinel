@@ -46,7 +46,7 @@ fn obs() dc.Observation {
         .run_id = "doctest_run_diag",
         .started_at = "2026-06-03T00:00:00Z",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .project_root = ".",
         .command = "zentinel doctest",
     };

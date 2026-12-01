@@ -8,5 +8,5 @@ zentinel version
 
 ```text output
 zentinel 9.9.9
-zig 0.16.0
+zig 0.17.1
 ```

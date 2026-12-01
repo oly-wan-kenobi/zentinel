@@ -18,7 +18,7 @@ fn run(status: report.RunStatus) report.Run {
         .status = status,
         .@"error" = null,
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .command = "zentinel run",
         .config_hash = "sha256:0000",
         .project_root = "<project>",

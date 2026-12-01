@@ -11,10 +11,10 @@ fn baseInputs() cache.KeyInputs {
     return .{
         .mutant_id = "m_8kjyy9kdjw9zngpb31q659cqmt",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .zig_cache_namespace = "global:/home/u/.cache/zig",
         .backend = "ast",
-        .backend_version = "ast.v1.zig-0.16.0",
+        .backend_version = "ast.v1.zig-0.17.1",
         .operator = "arithmetic_add_sub",
         .source_hash = "0000000000000000000000000000000000000000000000000000000000000000",
         .project_hash = "sha256:project",

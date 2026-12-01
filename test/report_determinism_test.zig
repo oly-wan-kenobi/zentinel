@@ -58,7 +58,7 @@ fn buildReport(a: std.mem.Allocator, env: *RunEnv, observation: rc.Observation) 
 }
 
 fn obs(run_id: []const u8, started_at: []const u8, duration: u64) rc.Observation {
-    return .{ .run_id = run_id, .started_at = started_at, .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .config_hash = "sha256:0", .duration_ms = duration };
+    return .{ .run_id = run_id, .started_at = started_at, .project_root = "<project>", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .config_hash = "sha256:0", .duration_ms = duration };
 }
 
 test "repeated runs whose excerpts differ only in addresses and absolute paths normalize equal" {

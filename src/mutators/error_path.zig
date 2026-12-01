@@ -37,7 +37,7 @@ pub fn collect(
     const node_tags = parsed.tree.nodes.items(.tag);
     const li = try source_map.LineIndex.init(collector.allocator, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (tag) {
             .@"catch" => try collectCatch(collector, parsed, file, test_ranges, node, li),
             .@"errdefer" => try collectErrdefer(collector, parsed, file, test_ranges, node, li),

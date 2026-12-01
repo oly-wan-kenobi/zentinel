@@ -6,14 +6,17 @@
 // candidate generation, patching, or execution. Identity is independent of
 // display order, timing, results, or AI output.
 const std = @import("std");
+const zig_version = @import("zig_version.zig");
 
 /// Identity namespace prefix mixed into every durable id (docs/ARCHITECTURE.md).
 pub const id_namespace = "zentinel.mutant.v1";
 
 /// The internal deterministic backend contract string for the stable AST
-/// backend under Zig 0.16.0. Participates in durable identity and cache keys but
-/// is intentionally absent from report v1 public entries.
-pub const ast_backend_version = "ast.v1.zig-0.16.0";
+/// backend under the pinned Zig (`zig_version.supported_version`). Participates
+/// in durable identity and cache keys but is intentionally absent from report v1
+/// public entries. Derived from the pin so a Zig bump always re-keys identity and
+/// caches instead of reusing results produced by a different parser.
+pub const ast_backend_version = "ast.v1.zig-" ++ zig_version.supported_version;
 
 pub const Backend = enum { ast, zir };
 pub const BackendStability = enum { stable, experimental };
@@ -231,7 +234,7 @@ pub fn lessThan(_: void, a: Mutant, b: Mutant) bool {
         .gt => return false,
         .eq => {},
     }
-    return @intFromEnum(a.backend) < @intFromEnum(b.backend);
+    return @backingInt(a.backend) < @backingInt(b.backend);
 }
 
 /// Sort mutants into canonical order. Display indices are assigned by the report

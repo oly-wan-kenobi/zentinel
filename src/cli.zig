@@ -1078,7 +1078,7 @@ fn runListMutants(
                 return 2;
             },
             error.UnsupportedZigVersion => {
-                // The ZIR path's src_node decoding is version-coupled (zir-0.16.0); a
+                // The ZIR path's src_node decoding is version-coupled (zir_backend.backend_version); a
                 // different toolchain would silently mis-resolve, so it declines.
                 const detected: []const u8 = switch (zig_disc) {
                     .version => |v| v,

@@ -37,7 +37,7 @@ fn validContext() context.Context {
         .flow = "explain",
         .provider_mode = "stub",
         .privacy = .{ .redactions_applied = &.{}, .source_context_policy = "minimal", .remote_allowed = false },
-        .project = .{ .name = "demo", .root_label = "<project>", .zig_version = "0.16.0", .zentinel_version = "0.0.0" },
+        .project = .{ .name = "demo", .root_label = "<project>", .zig_version = "0.17.1", .zentinel_version = "0.0.0" },
         .mutant = .{
             .id = "m_abc123",
             .display_id = 1,

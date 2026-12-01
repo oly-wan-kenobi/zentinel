@@ -5,7 +5,7 @@
 
 ## Supersession Note
 
-This ADR is a historical superseded record. Current zentinel versions follow ADR-0007 and pin Zig `0.16.0`. The decision text below describes the former policy only and must not be used as current implementation guidance.
+This ADR is a historical superseded record. Current zentinel versions follow ADR-0010 (which superseded ADR-0007) and pin Zig `0.17.1`. The decision text below describes the former policy only and must not be used as current implementation guidance.
 
 ## Context
 

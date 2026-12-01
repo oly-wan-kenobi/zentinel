@@ -75,7 +75,7 @@ fn dogfoodObservation(run_id: []const u8, started_at: []const u8, duration_ms: u
         .started_at = started_at,
         .project_root = "<project>",
         .zentinel_version = "0.0.0",
-        .zig_version = "0.16.0",
+        .zig_version = "0.17.1",
         .config_hash = "sha256:dogfood",
         .zig_cache_namespace = ".zig-cache/zentinel/workspaces",
         .duration_ms = duration_ms,

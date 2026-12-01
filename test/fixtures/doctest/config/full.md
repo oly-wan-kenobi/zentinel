@@ -8,7 +8,7 @@ include = ["src/**/*.zig"]
 exclude = [".zig-cache/**", "zig-out/**", "test/**"]
 
 [zig]
-version = "0.16.0"
+version = "0.17.1"
 modes = ["Debug"]
 
 [backend]

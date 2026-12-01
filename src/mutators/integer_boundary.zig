@@ -50,7 +50,7 @@ pub fn collect(
     const li = try source_map.LineIndex.init(collector.allocator, tree.source);
     for (node_tags, 0..) |tag, i| {
         if (!isComparison(tag)) continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const operands = tree.nodeData(node).node_and_node;
         try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[0], li);
         try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[1], li);
@@ -66,7 +66,7 @@ fn emitForOperand(
     operand: std.zig.Ast.Node.Index,
     li: source_map.LineIndex,
 ) std.mem.Allocator.Error!void {
-    const idx = @intFromEnum(operand);
+    const idx = @backingInt(operand);
     if (idx >= node_tags.len or node_tags[idx] != .number_literal) return;
     const tree = parsed.tree;
     const tok = tree.nodeMainToken(operand);

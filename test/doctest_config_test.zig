@@ -37,7 +37,7 @@ fn deps() dc.Deps {
 }
 
 fn obs() dc.Observation {
-    return .{ .run_id = "doctest_run_test", .started_at = "2026-05-31T00:00:00Z", .zentinel_version = "0.0.0", .zig_version = "0.16.0", .project_root = ".", .command = "zentinel doctest" };
+    return .{ .run_id = "doctest_run_test", .started_at = "2026-05-31T00:00:00Z", .zentinel_version = "0.0.0", .zig_version = "0.17.1", .project_root = ".", .command = "zentinel doctest" };
 }
 
 fn readFixture(a: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -134,7 +134,7 @@ fn configCase(kind: case_mod.CaseKind) case_mod.Case {
 }
 
 fn runConfigContent(a: std.mem.Allocator, kind: case_mod.CaseKind, content: []const u8) !runner.CaseResult {
-    const ctx = runner.Context{ .arena = a, .root = ".", .zig_version = "0.16.0", .executor = .{ .ctx = undefined, .runFn = NoExec.run }, .provider = .{ .ctx = undefined, .materializeFn = NoProv.m } };
+    const ctx = runner.Context{ .arena = a, .root = ".", .zig_version = "0.17.1", .executor = .{ .ctx = undefined, .runFn = NoExec.run }, .provider = .{ .ctx = undefined, .materializeFn = NoProv.m } };
     return runner.runCase(ctx, configCase(kind), content);
 }
 

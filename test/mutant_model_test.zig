@@ -11,7 +11,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 // field bytes -> lowercase unpadded Crockford base32 -> first 26 chars). If the
 // hash, encoding, or truncation drift, this must change.
 const vector_identity = mutant.Identity{
-    .backend_version = "ast.v1.zig-0.16.0",
+    .backend_version = "ast.v1.zig-0.17.1",
     .file = "src/range.zig",
     .operator = "comparison_boundary",
     .span_start = 310,
@@ -19,7 +19,7 @@ const vector_identity = mutant.Identity{
     .original = ">=",
     .replacement = ">",
 };
-const expected_id = "m_8kjyy9kdjw9zngpb31q659cqmt";
+const expected_id = "m_hcn5sczp02pf36sm99apwbc61w";
 
 const sample_span = mutant.Span{ .byte_start = 310, .byte_end = 312, .line_start = 12, .column_start = 13, .line_end = 12, .column_end = 15 };
 

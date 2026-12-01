@@ -32,7 +32,7 @@ pub fn collect(
     const node_tags = parsed.tree.nodes.items(.tag);
     const li = try source_map.LineIndex.init(collector.allocator, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
-        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (tag) {
             .@"orelse" => try collectOrelse(collector, parsed, file, test_ranges, node, li),
             .equal_equal => try collectNullCheck(collector, parsed, file, test_ranges, node, "!=", li),
@@ -100,14 +100,14 @@ fn collectOrelse(
 ///
 /// `grouped_expression` data is a `.node_and_token` whose `[0]` is the inner
 /// sub-expression node (`[1]` is the `)` token); verified against std.zig.Ast for
-/// Zig 0.16.0.
+/// Zig 0.17.1.
 pub fn isNullOperand(tree: std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     const node_tags = tree.nodes.items(.tag);
     var n = node;
-    while (node_tags[@intFromEnum(n)] == .grouped_expression) {
+    while (node_tags[@backingInt(n)] == .grouped_expression) {
         n = tree.nodeData(n).node_and_token[0];
     }
-    if (node_tags[@intFromEnum(n)] != .identifier) return false;
+    if (node_tags[@backingInt(n)] != .identifier) return false;
     return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "null");
 }
 

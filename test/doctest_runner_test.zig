@@ -65,7 +65,7 @@ fn outcome(exit_code: ?i64, timed_out: bool, crashed: bool) proc.RawOutcome {
 }
 
 fn ctxWith(a: std.mem.Allocator, exec: *MockExec, prov: *MockProvider) runner.Context {
-    return .{ .arena = a, .root = ".", .zig_version = "0.16.0", .executor = exec.executor(), .provider = prov.provider() };
+    return .{ .arena = a, .root = ".", .zig_version = "0.17.1", .executor = exec.executor(), .provider = prov.provider() };
 }
 
 const valid_config = "[project]\nname = \"demo\"\n\n[test]\ncommands = [\"zig build test\"]\n";
@@ -256,11 +256,11 @@ test "property: workspace path is stable for the same case hash and varies with 
     defer arena.deinit();
     const a = arena.allocator();
 
-    const d1 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.16.0");
-    const d2 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.16.0");
+    const d1 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.1");
+    const d2 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.1");
     try expectEqualStrings(d1, d2);
 
-    const d3 = try workspace.workspaceDir(a, "dt_x", "const x = 2;\n", "0.16.0");
+    const d3 = try workspace.workspaceDir(a, "dt_x", "const x = 2;\n", "0.17.1");
     try expect(!std.mem.eql(u8, d1, d3));
 
     const d4 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.0");
@@ -272,7 +272,7 @@ test "property: a Zig case only ever materializes a confined workspace (repo fil
     defer arena.deinit();
     const a = arena.allocator();
 
-    const plan = try workspace.zigPlan(a, "dt_x", "const x = 1;\n", "0.16.0");
+    const plan = try workspace.zigPlan(a, "dt_x", "const x = 1;\n", "0.17.1");
     try expect(workspace.isConfined(plan));
     try expect(std.mem.startsWith(u8, plan.dir, ws_root));
     try expect(std.mem.startsWith(u8, plan.files[0].rel_path, ws_root));

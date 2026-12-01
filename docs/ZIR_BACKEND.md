@@ -50,7 +50,7 @@ Zig compiler frontend data
 
 The ZIR backend must not bypass the shared runner or reporter.
 
-The backend targets pinned Zig `0.16.0`. Because the `pl_node.src_node` decoding is coupled to that exact toolchain, `listFromTrees` actively declines (`error.UnsupportedZigVersion`, surfaced as a clear `--backend zir` diagnostic) on any other version — including a same-version nightly or a missing Zig — via `toolchainSupported`, rather than risk silent mis-resolution on a moving release. As a standing cross-check, `differentialOracle` compares the ZIR-recognized binary-operator set against the AST recognizers' set; a test sweeps it over `src/` on every `zig build test`, asserting the invariant that ZIR never recognizes a site the AST backend misses — and, with maximum matching, full parity (ZIR == AST, zero residual).
+The backend targets pinned Zig `0.17.1`. Because the `pl_node.src_node` decoding is coupled to that exact toolchain, `listFromTrees` actively declines (`error.UnsupportedZigVersion`, surfaced as a clear `--backend zir` diagnostic) on any other version — including a same-version nightly or a missing Zig — via `toolchainSupported`, rather than risk silent mis-resolution on a moving release. As a standing cross-check, `differentialOracle` compares the ZIR-recognized binary-operator set against the AST recognizers' set; a test sweeps it over `src/` on every `zig build test`, asserting the invariant that ZIR never recognizes a site the AST backend misses — and, with maximum matching, full parity (ZIR == AST, zero residual).
 
 ## Source Mapping Strategy
 
@@ -86,7 +86,7 @@ ZIR must emit the same operator names defined in `docs/MUTATOR_SPEC.md` when equ
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| Zig internals change | Backend breaks between Zig releases. | Pinned Zig `0.16.0` gate and out-of-report backend diagnostics. |
+| Zig internals change | Backend breaks between Zig releases. | Pinned Zig `0.17.1` gate and out-of-report backend diagnostics. |
 | Poor source mapping | Misleading reports. | Require exact mapping for executable mutants. |
 | Generic instantiation duplication | Duplicate logical mutants. | Stable dedupe keys using source span and operator. |
 | Inactive comptime branch behavior | Compile errors surprise users. | `expected_compile: may_fail` and fixture coverage. |
