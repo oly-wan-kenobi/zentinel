@@ -180,7 +180,7 @@ ReleaseFast
 ReleaseSmall
 ```
 
-Multiple `zig.modes` entries are accepted and drive the safety-mode matrix. An explicit empty `modes = []` is rejected with `ZNTL_CONFIG_INVALID_VALUE` (omitting `modes` keeps the `Debug` default).
+Multiple `zig.modes` entries are accepted and drive the safety-mode matrix. The baseline runs once per configured mode (docs/REPORT_FORMAT.md), so every mode must have a green unmutated suite. An explicit empty `modes = []` is rejected with `ZNTL_CONFIG_INVALID_VALUE` (omitting `modes` keeps the `Debug` default).
 
 ## Backend Section
 

@@ -249,6 +249,79 @@ test "the --mode override yields a single-mode report in the chosen mode" {
     try expect(outcome.report.mutants[0].result.mode_matrix == null);
 }
 
+// --- Baseline runs in every evaluated mode --------------------------------
+
+/// Baseline executor whose unmutated suite is green in Debug but RED under
+/// ReleaseFast (e.g. a test asserting `std.debug.runtime_safety`). It detects the
+/// mode from the optimize flag zentinel injects (`-Ofast` / `-Doptimize=fast`).
+fn redUnderFastBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = ctx;
+    for (argv) |tok| {
+        if (std.mem.eql(u8, tok, "-Ofast") or std.mem.eql(u8, tok, "-Doptimize=fast")) return failure();
+    }
+    return pass();
+}
+
+test "--mode baseline runs in that mode: a suite red only under ReleaseFast is baseline_failed, not all-killed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Every mutant command fails under ReleaseFast -- but so does the UNMUTATED
+    // suite, so those failures are not evidence about any mutant. Previously the
+    // baseline ran only in Debug, passed, and every mutant was reported `killed`.
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const bx = runner.Executor{ .ctx = &env, .runFn = redUnderFastBaseline };
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mode_override = .ReleaseFast }, bx, mutantRunner(&env), observation());
+
+    try expectEqual(@as(u8, 3), outcome.exit_code);
+    try expectEqual(report.RunStatus.baseline_failed, outcome.report.run.status);
+    try expectEqual(@as(usize, 0), outcome.report.mutants.len);
+    // The failing evidence is the ReleaseFast baseline command, flag included.
+    const cmds = outcome.report.baseline.commands;
+    try expectEqual(@as(usize, 1), cmds.len);
+    try expectEqualStrings("-Doptimize=fast", cmds[0].command.argv[cmds[0].command.argv.len - 1]);
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a mode-matrix baseline runs once per mode, mode-major in canonical order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(report.RunStatus.completed, outcome.report.run.status);
+    const cmds = outcome.report.baseline.commands;
+    try expectEqual(@as(usize, 2), cmds.len);
+    // Debug: the configured command verbatim (no flag); ReleaseFast: flag inserted.
+    try expectEqual(@as(usize, 3), cmds[0].command.argv.len);
+    try expectEqualStrings("-Doptimize=fast", cmds[1].command.argv[3]);
+    for (cmds) |c| try expectEqualStrings("zig build test", c.command.original);
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a mode-matrix baseline red in a later mode fails fast and records the executed prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const bx = runner.Executor{ .ctx = &env, .runFn = redUnderFastBaseline };
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{}, bx, mutantRunner(&env), observation());
+
+    try expectEqual(report.RunStatus.baseline_failed, outcome.report.run.status);
+    const cmds = outcome.report.baseline.commands;
+    try expectEqual(@as(usize, 2), cmds.len);
+    try expectEqual(report.CommandStatus.passed, cmds[0].status);
+    try expectEqual(report.CommandStatus.failed, cmds[1].status);
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
 // --- Orchestration / classification ---------------------------------------
 
 test "baseline failure exits 3 with a baseline_failed report and no mutants" {

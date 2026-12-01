@@ -11,6 +11,7 @@
 const std = @import("std");
 const command = @import("command.zig");
 const report = @import("report.zig");
+const safety_modes = @import("safety_modes.zig");
 const worker_pool = @import("worker_pool.zig");
 
 /// Bound for normalized command output excerpts (docs/SANDBOX_SECURITY.md).
@@ -242,29 +243,53 @@ pub fn classifyCommand(
 /// Run each configured command in order through `executor`, classify it, and
 /// derive the baseline status. The baseline passes only if every command passed;
 /// any failure, timeout, or compiler crash is a baseline failure (which blocks
-/// later mutation execution at the run/report layer).
+/// later mutation execution at the run/report layer). Runs in the compiler's
+/// default (Debug) mode; see `runBaselineModes` for mode-matrix runs.
 pub fn runBaseline(
     arena: std.mem.Allocator,
     executor: Executor,
     commands: []const []const u8,
     cwd: []const u8,
 ) BaselineError!BaselineResult {
+    return runBaselineModes(arena, executor, commands, cwd, &.{.Debug});
+}
+
+/// `runBaseline` for every mode a run will evaluate mutants in. A mutant can only
+/// be `killed` in mode M if the unmutated tests pass in mode M -- otherwise a
+/// suite that is already red under, say, ReleaseFast (a test relying on runtime
+/// safety checks) would report every mutant as killed. So the baseline runs each
+/// configured command once per mode, mode-major in the given (canonical) order,
+/// with the same optimize flag the mutant commands receive
+/// (`safety_modes.argvForMode`). Debug adds no flag, so a default single-mode
+/// run executes and records exactly the configured commands, as before.
+pub fn runBaselineModes(
+    arena: std.mem.Allocator,
+    executor: Executor,
+    commands: []const []const u8,
+    cwd: []const u8,
+    modes: []const report.Mode,
+) BaselineError!BaselineResult {
     var results: std.ArrayList(report.CommandResult) = .empty;
-    for (commands) |original| {
-        const parsed = try command.parse(arena, original);
-        const argv = switch (parsed) {
-            .ok => |a| a,
-            .invalid => return error.InvalidCommand,
-        };
-        const raw = executor.run(argv);
-        const result = try classifyCommand(arena, .baseline, original, argv, cwd, raw);
-        try results.append(arena, result);
-        // Fail-fast: a non-passing baseline command blocks the whole run, so the
-        // remaining baseline commands are not executed. Baseline commands are
-        // never recorded as `skipped` (report invariant), so the run shortens by
-        // truncation -- only the executed prefix ending at the failure is kept.
-        if (result.status != .passed) {
-            return .{ .status = .failed, .commands = try results.toOwnedSlice(arena) };
+    for (modes) |mode| {
+        for (commands) |original| {
+            // Parsed lazily (per command, in execution order) so a failing earlier
+            // command still reports `baseline_failed` before a later invalid one.
+            const parsed = try command.parse(arena, original);
+            const base_argv = switch (parsed) {
+                .ok => |a| a,
+                .invalid => return error.InvalidCommand,
+            };
+            const argv = try safety_modes.argvForMode(arena, base_argv, mode);
+            const raw = executor.run(argv);
+            const result = try classifyCommand(arena, .baseline, original, argv, cwd, raw);
+            try results.append(arena, result);
+            // Fail-fast: a non-passing baseline command blocks the whole run, so the
+            // remaining baseline commands are not executed. Baseline commands are
+            // never recorded as `skipped` (report invariant), so the run shortens by
+            // truncation -- only the executed prefix ending at the failure is kept.
+            if (result.status != .passed) {
+                return .{ .status = .failed, .commands = try results.toOwnedSlice(arena) };
+            }
         }
     }
     return .{

@@ -505,8 +505,9 @@ pub fn run(
     const matrix_modes = try safety_modes.matrixModes(arena, cfg.zig_modes, options.mode_override);
     const multi_mode = matrix_modes.len > 1;
 
-    // Baseline.
-    const baseline = runner.runBaseline(arena, baseline_executor, cfg.test_commands, obs.project_root) catch |err| switch (err) {
+    // Baseline, in every mode mutants will run in: a mutant is only `killed` in a
+    // mode where the unmutated tests are green.
+    const baseline = runner.runBaselineModes(arena, baseline_executor, cfg.test_commands, obs.project_root, matrix_modes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidCommand => return error.InvalidCommand,
     };
