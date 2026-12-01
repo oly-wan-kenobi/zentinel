@@ -1,0 +1,5 @@
+# Check out every text file with LF line endings on every OS. Windows runners
+# default to core.autocrlf=true, which turned every source file into CRLF:
+# `zig fmt --check` rejects CRLF, and the byte-exact snapshot and doctest
+# tests would see different bytes. Binary files are detected automatically.
+* text=auto eol=lf
