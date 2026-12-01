@@ -36,8 +36,8 @@ test "test declaration ranges classify production vs test-body offsets" {
     const ranges = try ast_backend.testDeclRanges(parsed, a);
     try expectEqual(@as(usize, 1), ranges.len);
 
-    const prod_plus: u32 = @intCast(std.mem.indexOf(u8, mixed_src, "a + b").? + 2);
-    const test_plus: u32 = @intCast(std.mem.indexOf(u8, mixed_src, "1 + 0").? + 2);
+    const prod_plus: u32 = @intCast(std.mem.find(u8, mixed_src, "a + b").? + 2);
+    const test_plus: u32 = @intCast(std.mem.find(u8, mixed_src, "1 + 0").? + 2);
     try expect(!ast_backend.inTestBody(ranges, prod_plus));
     try expect(ast_backend.inTestBody(ranges, test_plus));
 }
@@ -51,8 +51,8 @@ test "production candidates remain while test-body candidates are excluded" {
     defer parsed.deinit();
     const ranges = try ast_backend.testDeclRanges(parsed, a);
 
-    const prod_plus: u64 = @intCast(std.mem.indexOf(u8, mixed_src, "a + b").? + 2);
-    const test_plus: u64 = @intCast(std.mem.indexOf(u8, mixed_src, "1 + 0").? + 2);
+    const prod_plus: u64 = @intCast(std.mem.find(u8, mixed_src, "a + b").? + 2);
+    const test_plus: u64 = @intCast(std.mem.find(u8, mixed_src, "1 + 0").? + 2);
 
     const candidates = [_]mutant.Mutant{
         cand(prod_plus, prod_plus + 1),

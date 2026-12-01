@@ -217,7 +217,7 @@ fn windowsAbsolute(path: []const u8) bool {
 }
 
 fn outsideRoot(path: []const u8) bool {
-    if (std.fs.path.isAbsolute(path) or windowsAbsolute(path)) return true;
+    if (std.Io.Dir.path.isAbsolute(path) or windowsAbsolute(path)) return true;
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return true;
@@ -258,7 +258,7 @@ pub fn outputPathHasSymlink(io: std.Io, root_dir: std.Io.Dir, path: []const u8) 
         // is checked component-by-component too, matching how `outsideRoot`
         // tokenizes paths; otherwise a `dir\link` component would be stat'd as one
         // opaque name and its symlinked head missed.
-        const slash = std.mem.indexOfAnyPos(u8, path, start, "/\\") orelse path.len;
+        const slash = std.mem.findAnyPos(u8, path, start, "/\\") orelse path.len;
         if (slash > start) {
             // No-follow stat of the prefix ending at this component: only the
             // final component is checked for being a symlink, and we check every
@@ -287,7 +287,7 @@ pub fn pathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool 
 
 // Paths are normalized to forward slashes per docs/CONFIG_SPEC.md.
 fn normalizePath(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
+    if (std.mem.findScalar(u8, s, '\\') == null) return s;
     const out = try arena.dupe(u8, s);
     for (out) |*c| {
         if (c.* == '\\') c.* = '/';
@@ -321,11 +321,11 @@ fn expandMutators(arena: std.mem.Allocator, enabled: []const []const u8, diag: *
             // enabling it would silently emit zero mutants. Reject it instead so
             // every operator that loads can actually emit.
             if (op.stability != .stable) {
-                return fail(diag, .invalid_value, "mutators", "enabled", try std.fmt.allocPrint(arena, "operator '{s}' is preview-only and not yet emitted; only stable operators can be enabled", .{item}));
+                return fail(diag, .invalid_value, "mutators", "enabled", try arena.print("operator '{s}' is preview-only and not yet emitted; only stable operators can be enabled", .{item}));
             }
             try appendUnique(arena, &out, item);
         } else {
-            return fail(diag, .invalid_value, "mutators", "enabled", try std.fmt.allocPrint(arena, "unknown mutator name '{s}'", .{item}));
+            return fail(diag, .invalid_value, "mutators", "enabled", try arena.print("unknown mutator name '{s}'", .{item}));
         }
     }
     return out.toOwnedSlice(arena);

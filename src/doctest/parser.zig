@@ -44,7 +44,7 @@ pub fn parse(arena: std.mem.Allocator, file: []const u8, source: []const u8) std
     var i: usize = 0;
     var line_no: u32 = 0;
     while (i < source.len) {
-        const nl = std.mem.indexOfScalarPos(u8, source, i, '\n');
+        const nl = std.mem.findScalarPos(u8, source, i, '\n');
         const line = source[i..(nl orelse source.len)];
         const next = if (nl) |n| n + 1 else source.len;
         line_no += 1;
@@ -65,7 +65,7 @@ pub fn parse(arena: std.mem.Allocator, file: []const u8, source: []const u8) std
         var after_close: usize = source.len;
         var close_line: u32 = 0;
         while (j < source.len) {
-            const cnl = std.mem.indexOfScalarPos(u8, source, j, '\n');
+            const cnl = std.mem.findScalarPos(u8, source, j, '\n');
             const cline = source[j..(cnl orelse source.len)];
             const cnext = if (cnl) |n| n + 1 else source.len;
             jline += 1;
@@ -163,7 +163,7 @@ fn classify(
             }
         } else if (std.mem.startsWith(u8, tok, "case:")) {
             b.case_label = tok["case:".len..];
-        } else if (std.mem.indexOfScalar(u8, tok, ':') != null) {
+        } else if (std.mem.findScalar(u8, tok, ':') != null) {
             // key:value metadata is accepted and preserved via the raw info string.
         } else {
             unsupported = true;

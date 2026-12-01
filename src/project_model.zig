@@ -18,7 +18,7 @@ pub fn matchGlob(pattern: []const u8, path: []const u8) bool {
 
 /// First `/`-delimited segment of `s` (the whole string when there is no `/`).
 fn firstSegment(s: []const u8) []const u8 {
-    const i = std.mem.indexOfScalar(u8, s, '/') orelse return s;
+    const i = std.mem.findScalar(u8, s, '/') orelse return s;
     return s[0..i];
 }
 
@@ -26,7 +26,7 @@ fn firstSegment(s: []const u8) []const u8 {
 /// mirrors `std.mem.splitScalar`: `""` is a single empty segment, `"a/"` is
 /// `["a", ""]`, and `restSegments` of a slash-free string is `null` (exhausted).
 fn restSegments(s: []const u8) ?[]const u8 {
-    const i = std.mem.indexOfScalar(u8, s, '/') orelse return null;
+    const i = std.mem.findScalar(u8, s, '/') orelse return null;
     return s[i + 1 ..];
 }
 

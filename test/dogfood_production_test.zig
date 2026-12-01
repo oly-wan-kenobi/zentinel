@@ -15,9 +15,9 @@ fn readFile(a: std.mem.Allocator, path: []const u8) ![]u8 {
 /// The body of a top-level `fn <sig>` declaration: from the signature to the next
 /// top-level `fn ` boundary (all targeted functions in src/cli.zig are private `fn`).
 fn fnBody(src: []const u8, sig: []const u8) []const u8 {
-    const start = std.mem.indexOf(u8, src, sig) orelse return "";
+    const start = std.mem.find(u8, src, sig) orelse return "";
     const after = start + sig.len;
-    const end = std.mem.indexOf(u8, src[after..], "\nfn ") orelse (src.len - after);
+    const end = std.mem.find(u8, src[after..], "\nfn ") orelse (src.len - after);
     return src[start .. after + end];
 }
 
@@ -91,16 +91,16 @@ test "scripts/ci.sh is the canonical entrypoint running the required determinist
 
     const ci = try readFile(a, "scripts/ci.sh");
     // The required deterministic verification stages, in the documented order.
-    try expect(std.mem.indexOf(u8, ci, "zig fmt --check") != null);
-    try expect(std.mem.indexOf(u8, ci, "zig build") != null);
-    try expect(std.mem.indexOf(u8, ci, "zig build test") != null);
+    try expect(std.mem.find(u8, ci, "zig fmt --check") != null);
+    try expect(std.mem.find(u8, ci, "zig build") != null);
+    try expect(std.mem.find(u8, ci, "zig build test") != null);
     // Advisory dogfood stage is wired.
-    try expect(std.mem.indexOf(u8, ci, "dogfood") != null);
+    try expect(std.mem.find(u8, ci, "dogfood") != null);
     // Network-independent: the deterministic entrypoint never requires a remote
     // AI provider.
-    try expect(std.mem.indexOf(u8, ci, "remote_allowed = true") == null);
+    try expect(std.mem.find(u8, ci, "remote_allowed = true") == null);
     // A --list mode enumerates the stages without running them.
-    try expect(std.mem.indexOf(u8, ci, "--list") != null);
+    try expect(std.mem.find(u8, ci, "--list") != null);
 }
 
 test "CLI_SPEC enumerates the external-Zig command grouping and it matches cli.zig" {
@@ -111,21 +111,21 @@ test "CLI_SPEC enumerates the external-Zig command grouping and it matches cli.z
     // Doc: CLI_SPEC now has the authoritative "External Zig binary requirement"
     // enumeration that names which commands need the external zig binary.
     const spec = try readFile(a, "docs/CLI_SPEC.md");
-    try expect(std.mem.indexOf(u8, spec, "External Zig binary requirement") != null);
-    try expect(std.mem.indexOf(u8, spec, "list-mutants") != null);
+    try expect(std.mem.find(u8, spec, "External Zig binary requirement") != null);
+    try expect(std.mem.find(u8, spec, "list-mutants") != null);
     // FAILURE_MODES F-001 no longer uses the vague "commands that require Zig" and
     // instead points at the CLI_SPEC grouping.
     const fm = try readFile(a, "docs/FAILURE_MODES.md");
-    try expect(std.mem.indexOf(u8, fm, "External Zig binary requirement") != null);
+    try expect(std.mem.find(u8, fm, "External Zig binary requirement") != null);
 
     // Code ground truth the doc is describing: the external-zig fatal gate
     // (zig_version.fatalStatusLine) is called by `run` and `doctest` but NOT by
     // `list-mutants`, which uses only the embedded std.zig.Ast parser. If a future
     // edit moved the gate, this cross-check fails so the doc cannot silently drift.
     const cli = try readFile(a, "src/cli.zig");
-    try expect(std.mem.indexOf(u8, fnBody(cli, "fn runRun("), "fatalStatusLine") != null);
-    try expect(std.mem.indexOf(u8, fnBody(cli, "fn runDoctest("), "fatalStatusLine") != null);
-    try expect(std.mem.indexOf(u8, fnBody(cli, "fn runListMutants("), "fatalStatusLine") == null);
+    try expect(std.mem.find(u8, fnBody(cli, "fn runRun("), "fatalStatusLine") != null);
+    try expect(std.mem.find(u8, fnBody(cli, "fn runDoctest("), "fatalStatusLine") != null);
+    try expect(std.mem.find(u8, fnBody(cli, "fn runListMutants("), "fatalStatusLine") == null);
 }
 
 test "build.zig fails loudly instead of silently skipping unit tests when test/ is inaccessible" {
@@ -137,8 +137,8 @@ test "build.zig fails loudly instead of silently skipping unit tests when test/ 
     // A missing/unreadable test/ now panics (the silent `catch return` is gone) and
     // discovering zero test/**/*_test.zig files is a hard error, so `zig build test`
     // can no longer exit 0 having run none of the discovered unit tests.
-    try expect(std.mem.indexOf(u8, bz, "zig build test cannot discover unit tests") != null);
-    try expect(std.mem.indexOf(u8, bz, "no test/**/*_test.zig files discovered") != null);
+    try expect(std.mem.find(u8, bz, "zig build test cannot discover unit tests") != null);
+    try expect(std.mem.find(u8, bz, "no test/**/*_test.zig files discovered") != null);
 }
 
 test "advisory_dogfood surfaces dogfood stderr and blames infrastructure, not survivors" {
@@ -152,13 +152,13 @@ test "advisory_dogfood surfaces dogfood stderr and blames infrastructure, not su
     // through so an infrastructure/deterministic-core failure's real cause is
     // visible in the CI log. The old `>/dev/null 2>&1` swallowed BOTH streams,
     // making the actual build/crash/runtime error unrecoverable from the log.
-    try expect(std.mem.indexOf(u8, ci, "scripts/dogfood.sh >/dev/null") != null);
-    try expect(std.mem.indexOf(u8, ci, "2>&1") == null);
+    try expect(std.mem.find(u8, ci, "scripts/dogfood.sh >/dev/null") != null);
+    try expect(std.mem.find(u8, ci, "2>&1") == null);
 
     // dogfood.sh does not pass --fail-on-survivors, so survivors exit 0; a non-zero
     // status is therefore ALWAYS an infrastructure/deterministic-core error, never a
     // survivor. The advisory message must not misdirect developers to "review
     // survivors" -- it must name the real (infrastructure) failure mode.
-    try expect(std.mem.indexOf(u8, ci, "review survivors") == null);
-    try expect(std.mem.indexOf(u8, ci, "infrastructure") != null);
+    try expect(std.mem.find(u8, ci, "review survivors") == null);
+    try expect(std.mem.find(u8, ci, "infrastructure") != null);
 }

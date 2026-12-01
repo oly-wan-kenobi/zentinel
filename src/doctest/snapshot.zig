@@ -101,11 +101,11 @@ pub fn matchResultOutput(
 pub fn renderDiagnostic(arena: std.mem.Allocator, r: Result) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     if (r.diagnostic) |d| {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{s} at {s}:{d} ({s})\n", .{ d.code, d.file, d.line, d.case_id }));
+        try out.appendSlice(arena, try arena.print("{s} at {s}:{d} ({s})\n", .{ d.code, d.file, d.line, d.case_id }));
     } else {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "match at {s}:{d} ({s})\n", .{ r.file, r.line, r.case_id }));
+        try out.appendSlice(arena, try arena.print("match at {s}:{d} ({s})\n", .{ r.file, r.line, r.case_id }));
     }
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "mode: {s}\n", .{r.mode.toString()}));
+    try out.appendSlice(arena, try arena.print("mode: {s}\n", .{r.mode.toString()}));
     try out.appendSlice(arena, "--- expected (normalized) ---\n");
     try out.appendSlice(arena, std.mem.trimEnd(u8, r.normalized_expected, "\n"));
     try out.appendSlice(arena, "\n--- actual (normalized) ---\n");

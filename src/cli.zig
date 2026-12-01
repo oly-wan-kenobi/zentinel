@@ -116,12 +116,12 @@ fn inferProjectName(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, explici
             if (zentinel.projectNameEmbeddable(name)) return name;
         }
     }
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Resolve "." relative to the handle rather than realPath on the handle
     // itself: the process-cwd handle is the AT_FDCWD pseudo-fd on POSIX, which
     // has no path of its own.
     const len = dir.realPathFile(io, ".", &buf) catch return null;
-    const base = std.fs.path.basename(buf[0..len]);
+    const base = std.Io.Dir.path.basename(buf[0..len]);
     if (!zentinel.projectNameEmbeddable(base)) return null;
     return gpa.dupe(u8, base) catch null;
 }
@@ -136,7 +136,7 @@ fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globa
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (std.fs.path.isAbsolute(globals.root)) {
+    if (std.Io.Dir.path.isAbsolute(globals.root)) {
         var root_dir = dir.openDir(io, globals.root, .{ .iterate = true }) catch return resolved;
         defer root_dir.close(io);
         if (zentinel.config.pathEscapesRoot(io, root_dir, globals.config_path)) {
@@ -164,7 +164,7 @@ fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globa
 /// break legitimate absolute-root reads). A relative `path` keeps its defensive
 /// containment re-check against `dir`.
 fn readResolvedConfig(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ?[]const u8 {
-    if (std.fs.path.isAbsolute(path)) return dir.readFileAlloc(io, path, gpa, read_limit) catch null;
+    if (std.Io.Dir.path.isAbsolute(path)) return dir.readFileAlloc(io, path, gpa, read_limit) catch null;
     if (zentinel.config.pathEscapesRoot(io, dir, path)) return null;
     return dir.readFileAlloc(io, path, gpa, read_limit) catch null;
 }
@@ -484,7 +484,7 @@ fn buildObservation(gpa: std.mem.Allocator, io: std.Io, cfg_bytes: []const u8, z
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cfg_bytes, &digest, .{});
-    const config_hash = try std.fmt.allocPrint(gpa, "sha256:{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    const config_hash = try gpa.print("sha256:{s}", .{std.fmt.bytesToHex(digest, .lower)});
 
     return .{
         .run_id = run_id,
@@ -838,7 +838,7 @@ fn runRun(
     var result_store: zentinel.result_store.DiskResultStore = undefined;
     var results_dir_path: []const u8 = "";
     if (cache_active) {
-        results_dir_path = try std.fmt.allocPrint(gpa, "{s}/results", .{cfg.cache_directory});
+        results_dir_path = try gpa.print("{s}/results", .{cfg.cache_directory});
         result_store = .{ .io = io, .root_dir = root_dir, .dir_path = results_dir_path, .gpa = gpa };
         options.result_cache = result_store.store();
     }
@@ -902,7 +902,7 @@ fn runRun(
 
     // Write the JSON report to the resolved output path (under the project root).
     const json = try zentinel.report.toJson(gpa, outcome.report);
-    const out_path = options.output orelse try std.fmt.allocPrint(gpa, "{s}/report.json", .{cfg.report_output_dir});
+    const out_path = options.output orelse try gpa.print("{s}/report.json", .{cfg.report_output_dir});
     // Symlink-safe containment (F-3): the string-level --output check
     // (run_command.run -> OutputOutsideRoot) already rejected absolute and `..`
     // paths, but `writeFile` follows symlinks in the sub-path, so an in-tree
@@ -913,7 +913,7 @@ fn runRun(
         try stderr.writeAll("error: --output must stay within the project root\n");
         return 2;
     }
-    if (std.fs.path.dirname(out_path)) |parent| {
+    if (std.Io.Dir.path.dirname(out_path)) |parent| {
         root_dir.createDirPath(io, parent) catch {};
     }
     root_dir.writeFile(io, .{ .sub_path = out_path, .data = json }) catch |err| {
@@ -928,9 +928,9 @@ fn runRun(
     // The cache artifact goes under the configured cache.directory, not the
     // report output dir; the symlink-containment guard and parent-dir creation
     // below keep the write safe and best-effort.
-    const cache_path = try std.fmt.allocPrint(gpa, "{s}/cache.json", .{cfg.cache_directory});
+    const cache_path = try gpa.print("{s}/cache.json", .{cfg.cache_directory});
     if (!zentinel.config.pathEscapesRoot(io, root_dir, cache_path)) {
-        if (std.fs.path.dirname(cache_path)) |parent| root_dir.createDirPath(io, parent) catch {};
+        if (std.Io.Dir.path.dirname(cache_path)) |parent| root_dir.createDirPath(io, parent) catch {};
         root_dir.writeFile(io, .{ .sub_path = cache_path, .data = cache_json }) catch {};
     }
 
@@ -1158,7 +1158,7 @@ fn doctestWsFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) zentinel.
     w.root_dir.createDirPath(w.io, plan.dir) catch return error.WorkspaceCreateFailed;
     for (plan.files) |f| {
         if (zentinel.config.pathEscapesRoot(w.io, w.root_dir, f.rel_path)) return error.WorkspaceCreateFailed;
-        if (std.fs.path.dirname(f.rel_path)) |parent| {
+        if (std.Io.Dir.path.dirname(f.rel_path)) |parent| {
             w.root_dir.createDirPath(w.io, parent) catch return error.WorkspaceCreateFailed;
         }
         w.root_dir.writeFile(w.io, .{ .sub_path = f.rel_path, .data = f.contents }) catch return error.WorkspaceCreateFailed;
@@ -1213,7 +1213,7 @@ fn runAiCommand(
     // Read-side path containment (F-5): an out-of-root --input-report escapes the
     // project root, so reject it like the write-side --output guard.
     if (zentinel.readPathOutsideRootOption(inv.args)) |opt| {
-        return aiOptionError(stderr, try std.fmt.allocPrint(arena, "{s} must stay within the project root", .{opt}));
+        return aiOptionError(stderr, try arena.print("{s} must stay within the project root", .{opt}));
     }
 
     const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr)) orelse return 2;
@@ -1378,7 +1378,7 @@ fn runDoctestAi(
     // --file, or positional documentation path so reads honor the write-side
     // root-containment contract.
     if (zentinel.readPathOutsideRootOption(inv.args)) |opt| {
-        return aiOptionError(stderr, try std.fmt.allocPrint(arena, "{s} must stay within the project root", .{opt}));
+        return aiOptionError(stderr, try arena.print("{s} must stay within the project root", .{opt}));
     }
     if (doc_path) |d| {
         if (zentinel.config.isOutsideRoot(d)) return aiOptionError(stderr, "documentation path must stay within the project root");
@@ -1480,7 +1480,7 @@ fn runDoctestSurvivorAi(
     if (survivor_ref == null) return aiOptionError(stderr, "missing <survivor-ref>");
     // Read-side path containment (F-5): reject an out-of-root --input-report.
     if (zentinel.readPathOutsideRootOption(inv.args)) |opt| {
-        return aiOptionError(stderr, try std.fmt.allocPrint(arena, "{s} must stay within the project root", .{opt}));
+        return aiOptionError(stderr, try arena.print("{s} must stay within the project root", .{opt}));
     }
 
     const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr)) orelse return 2;
@@ -1578,7 +1578,7 @@ fn runDoctest(
         .text => "text",
         .json => "json",
     };
-    const command = try std.fmt.allocPrint(gpa, "zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label });
+    const command = try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label });
 
     var minimal_env = try zentinel.runner.minimalEnviron(gpa, parent_env);
     defer minimal_env.deinit();
@@ -1645,13 +1645,13 @@ const DoctestMutateCtx = struct {
 fn doctestMutateRelPath(gpa: std.mem.Allocator, mutated_source: []const u8) ?[]const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(mutated_source, &digest, .{});
-    return std.fmt.allocPrint(gpa, ".zig-cache/zentinel/doctest-mutate/{s}.zig", .{std.fmt.bytesToHex(digest[0..8], .lower)}) catch null;
+    return gpa.print(".zig-cache/zentinel/doctest-mutate/{s}.zig", .{std.fmt.bytesToHex(digest[0..8], .lower)}) catch null;
 }
 
 fn doctestMutateCommandFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.doctest.mutation_experiment.StableCommand {
     const rt: *DoctestMutateCtx = @ptrCast(@alignCast(ctx));
     const rel = doctestMutateRelPath(rt.gpa, mutated_source) orelse return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
-    const original = std.fmt.allocPrint(rt.gpa, "zig test {s}", .{rel}) catch return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
+    const original = rt.gpa.print("zig test {s}", .{rel}) catch return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
     const argv = rt.gpa.alloc([]const u8, 3) catch return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
     argv[0] = "zig";
     argv[1] = "test";
@@ -1667,7 +1667,7 @@ fn doctestMutateRunFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.runn
     const crash: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
     const rel = doctestMutateRelPath(rt.gpa, mutated_source) orelse return crash;
     if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, rel)) return crash;
-    if (std.fs.path.dirname(rel)) |parent| rt.root_dir.createDirPath(rt.io, parent) catch return crash;
+    if (std.Io.Dir.path.dirname(rel)) |parent| rt.root_dir.createDirPath(rt.io, parent) catch return crash;
     rt.root_dir.writeFile(rt.io, .{ .sub_path = rel, .data = mutated_source }) catch return crash;
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
     const result = std.process.run(rt.gpa, rt.io, .{
@@ -1768,7 +1768,7 @@ fn runDoctestMutate(
         try stderr.writeAll("error: doctest mutation report path must stay within the project root\n");
         return 2;
     }
-    if (std.fs.path.dirname(out_path)) |parent| root_dir.createDirPath(io, parent) catch {};
+    if (std.Io.Dir.path.dirname(out_path)) |parent| root_dir.createDirPath(io, parent) catch {};
     root_dir.writeFile(io, .{ .sub_path = out_path, .data = json }) catch |err| {
         try stderr.print("error: could not write doctest mutation report to {s}: {s}\n", .{ out_path, @errorName(err) });
         return 2;

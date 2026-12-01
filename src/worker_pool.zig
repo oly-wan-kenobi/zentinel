@@ -155,7 +155,7 @@ pub fn run(jobs: usize, count: usize, ctx: *anyopaque, task: Task) void {
 /// Every `workspaceRoot` for the run is nested under it, so a single deleteTree
 /// reclaims all leaves.
 pub fn workspaceRunBase(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, ".zig-cache/zentinel/workspaces/{s}", .{run_id});
+    return arena.print(".zig-cache/zentinel/workspaces/{s}", .{run_id});
 }
 
 /// Dedicated, content-addressed writable workspace root for one mutant run,
@@ -164,7 +164,7 @@ pub fn workspaceRunBase(arena: std.mem.Allocator, run_id: []const u8) std.mem.Al
 /// `{workspaceRunBase}/{mutant_id}` so the run-base deleteTree reclaims it.
 pub fn workspaceRoot(arena: std.mem.Allocator, run_id: []const u8, mutant_id: []const u8) std.mem.Allocator.Error![]const u8 {
     const base = try workspaceRunBase(arena, run_id);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ base, mutant_id });
+    return arena.print("{s}/{s}", .{ base, mutant_id });
 }
 
 /// The local Zig build cache for a workspace root, nested inside the root so a
@@ -174,7 +174,7 @@ pub fn workspaceRoot(arena: std.mem.Allocator, run_id: []const u8, mutant_id: []
 /// workspace) owns its `.zig-cache` independent of host env -- this is what makes
 /// the per-worker local-cache isolation contract true rather than aspirational.
 pub fn cacheDirIn(arena: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}/.zig-cache", .{root});
+    return arena.print("{s}/.zig-cache", .{root});
 }
 
 /// The local Zig output directory for a workspace root, nested inside the root so a
@@ -184,7 +184,7 @@ pub fn cacheDirIn(arena: std.mem.Allocator, root: []const u8) std.mem.Allocator.
 /// so output isolation is inherent. This builder is the canonical path used by tests
 /// and tools asserting that invariant.
 pub fn outDirIn(arena: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}/zig-out", .{root});
+    return arena.print("{s}/zig-out", .{root});
 }
 
 /// Directories whose entire subtree is excluded from a per-mutant workspace copy:
@@ -206,7 +206,7 @@ fn isExcludedDescentDir(basename: []const u8) bool {
 /// the prior `startsWith` check wrongly dropped such discovered sources, which
 /// then failed the patched write and misclassified the mutant `invalid`.
 pub fn excludedCopyPath(path: []const u8) bool {
-    const first = path[0 .. std.mem.indexOfScalar(u8, path, '/') orelse path.len];
+    const first = path[0 .. std.mem.findScalar(u8, path, '/') orelse path.len];
     return isExcludedDescentDir(first);
 }
 
@@ -293,7 +293,7 @@ pub fn createMutantWorkspace(
     // Ensure the mutated file's parent dir exists before the patched write:
     // `writeFile` does not create parents, so a missing parent would otherwise
     // fail the write and misclassify a real mutant as `invalid`.
-    if (std.fs.path.dirname(mutant_file)) |parent| try dir.createDirPath(io, parent);
+    if (std.Io.Dir.path.dirname(mutant_file)) |parent| try dir.createDirPath(io, parent);
     try dir.writeFile(io, .{ .sub_path = mutant_file, .data = patched });
     return .{ .rel = rel, .dir = dir };
 }

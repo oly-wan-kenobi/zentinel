@@ -111,7 +111,7 @@ test "every per-mutant workspaceRoot nests under the run's workspaceRunBase, sco
     const base = try wp.workspaceRunBase(a, "run_xxxxxxxxxxxxxxxxxxx0");
     try expectEqualStrings(".zig-cache/zentinel/workspaces/run_xxxxxxxxxxxxxxxxxxx0", base);
 
-    const prefix = try std.fmt.allocPrint(a, "{s}/", .{base});
+    const prefix = try a.print("{s}/", .{base});
     const r1 = try wp.workspaceRoot(a, "run_xxxxxxxxxxxxxxxxxxx0", "m_aaaaaaaaaaaaaaaaaaaaaaaaaa");
     const r2 = try wp.workspaceRoot(a, "run_xxxxxxxxxxxxxxxxxxx0", "m_bbbbbbbbbbbbbbbbbbbbbbbbbb");
     try expect(std.mem.startsWith(u8, r1, prefix));
@@ -272,7 +272,7 @@ test "scheduling evidence fixture matches the deterministic workspace layout" {
     const a = arena.allocator();
 
     const evidence = @embedFile("fixtures/worker_pool/scheduling_evidence.json");
-    try expect(std.mem.indexOf(u8, evidence, "independent of worker count") != null);
+    try expect(std.mem.find(u8, evidence, "independent of worker count") != null);
 
     // The committed isolation evidence must match what the module actually
     // produces, so the recorded schedule cannot drift from the implementation.
@@ -280,10 +280,10 @@ test "scheduling evidence fixture matches the deterministic workspace layout" {
     const ws_b = try wp.workspaceRoot(a, "run_evidence0000000000000", "m_bbbbbbbbbbbbbbbbbbbbbbbbbb");
     const cache_a = try wp.cacheDirIn(a, ws_a);
     const out_a = try wp.outDirIn(a, ws_a);
-    try expect(std.mem.indexOf(u8, evidence, ws_a) != null);
-    try expect(std.mem.indexOf(u8, evidence, ws_b) != null);
-    try expect(std.mem.indexOf(u8, evidence, cache_a) != null);
-    try expect(std.mem.indexOf(u8, evidence, out_a) != null);
+    try expect(std.mem.find(u8, evidence, ws_a) != null);
+    try expect(std.mem.find(u8, evidence, ws_b) != null);
+    try expect(std.mem.find(u8, evidence, cache_a) != null);
+    try expect(std.mem.find(u8, evidence, out_a) != null);
 }
 
 test "a failing unit is visible at its index and never drops other units" {

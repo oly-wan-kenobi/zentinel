@@ -21,7 +21,7 @@ whether they would *notice if it broke*.
 ```sh
 git clone https://github.com/oly-wan-kenobi/zentinel
 cd zentinel
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 # binary at zig-out/bin/zentinel — put it on your PATH
 ```
 

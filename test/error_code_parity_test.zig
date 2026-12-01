@@ -88,13 +88,13 @@ fn documentedCodes(arena: std.mem.Allocator) ![]DocCode {
         // Only table rows carry codes; a row begins with `|`.
         const trimmed = std.mem.trimStart(u8, line, " ");
         if (!std.mem.startsWith(u8, trimmed, "|")) continue;
-        const tick = std.mem.indexOfScalar(u8, trimmed, '`') orelse continue;
+        const tick = std.mem.findScalar(u8, trimmed, '`') orelse continue;
         var end = tick + 1;
         while (end < trimmed.len and trimmed[end] != '`') end += 1;
         if (end >= trimmed.len) continue;
         const code = trimmed[tick + 1 .. end];
         if (!std.mem.startsWith(u8, code, "ZNTL_")) continue;
-        const reserved = std.mem.indexOf(u8, line, "reserved") != null;
+        const reserved = std.mem.find(u8, line, "reserved") != null;
         try list.append(arena, .{ .code = code, .reserved = reserved });
     }
     return list.toOwnedSlice(arena);

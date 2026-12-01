@@ -42,7 +42,7 @@ pub const DiskResultStore = struct {
     }
 
     fn entryPath(self: *DiskResultStore, buf: []u8, key: []const u8) ?[]const u8 {
-        return std.fmt.bufPrint(buf, "{s}/{s}.json", .{ self.dir_path, key }) catch null;
+        return std.mem.print(buf, "{s}/{s}.json", .{ self.dir_path, key }) catch null;
     }
 
     pub fn get(self: *DiskResultStore, key: []const u8) ?[]const u8 {
@@ -80,7 +80,7 @@ pub const DiskResultStore = struct {
         // corrupt entry. Rename is atomic on POSIX/Windows, so a reader always
         // sees either the previous complete entry or the new one, never a mix.
         // `tmp_buf` is distinct from `path_buf` so formatting does not alias.
-        const tmp = std.fmt.bufPrint(&tmp_buf, "{s}.{x}.tmp", .{ path, std.Thread.getCurrentId() }) catch return;
+        const tmp = std.mem.print(&tmp_buf, "{s}.{x}.tmp", .{ path, std.Thread.getCurrentId() }) catch return;
         self.root_dir.writeFile(self.io, .{ .sub_path = tmp, .data = bytes }) catch return;
         self.root_dir.rename(tmp, self.root_dir, path, self.io) catch {
             self.root_dir.deleteFile(self.io, tmp) catch {};

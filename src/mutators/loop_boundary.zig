@@ -139,10 +139,10 @@ fn rangeEnd(
     // unchecked add/sub would panic in-process and abort the whole candidate-generation
     // pass on a legal source literal.
     if (std.math.add(u128, value, 1)) |plus| {
-        try emitRange(collector, file, span, text, try std.fmt.allocPrint(collector.allocator, "{d}", .{plus}));
+        try emitRange(collector, file, span, text, try collector.allocator.print("{d}", .{plus}));
     } else |_| {}
     if (std.math.sub(u128, value, 1)) |minus| {
-        try emitRange(collector, file, span, text, try std.fmt.allocPrint(collector.allocator, "{d}", .{minus}));
+        try emitRange(collector, file, span, text, try collector.allocator.print("{d}", .{minus}));
     } else |_| {}
 }
 

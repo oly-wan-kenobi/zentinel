@@ -384,8 +384,8 @@ fn matchPem(text: []const u8, start: usize) ?usize {
     const begin = "-----BEGIN";
     if (!std.mem.startsWith(u8, text[start..], begin)) return null;
     const end_marker = "-----END";
-    const end_at = std.mem.indexOfPos(u8, text, start + begin.len, end_marker) orelse return null;
-    const closing = std.mem.indexOfPos(u8, text, end_at + end_marker.len, "-----") orelse return null;
+    const end_at = std.mem.findPos(u8, text, start + begin.len, end_marker) orelse return null;
+    const closing = std.mem.findPos(u8, text, end_at + end_marker.len, "-----") orelse return null;
     return closing + "-----".len;
 }
 

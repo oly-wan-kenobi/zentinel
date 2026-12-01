@@ -66,7 +66,7 @@ fn addIntegrationTest(
     zentinel_mod: *std.Build.Module,
     exe: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
 ) void {
     const opts = b.addOptions();
     opts.addOptionPath("zentinel_exe", exe.getEmittedBin());
@@ -101,7 +101,7 @@ fn addFixtureCheck(
     test_step: *std.Build.Step,
     path: []const u8,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
 ) void {
     const fixture_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -119,7 +119,7 @@ fn addDiscoveredTests(
     test_step: *std.Build.Step,
     zentinel_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
 ) void {
     const io = b.graph.io;
     // A missing/unreadable test/ must fail the build, not silently skip every unit
@@ -186,10 +186,10 @@ fn addDiscoveredTests(
 fn manifestVersion() []const u8 {
     const zon = @embedFile("build.zig.zon");
     const needle = ".version = \"";
-    const start = std.mem.indexOf(u8, zon, needle) orelse
+    const start = std.mem.find(u8, zon, needle) orelse
         @panic("build.zig.zon has no .version field");
     const value_start = start + needle.len;
-    const value_end = std.mem.indexOfScalarPos(u8, zon, value_start, '"') orelse
+    const value_end = std.mem.findScalarPos(u8, zon, value_start, '"') orelse
         @panic("build.zig.zon .version field has no closing quote");
     return zon[value_start..value_end];
 }

@@ -308,10 +308,10 @@ test "redaction redacts default patterns and fails closed on an unsupported patt
 
     const patterns = [_][]const u8{ "(?i)api[_-]?key", "(?i)token" };
     const r = try redaction.redact(a, "set API_KEY=secret and token=abc here", &patterns);
-    try expect(std.mem.indexOf(u8, r.text, "secret") != null); // only the secret name is redacted, not values
-    try expect(std.mem.indexOf(u8, r.text, "API_KEY") == null);
-    try expect(std.mem.indexOf(u8, r.text, "token") == null);
-    try expect(std.mem.indexOf(u8, r.text, redaction.marker) != null);
+    try expect(std.mem.find(u8, r.text, "secret") != null); // only the secret name is redacted, not values
+    try expect(std.mem.find(u8, r.text, "API_KEY") == null);
+    try expect(std.mem.find(u8, r.text, "token") == null);
+    try expect(std.mem.find(u8, r.text, redaction.marker) != null);
     try expectEqual(@as(usize, 2), r.applied.len);
 
     // An unsupported regex construct fails closed so the AI flow aborts.
@@ -343,8 +343,7 @@ test "value-shaped secrets are redacted from AI context even without a label" {
     ;
     const pem_body = "b3BlbnNzaC1rZXktdjEA";
 
-    const text = try std.fmt.allocPrint(
-        a,
+    const text = try a.print(
         "runner stderr: gh={s} aws={s} anthropic={s} jwt={s}\n{s}\n",
         .{ github, aws, anthropic, jwt, pem },
     );
@@ -352,21 +351,21 @@ test "value-shaped secrets are redacted from AI context even without a label" {
     const r = try redaction.redact(a, text, &patterns);
 
     // Each realistic secret VALUE must be gone, regardless of the missing label.
-    try expect(std.mem.indexOf(u8, r.text, github) == null);
-    try expect(std.mem.indexOf(u8, r.text, aws) == null);
-    try expect(std.mem.indexOf(u8, r.text, anthropic) == null);
-    try expect(std.mem.indexOf(u8, r.text, jwt) == null);
-    try expect(std.mem.indexOf(u8, r.text, pem_body) == null);
-    try expect(std.mem.indexOf(u8, r.text, redaction.marker) != null);
+    try expect(std.mem.find(u8, r.text, github) == null);
+    try expect(std.mem.find(u8, r.text, aws) == null);
+    try expect(std.mem.find(u8, r.text, anthropic) == null);
+    try expect(std.mem.find(u8, r.text, jwt) == null);
+    try expect(std.mem.find(u8, r.text, pem_body) == null);
+    try expect(std.mem.find(u8, r.text, redaction.marker) != null);
     // Non-secret context around the secrets is preserved.
-    try expect(std.mem.indexOf(u8, r.text, "runner stderr:") != null);
+    try expect(std.mem.find(u8, r.text, "runner stderr:") != null);
 
     // The real AI-context path (redact then cap) redacts the same values, so the
     // bounded evidence excerpt a provider receives never carries them.
     const capped = try context.redactAndCap(a, text, &patterns, context.excerpt_limit);
-    try expect(std.mem.indexOf(u8, capped, github) == null);
-    try expect(std.mem.indexOf(u8, capped, aws) == null);
-    try expect(std.mem.indexOf(u8, capped, anthropic) == null);
+    try expect(std.mem.find(u8, capped, github) == null);
+    try expect(std.mem.find(u8, capped, aws) == null);
+    try expect(std.mem.find(u8, capped, anthropic) == null);
 
     // Value-shape detection does not weaken the fail-closed compile contract: a
     // malformed configured pattern still aborts the flow, even when the text
@@ -386,14 +385,14 @@ test "additional credential shapes (OpenAI, Slack, Google) are redacted by value
     const slack = "xoxb-1234567890-ABCDEFGHIJKLMNOP";
     const google = "AIzaSyA1234567890abcdefGHIJKLMNOPQRSTUV";
 
-    const text = try std.fmt.allocPrint(a, "leak openai={s} classic={s} slack={s} google={s}", .{ openai, openai_classic, slack, google });
+    const text = try a.print("leak openai={s} classic={s} slack={s} google={s}", .{ openai, openai_classic, slack, google });
     const r = try redaction.redact(a, text, &patterns);
-    try expect(std.mem.indexOf(u8, r.text, openai) == null);
-    try expect(std.mem.indexOf(u8, r.text, openai_classic) == null);
-    try expect(std.mem.indexOf(u8, r.text, slack) == null);
-    try expect(std.mem.indexOf(u8, r.text, google) == null);
+    try expect(std.mem.find(u8, r.text, openai) == null);
+    try expect(std.mem.find(u8, r.text, openai_classic) == null);
+    try expect(std.mem.find(u8, r.text, slack) == null);
+    try expect(std.mem.find(u8, r.text, google) == null);
     try expect(r.builtin_matched);
-    try expect(std.mem.indexOf(u8, r.text, "leak openai=") != null);
+    try expect(std.mem.find(u8, r.text, "leak openai=") != null);
 
     // A short `sk-` fragment that is not key-shaped must be left untouched.
     const benign = try redaction.redact(a, "use sk-12 today", &patterns);
@@ -585,15 +584,15 @@ test "redactField normalizes paths, scrubs secret values, and logs both kinds" {
     // normalized to <path> and the normalization is recorded.
     var log = context.RedactionLog.init(a);
     const out = try context.redactField(a, "/Users/dev/ghp_abcdefghijklmnopqrstuvwxyz0123/x.zig", &.{}, &log);
-    try expect(std.mem.indexOf(u8, out, "/Users/") == null);
-    try expect(std.mem.indexOf(u8, out, "ghp_abcdefghij") == null);
+    try expect(std.mem.find(u8, out, "/Users/") == null);
+    try expect(std.mem.find(u8, out, "ghp_abcdefghij") == null);
     try expect(hasLabel(log.applied(), context.label_absolute_path));
 
     // A bare secret token (no path) is scrubbed and recorded as secret_value, even
     // with no configured patterns -- the built-in value matchers always run.
     var log2 = context.RedactionLog.init(a);
     const out2 = try context.redactField(a, "key=ghp_abcdefghijklmnopqrstuvwxyz0123", &.{}, &log2);
-    try expect(std.mem.indexOf(u8, out2, "ghp_abcdefghij") == null);
+    try expect(std.mem.find(u8, out2, "ghp_abcdefghij") == null);
     try expect(hasLabel(log2.applied(), context.label_secret_value));
 }
 

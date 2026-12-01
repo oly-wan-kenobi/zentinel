@@ -409,7 +409,7 @@ pub fn isoTimestamp(gpa: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]c
     const yd = es.getEpochDay().calculateYearDay();
     const md = yd.calculateMonthDay();
     const day = es.getDaySeconds();
-    return std.fmt.allocPrint(gpa, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return gpa.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         yd.year, md.month.numeric(), md.day_index + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(),
     });
 }
@@ -462,7 +462,7 @@ fn normalizeDurations(arena: std.mem.Allocator, text: []const u8) std.mem.Alloca
 /// value is not a string.
 fn extractStringKeyValue(text: []const u8, key: []const u8) ?[]const u8 {
     var stack: [16]u8 = undefined;
-    const needle = std.fmt.bufPrint(&stack, "\"{s}\":", .{key}) catch return null;
+    const needle = std.mem.print(&stack, "\"{s}\":", .{key}) catch return null;
     var i: usize = 0;
     while (i + needle.len <= text.len) : (i += 1) {
         if (!std.mem.startsWith(u8, text[i..], needle)) continue;
@@ -497,7 +497,7 @@ fn replaceAll(arena: std.mem.Allocator, text: []const u8, needle: []const u8, re
 
 /// Replace the quoted string value following `"key":` with `"<placeholder>"`.
 fn replaceKeyStringValue(arena: std.mem.Allocator, text: []const u8, key: []const u8, placeholder: []const u8) std.mem.Allocator.Error![]const u8 {
-    const needle = try std.fmt.allocPrint(arena, "\"{s}\":", .{key});
+    const needle = try arena.print("\"{s}\":", .{key});
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {

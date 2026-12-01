@@ -144,7 +144,7 @@ test "duplicate keys in the same section are rejected, not silently first-wins" 
     // at the redefinition line.
     var pdiag: zentinel.config_toml.Diagnostic = .{};
     try expectError(error.ParseError, zentinel.config_toml.parse(a, "[a]\nx = 1\nx = 2\n", &pdiag));
-    try expect(std.mem.indexOf(u8, pdiag.message, "duplicate") != null);
+    try expect(std.mem.find(u8, pdiag.message, "duplicate") != null);
     try expectEqual(@as(usize, 3), pdiag.line);
 
     // Not over-broad: the SAME key name under a DIFFERENT section is a distinct
@@ -206,7 +206,7 @@ test "an unknown string escape is a parse error, not silently kept" {
     // `\z` is not a TOML basic escape; it must fail rather than pass through verbatim.
     var diag: zentinel.config_toml.Diagnostic = .{};
     try expectError(error.ParseError, zentinel.config_toml.parse(a, "[s]\nx = \"a\\zb\"\n", &diag));
-    try expect(std.mem.indexOf(u8, diag.message, "escape") != null);
+    try expect(std.mem.find(u8, diag.message, "escape") != null);
 }
 
 test "unknown key is rejected" {

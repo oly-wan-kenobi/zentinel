@@ -366,8 +366,8 @@ test "cache diagnostics live only under diagnostics.cache" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const json = try report.toJson(arena.allocator(), completedReport(&no_mutants));
-    try expect(std.mem.indexOf(u8, json, "\"diagnostics\"") != null);
-    try expect(std.mem.indexOf(u8, json, "\"cache\"") != null);
+    try expect(std.mem.find(u8, json, "\"diagnostics\"") != null);
+    try expect(std.mem.find(u8, json, "\"cache\"") != null);
 }
 
 test "test_selection carries exactly the documented fields" {

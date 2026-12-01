@@ -61,7 +61,7 @@ fn quoteGeneratedPath(arena: std.mem.Allocator, file: []const u8) std.mem.Alloca
 
 /// The generated same-file command for a file, rendered for report evidence.
 pub fn generatedCommand(arena: std.mem.Allocator, file: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "zig test {s}", .{try quoteGeneratedPath(arena, file)});
+    return arena.print("zig test {s}", .{try quoteGeneratedPath(arena, file)});
 }
 
 /// Shell-free argv for the generated same-file command. The path is never

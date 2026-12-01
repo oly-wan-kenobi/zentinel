@@ -17,7 +17,7 @@ fn readFixture(a: std.mem.Allocator) ![]const u8 {
 }
 
 fn plusMutant(source: []const u8) mutant.Mutant {
-    const at: u32 = @intCast(std.mem.indexOf(u8, source, "a + b").? + 2); // the `+`
+    const at: u32 = @intCast(std.mem.find(u8, source, "a + b").? + 2); // the `+`
     return .{
         .id = "",
         .backend = .ast,
@@ -40,8 +40,8 @@ test "applies a single mutation to a copied workspace" {
 
     const source = try readFixture(a);
     const patched = try sandbox.apply(a, source, plusMutant(source));
-    try expect(std.mem.indexOf(u8, patched, "a - b") != null);
-    try expect(std.mem.indexOf(u8, patched, "a + b") == null);
+    try expect(std.mem.find(u8, patched, "a - b") != null);
+    try expect(std.mem.find(u8, patched, "a + b") == null);
 
     // Write the patched copy into an isolated workspace and read it back.
     var tmp = std.testing.tmpDir(.{});
@@ -258,7 +258,7 @@ test "every stable source-slice operator's Mutant.original survives parse teardo
     // apply cleanly. A revert of the Collector.add() dup fails here for every
     // operator (poisoned `original` is not a substring and breaks sandbox.apply).
     for (mutants) |m| {
-        try expect(std.mem.indexOf(u8, teardown_all_source, m.original) != null);
+        try expect(std.mem.find(u8, teardown_all_source, m.original) != null);
         _ = try sandbox.apply(ca, teardown_all_source, m);
     }
 }

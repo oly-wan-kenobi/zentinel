@@ -62,7 +62,7 @@ pub fn render(arena: std.mem.Allocator, rep: report.Report, strict: bool) std.me
 }
 
 fn emitMutant(arena: std.mem.Allocator, out: *std.ArrayList(u8), m: report.Mutant, strict: bool) std.mem.Allocator.Error!void {
-    const name = try std.fmt.allocPrint(arena, "{d} {s} {s}:{d}", .{ m.display_id, m.operator, m.file, m.span.line_start });
+    const name = try arena.print("{d} {s} {s}:{d}", .{ m.display_id, m.operator, m.file, m.span.line_start });
     try out.print(arena, "  <testcase classname=\"zentinel.mutant\" name=\"{s}\">\n", .{try escapeAttr(arena, name)});
 
     // Properties: mutant + per-command structured evidence.
@@ -78,16 +78,16 @@ fn emitMutant(arena: std.mem.Allocator, out: *std.ArrayList(u8), m: report.Mutan
     // so it sits alongside backend/operator rather than in the status element.
     try prop(arena, out, "expected_compile", @tagName(m.expected_compile));
     try prop(arena, out, "phase", @tagName(m.result.phase));
-    try prop(arena, out, "command_count", try std.fmt.allocPrint(arena, "{d}", .{m.result.commands.len}));
+    try prop(arena, out, "command_count", try arena.print("{d}", .{m.result.commands.len}));
     for (m.result.commands, 0..) |c, i| {
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_original", .{i}), c.command.original);
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_argv", .{i}), try joinArgv(arena, c.command.argv));
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_cwd", .{i}), c.command.cwd);
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_environment_policy", .{i}), @tagName(c.command.environment_policy));
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_shell", .{i}), if (c.command.shell) "true" else "false");
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_status", .{i}), @tagName(c.status));
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_phase", .{i}), @tagName(c.phase));
-        try prop(arena, out, try std.fmt.allocPrint(arena, "command_{d}_skip_reason", .{i}), c.skip_reason orelse "");
+        try prop(arena, out, try arena.print("command_{d}_original", .{i}), c.command.original);
+        try prop(arena, out, try arena.print("command_{d}_argv", .{i}), try joinArgv(arena, c.command.argv));
+        try prop(arena, out, try arena.print("command_{d}_cwd", .{i}), c.command.cwd);
+        try prop(arena, out, try arena.print("command_{d}_environment_policy", .{i}), @tagName(c.command.environment_policy));
+        try prop(arena, out, try arena.print("command_{d}_shell", .{i}), if (c.command.shell) "true" else "false");
+        try prop(arena, out, try arena.print("command_{d}_status", .{i}), @tagName(c.status));
+        try prop(arena, out, try arena.print("command_{d}_phase", .{i}), @tagName(c.phase));
+        try prop(arena, out, try arena.print("command_{d}_skip_reason", .{i}), c.skip_reason orelse "");
     }
     try out.appendSlice(arena, "    </properties>\n");
 

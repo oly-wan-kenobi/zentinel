@@ -30,10 +30,10 @@ test "help lists the real doctest subcommands and report formats" {
         "doctest explain-survivor",
         "doctest --mutate",
     }) |sub| {
-        try std.testing.expect(std.mem.indexOf(u8, h, sub) != null);
+        try std.testing.expect(std.mem.find(u8, h, sub) != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, h, "run --report <text|json|jsonl|junit>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h, "doctest --format <text|json>") != null);
+    try std.testing.expect(std.mem.find(u8, h, "run --report <text|json|jsonl|junit>") != null);
+    try std.testing.expect(std.mem.find(u8, h, "doctest --format <text|json>") != null);
 }
 
 test "version output is the policy-only composition" {
@@ -61,7 +61,7 @@ test "init refuses to overwrite an existing config without --force" {
     const out = dispatch(&[_][]const u8{"init"}, true);
     try std.testing.expectEqual(@as(u8, 2), out.exit_code);
     try std.testing.expect(!out.write_config);
-    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "--force") != null);
+    try std.testing.expect(std.mem.find(u8, out.stderr, "--force") != null);
 }
 
 test "init --force overwrites an existing config with the default template" {
@@ -219,8 +219,8 @@ test "doctest missing-file diagnostics redact secret-like path values" {
 
     const secret_path = "docs/ghp_abcdefghijklmnopqrstuvwxyz0123456789/missing.md";
     const redacted = try zentinel.redactCliDiagnosticPath(a, secret_path);
-    try std.testing.expect(std.mem.indexOf(u8, redacted, secret_path) == null);
-    try std.testing.expect(std.mem.indexOf(u8, redacted, "[REDACTED]") != null or std.mem.indexOf(u8, redacted, "<path>") != null);
+    try std.testing.expect(std.mem.find(u8, redacted, secret_path) == null);
+    try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null or std.mem.find(u8, redacted, "<path>") != null);
 }
 
 test "cleanup warning text is a stable CLI diagnostic" {
@@ -278,10 +278,10 @@ test "every command help block is a deterministic plain usage block" {
     for (std.enums.values(zentinel.HelpTopic)) |topic| {
         const h = zentinel.commandHelpText(topic);
         try std.testing.expect(std.mem.startsWith(u8, h, "zentinel "));
-        try std.testing.expect(std.mem.indexOf(u8, h, "Usage:\n  zentinel") != null);
-        try std.testing.expect(std.mem.indexOf(u8, h, "Options:") != null);
+        try std.testing.expect(std.mem.find(u8, h, "Usage:\n  zentinel") != null);
+        try std.testing.expect(std.mem.find(u8, h, "Options:") != null);
         // Plain text only: no ANSI escapes in snapshot-stable help (S-303).
-        try std.testing.expect(std.mem.indexOfScalar(u8, h, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, h, 0x1b) == null);
         try std.testing.expect(std.mem.endsWith(u8, h, "\n"));
     }
 }
@@ -300,29 +300,29 @@ test "run --help documents the parser's run options and not the rejected --backe
         "--verbose",
         "--quiet",
     }) |flag| {
-        try std.testing.expect(std.mem.indexOf(u8, h, flag) != null);
+        try std.testing.expect(std.mem.find(u8, h, flag) != null);
     }
     // run rejects --backend (list-mutants-only), so help must not advertise it.
-    try std.testing.expect(std.mem.indexOf(u8, h, "--backend") == null);
+    try std.testing.expect(std.mem.find(u8, h, "--backend") == null);
 }
 
 test "init, list-mutants, doctest, and AI help blocks list their owned options" {
     const init_h = zentinel.commandHelpText(.init);
     for ([_][]const u8{ "--force", "--name <name>", "--test-command <command>", "--backend <ast>" }) |flag| {
-        try std.testing.expect(std.mem.indexOf(u8, init_h, flag) != null);
+        try std.testing.expect(std.mem.find(u8, init_h, flag) != null);
     }
     const lm = zentinel.commandHelpText(.list_mutants);
     for ([_][]const u8{ "--operator <name>", "--format <text|json>", "--backend <ast|zir>" }) |flag| {
-        try std.testing.expect(std.mem.indexOf(u8, lm, flag) != null);
+        try std.testing.expect(std.mem.find(u8, lm, flag) != null);
     }
     const dt = zentinel.commandHelpText(.doctest);
     for ([_][]const u8{ "--file <path>", "--case <case-ref>", "--format <text|json>", "--mutate" }) |flag| {
-        try std.testing.expect(std.mem.indexOf(u8, dt, flag) != null);
+        try std.testing.expect(std.mem.find(u8, dt, flag) != null);
     }
     for ([_]zentinel.HelpTopic{ .explain, .suggest, .review_tests }) |topic| {
         const h = zentinel.commandHelpText(topic);
         for ([_][]const u8{ "--ai-provider <disabled|stub|local|remote>", "--input-report <path>", "--format <text|json>" }) |flag| {
-            try std.testing.expect(std.mem.indexOf(u8, h, flag) != null);
+            try std.testing.expect(std.mem.find(u8, h, flag) != null);
         }
     }
 }
@@ -344,7 +344,7 @@ test "an unknown command with --help keeps its deterministic unknown-command fai
 }
 
 test "top-level help points at per-command help" {
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         zentinel.help_text,
         "Run 'zentinel <command> --help' for command-specific options.",
@@ -408,9 +408,9 @@ test "initConfigText substitutes the inferred project name and nothing else" {
     const a = arena_state.allocator();
 
     const text = try zentinel.initConfigText(a, null, "myproj");
-    try std.testing.expect(std.mem.indexOf(u8, text, "name = \"myproj\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "name = \"example\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "commands = [\"zig build test\"]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "name = \"myproj\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "name = \"example\"") == null);
+    try std.testing.expect(std.mem.find(u8, text, "commands = [\"zig build test\"]") != null);
 
     // Null and the template's own default keep the config byte-identical.
     try std.testing.expectEqualStrings(zentinel.default_config, try zentinel.initConfigText(a, null, null));
@@ -418,6 +418,6 @@ test "initConfigText substitutes the inferred project name and nothing else" {
 
     // Name and test-command substitutions compose.
     const both = try zentinel.initConfigText(a, "zig build test -Dfoo", "myproj");
-    try std.testing.expect(std.mem.indexOf(u8, both, "name = \"myproj\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, both, "commands = [\"zig build test -Dfoo\"]") != null);
+    try std.testing.expect(std.mem.find(u8, both, "name = \"myproj\"") != null);
+    try std.testing.expect(std.mem.find(u8, both, "commands = [\"zig build test -Dfoo\"]") != null);
 }

@@ -181,8 +181,8 @@ test "the applied errdefer_remove mutant is syntactically valid -- no dangling s
     // Apply the candidate and re-parse: the mutated statement must be exactly
     // `errdefer {}` (a complete statement), never `errdefer {};`.
     const mutated = try zentinel.sandbox.apply(a, src, c[0]);
-    try expect(std.mem.indexOf(u8, mutated, "errdefer {};") == null);
-    try expect(std.mem.indexOf(u8, mutated, "errdefer {}\n") != null);
+    try expect(std.mem.find(u8, mutated, "errdefer {};") == null);
+    try expect(std.mem.find(u8, mutated, "errdefer {}\n") != null);
     var reparsed = try ast_backend.parse(std.testing.allocator, "f.zig", mutated);
     defer reparsed.deinit();
     try expect(reparsed.ok()); // no parse errors -> the applied mutant is valid Zig

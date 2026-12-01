@@ -500,8 +500,7 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
             .operator = "injected",
             .span_start = 0,
             .span_end = 0,
-            .reason = try std.fmt.allocPrint(
-                arena,
+            .reason = try arena.print(
                 "{d} ZIR instruction(s) with no source operator dropped (compiler-injected bounds/range checks)",
                 .{injected_count},
             ),
@@ -697,5 +696,5 @@ pub fn diagnosticsToJson(arena: std.mem.Allocator, diagnostics: []const Diagnost
 /// so the note format is directly testable rather than only reachable end-to-end
 /// through the binary.
 pub fn renderDiagnosticNote(arena: std.mem.Allocator, d: Diagnostic) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(arena, "note[{s}]: {s} at {s}:{d}..{d} ({s})\n", .{ d.code, d.operator, d.file, d.span_start, d.span_end, d.reason });
+    return arena.print("note[{s}]: {s} at {s}:{d}..{d} ({s})\n", .{ d.code, d.operator, d.file, d.span_start, d.span_end, d.reason });
 }

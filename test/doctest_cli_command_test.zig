@@ -204,13 +204,13 @@ test "--case selects by durable id and by anchor-line source ref; expectation li
     try expectEqualStrings(first.id, by_id.report.cases[0].id);
 
     // Select by anchor-line source ref.
-    const anchor_ref = try std.fmt.allocPrint(a, "test/fixtures/doctest/cli/select.md:{d}", .{first.line_start});
+    const anchor_ref = try a.print("test/fixtures/doctest/cli/select.md:{d}", .{first.line_start});
     const by_ref = try runFile(a, "test/fixtures/doctest/cli/select.md", .{ .file = "test/fixtures/doctest/cli/select.md", .case_ref = anchor_ref });
     try expectEqual(@as(usize, 1), by_ref.report.cases.len);
     try expectEqualStrings(first.id, by_ref.report.cases[0].id);
 
     // A source ref pointing at the expectation block line (anchor + 4) resolves nothing.
-    const exp_ref = try std.fmt.allocPrint(a, "test/fixtures/doctest/cli/select.md:{d}", .{first.line_start + 4});
+    const exp_ref = try a.print("test/fixtures/doctest/cli/select.md:{d}", .{first.line_start + 4});
     const src = try readFixture(a, "test/fixtures/doctest/cli/select.md");
     try std.testing.expectError(error.CaseNotFound, dc.run(a, .{ .file = "x", .case_ref = exp_ref }, "test/fixtures/doctest/cli/select.md", src, obs("zentinel doctest"), deps()));
 }

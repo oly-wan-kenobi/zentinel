@@ -106,12 +106,12 @@ test "normalizeExcerpt replaces hex addresses and absolute paths but keeps other
     const raw = "panic at /Users/oli/zentinel/src/x.zig:7:3: 0xdeadBEEF in f (line a + b)";
     const norm = try report.normalizeExcerpt(a, raw);
     // The address and the absolute path are gone; the surrounding prose stays.
-    try expect(std.mem.indexOf(u8, norm, "0xdeadBEEF") == null);
-    try expect(std.mem.indexOf(u8, norm, "/Users/oli") == null);
-    try expect(std.mem.indexOf(u8, norm, "0x<addr>") != null);
-    try expect(std.mem.indexOf(u8, norm, "<path>") != null);
-    try expect(std.mem.indexOf(u8, norm, "panic at ") != null);
-    try expect(std.mem.indexOf(u8, norm, "in f (line a + b)") != null);
+    try expect(std.mem.find(u8, norm, "0xdeadBEEF") == null);
+    try expect(std.mem.find(u8, norm, "/Users/oli") == null);
+    try expect(std.mem.find(u8, norm, "0x<addr>") != null);
+    try expect(std.mem.find(u8, norm, "<path>") != null);
+    try expect(std.mem.find(u8, norm, "panic at ") != null);
+    try expect(std.mem.find(u8, norm, "in f (line a + b)") != null);
 
     // Two excerpts differing only in the address and the absolute path normalize
     // to identical bytes.
@@ -155,9 +155,9 @@ test "normalizeExcerpt replaces invalid UTF-8 so report output stays valid" {
     const dirty = "panic: \xff\xfe bad \xed\xa0\x80 end";
     const clean = try report.normalizeExcerpt(a, dirty);
     try expect(std.unicode.utf8ValidateSlice(clean));
-    try expect(std.mem.indexOf(u8, clean, "panic:") != null);
-    try expect(std.mem.indexOf(u8, clean, "bad") != null);
-    try expect(std.mem.indexOf(u8, clean, "end") != null);
+    try expect(std.mem.find(u8, clean, "panic:") != null);
+    try expect(std.mem.find(u8, clean, "bad") != null);
+    try expect(std.mem.find(u8, clean, "end") != null);
 
     // Valid UTF-8, including multibyte text, passes through untouched.
     try expectEqualStrings("café ☕ works", try report.normalizeExcerpt(a, "café ☕ works"));
@@ -231,14 +231,14 @@ test "normalizeForComparison only replaces the exact run id, not unrelated run_-
     const norm = try report.normalizeForComparison(a, json);
 
     // The real run id is normalized everywhere (here only in run.id).
-    try expect(std.mem.indexOf(u8, norm, "run_aaaaaaaaaaaaaaaaaaaa") == null);
-    try expect(std.mem.indexOf(u8, norm, "\"id\": \"<run-id>\"") != null);
+    try expect(std.mem.find(u8, norm, "run_aaaaaaaaaaaaaaaaaaaa") == null);
+    try expect(std.mem.find(u8, norm, "\"id\": \"<run-id>\"") != null);
 
     // Unrelated `run_`-prefixed strings are preserved verbatim.
-    try expect(std.mem.indexOf(u8, norm, "\"run_specs\"") != null);
-    try expect(std.mem.indexOf(u8, norm, "src/run_utils/helpers.zig") != null);
+    try expect(std.mem.find(u8, norm, "\"run_specs\"") != null);
+    try expect(std.mem.find(u8, norm, "src/run_utils/helpers.zig") != null);
 
     // duration_ms and started_at are still normalized.
-    try expect(std.mem.indexOf(u8, norm, "<duration>") != null);
-    try expect(std.mem.indexOf(u8, norm, "\"started_at\": \"<started-at>\"") != null);
+    try expect(std.mem.find(u8, norm, "<duration>") != null);
+    try expect(std.mem.find(u8, norm, "\"started_at\": \"<started-at>\"") != null);
 }

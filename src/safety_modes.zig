@@ -23,13 +23,31 @@ pub fn parse(name: []const u8) ?Mode {
     return null;
 }
 
+/// The compiler's spelling of `mode` on the pinned Zig. Zig 0.17 renamed the
+/// optimize modes to `debug`/`safe`/`fast`/`small`; the old `Debug`/`Release*`
+/// spellings are deprecated aliases slated for removal after 0.18.0, so the argv
+/// zentinel builds uses the canonical names. zentinel's own public mode names
+/// (config `zig.modes`, report `result.mode`) are unchanged.
+pub fn compilerModeName(mode: Mode) []const u8 {
+    return switch (mode) {
+        .Debug => "debug",
+        .ReleaseSafe => "safe",
+        .ReleaseFast => "fast",
+        .ReleaseSmall => "small",
+    };
+}
+
 /// The `-O<mode>` optimize flag for a `zig test`/`build-exe` command.
 pub fn buildFlag(mode: Mode) []const u8 {
     return switch (mode) {
-        .Debug => "-ODebug",
-        .ReleaseSafe => "-OReleaseSafe",
-        .ReleaseFast => "-OReleaseFast",
-        .ReleaseSmall => "-OReleaseSmall",
+        inline else => |m| "-O" ++ comptime compilerModeName(m),
+    };
+}
+
+/// The `-Doptimize=<mode>` option for a `zig build` command.
+pub fn buildOption(mode: Mode) []const u8 {
+    return switch (mode) {
+        inline else => |m| "-Doptimize=" ++ comptime compilerModeName(m),
     };
 }
 
@@ -58,7 +76,7 @@ fn insertFlagAt(arena: std.mem.Allocator, argv: []const []const u8, at: usize, f
 /// actually evaluated under that mode -- the mode must reach the spawned process
 /// as a real argv element, not merely a `result.mode` label. The flag form
 /// is command-specific and verified against pinned Zig 0.17.1:
-///   - `zig test ...`  takes `-O<mode>`            (e.g. `-OReleaseFast`)
+///   - `zig test ...`  takes `-O<mode>`            (e.g. `-Ofast`)
 ///   - `zig build ...` takes `-Doptimize=<mode>`   (`zig build` REJECTS `-O<mode>`)
 /// `Debug` is the compiler default and any non-`zig` command has no known optimize
 /// flag, so both are returned unchanged -- the default/no-`--mode` path is then
@@ -78,10 +96,9 @@ pub fn argvForMode(arena: std.mem.Allocator, argv: []const []const u8, mode: Mod
         return insertFlagAt(arena, argv, argv.len, buildFlag(mode));
     }
     if (std.mem.eql(u8, argv[1], "build")) {
-        const flag = try std.fmt.allocPrint(arena, "-Doptimize={s}", .{@tagName(mode)});
         // Insert before the first `--`; absent any separator this appends.
         const at = firstSeparator(argv) orelse argv.len;
-        return insertFlagAt(arena, argv, at, flag);
+        return insertFlagAt(arena, argv, at, buildOption(mode));
     }
     return argv;
 }

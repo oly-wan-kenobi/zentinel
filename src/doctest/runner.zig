@@ -116,7 +116,7 @@ fn runConfig(ctx: Context, c: case.Case, content: []const u8, expect_pass: bool)
     // On a validation failure, surface the deterministic config diagnostic as the
     // case output so a `text output` expectation block can verify the documented
     // reason. A valid config has no diagnostic.
-    const out: []const u8 = if (valid) "" else try std.fmt.allocPrint(ctx.arena, "error[{s}]: {s}", .{ diag.code.token(), diag.message });
+    const out: []const u8 = if (valid) "" else try ctx.arena.print("error[{s}]: {s}", .{ diag.code.token(), diag.message });
     return base(c, status, null, null, null, false, out, "", null, &.{});
 }
 

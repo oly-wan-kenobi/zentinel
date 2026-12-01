@@ -16,7 +16,7 @@ const expectError = std.testing.expectError;
 const Mock = struct {
     fn run(ctx: *anyopaque, mutated: []const u8) runner.RawOutcome {
         _ = ctx;
-        const broke = std.mem.indexOf(u8, mutated, "return a - b") != null;
+        const broke = std.mem.find(u8, mutated, "return a - b") != null;
         return .{
             .exit_code = if (broke) 1 else 0,
             .timed_out = false,
@@ -270,7 +270,7 @@ test "doctest.report.v1 schema defines the additive mutation extension" {
     var has_survivor_rule = false;
     for (case_rules) |rule| {
         const txt = try std.json.Stringify.valueAlloc(a, rule, .{});
-        if (std.mem.indexOf(u8, txt, "survivor_ref") != null and std.mem.indexOf(u8, txt, "survived") != null) {
+        if (std.mem.find(u8, txt, "survivor_ref") != null and std.mem.find(u8, txt, "survived") != null) {
             has_survivor_rule = true;
         }
     }

@@ -142,7 +142,7 @@ const build_test_summary_marker = "tests passed";
 
 /// True if `marker` appears in either captured stream.
 fn outputContains(stdout: []const u8, stderr: []const u8, marker: []const u8) bool {
-    return std.mem.indexOf(u8, stderr, marker) != null or std.mem.indexOf(u8, stdout, marker) != null;
+    return std.mem.find(u8, stderr, marker) != null or std.mem.find(u8, stdout, marker) != null;
 }
 
 /// Deterministically decide whether a non-zero (non-timeout, non-crash) command

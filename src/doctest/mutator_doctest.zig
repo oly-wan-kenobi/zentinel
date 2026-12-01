@@ -106,7 +106,7 @@ fn applyCandidate(arena: std.mem.Allocator, source: []const u8, m: mutant.Mutant
     const start: usize = @intCast(m.span.byte_start);
     const end: usize = @intCast(m.span.byte_end);
     if (start > end or end > source.len) return arena.dupe(u8, source);
-    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ source[0..start], m.replacement, source[end..] });
+    return arena.print("{s}{s}{s}", .{ source[0..start], m.replacement, source[end..] });
 }
 
 /// Does applying some stable Phase 1 mutator candidate to `before` produce
@@ -184,7 +184,7 @@ pub fn validateDoc(arena: std.mem.Allocator, file: []const u8, source: []const u
 /// Deterministic drift report for a mismatched before/after pair.
 pub fn renderMismatch(arena: std.mem.Allocator, pair: PairResult) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{s} at {s}:{d} ({s})\n", .{ error_codes.doctest_snapshot_mismatch, pair.file, pair.line, pair.case_id }));
+    try out.appendSlice(arena, try arena.print("{s} at {s}:{d} ({s})\n", .{ error_codes.doctest_snapshot_mismatch, pair.file, pair.line, pair.case_id }));
     try out.appendSlice(arena, "documented transformation is not produced by any stable mutator\n");
     try out.appendSlice(arena, "--- before ---\n");
     try out.appendSlice(arena, std.mem.trimEnd(u8, pair.before, "\n"));

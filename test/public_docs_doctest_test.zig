@@ -112,7 +112,7 @@ fn scanPassing(out: dc.Output, kind: dreport.CaseKind, needle: []const u8) bool 
         if (c.status != .passed) continue;
         if (needle.len == 0) return true;
         if (c.command) |cmd| {
-            if (std.mem.indexOf(u8, cmd.original, needle) != null) return true;
+            if (std.mem.find(u8, cmd.original, needle) != null) return true;
         }
     }
     return false;
