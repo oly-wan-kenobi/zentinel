@@ -267,7 +267,7 @@ test "[ZIR-flood] for/switch fromTree emits exactly ONE aggregate injected diagn
             try expectEqual(@as(u64, 0), d.span_end);
             // The count is embedded in the reason rather than implied by the
             // number of duplicate diagnostics.
-            try expect(std.mem.indexOf(u8, d.reason, "no source operator") != null);
+            try expect(std.mem.find(u8, d.reason, "no source operator") != null);
         }
     }
     // Exactly one aggregate injected diagnostic, regardless of how many were dropped.

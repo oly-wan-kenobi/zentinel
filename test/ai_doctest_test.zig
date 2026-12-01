@@ -125,10 +125,10 @@ test "doctest failure AI context redacts command evidence fields" {
 
     const ctx = try dc.buildContextValue(arena, .explain_doctest_failure, .stub, .{ .case = case }, stubSettings());
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, bytes, secret) == null);
-    try expect(std.mem.indexOf(u8, bytes, "/Users/oli") == null);
-    try expect(std.mem.indexOf(u8, bytes, "[REDACTED]") != null);
-    try expect(std.mem.indexOf(u8, bytes, "<path>") != null);
+    try expect(std.mem.find(u8, bytes, secret) == null);
+    try expect(std.mem.find(u8, bytes, "/Users/oli") == null);
+    try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, bytes, "<path>") != null);
 }
 
 test "doctest AI context redacts diagnostics[].code" {
@@ -155,8 +155,8 @@ test "doctest AI context redacts diagnostics[].code" {
     const ctx = try dc.buildContextValue(arena, .explain_doctest_failure, .stub, .{ .case = case }, stubSettings());
     try expectEqual(dc.ContextViolation.ok, dc.validateContext(ctx));
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, bytes, code_secret) == null);
-    try expect(std.mem.indexOf(u8, bytes, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, bytes, code_secret) == null);
+    try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
 }
 
 test "validateContext gates doctest.kind against the schema enum, failing closed" {
@@ -205,10 +205,10 @@ test "review_snapshot AI context redacts snapshot refs, not only excerpts" {
 
     const ctx = try dc.buildContextValue(arena, .review_snapshot, .stub, .{ .case = case }, stubSettings());
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, bytes, secret) == null);
-    try expect(std.mem.indexOf(u8, bytes, "/Users/oli") == null);
-    try expect(std.mem.indexOf(u8, bytes, "[REDACTED]") != null);
-    try expect(std.mem.indexOf(u8, bytes, "<path>") != null);
+    try expect(std.mem.find(u8, bytes, secret) == null);
+    try expect(std.mem.find(u8, bytes, "/Users/oli") == null);
+    try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, bytes, "<path>") != null);
 }
 
 test "doctest survivor context rejects reports missing runner evidence" {

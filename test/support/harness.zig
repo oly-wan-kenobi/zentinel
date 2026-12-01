@@ -49,7 +49,7 @@ pub fn tempDir() std.testing.TmpDir {
 
 /// Join a fixture-relative path under test/fixtures with forward slashes.
 pub fn fixturePath(arena: std.mem.Allocator, rel: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "test/fixtures/{s}", .{rel});
+    return arena.print("test/fixtures/{s}", .{rel});
 }
 
 fn replaceAll(arena: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {

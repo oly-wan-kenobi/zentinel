@@ -78,7 +78,7 @@ test "result store: prune bounds the entry count and is a no-op under the cap" {
     var i: usize = 0;
     while (i < 5) : (i += 1) {
         var kb: [16]u8 = undefined;
-        const key = std.fmt.bufPrint(&kb, "k{d}", .{i}) catch unreachable;
+        const key = std.mem.print(&kb, "k{d}", .{i}) catch unreachable;
         s.put(key, "x");
     }
     try expectEqual(@as(usize, 5), countFiles(io, tmp.dir, "results"));

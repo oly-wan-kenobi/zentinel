@@ -194,9 +194,9 @@ test "the compiler's verdict reaches the machine-readable report surfaces (jsonl
     // it as a new property. Both must show the empirical `must_fail`, not the
     // comparison heuristic `compiles`.
     const jsonl = try report_jsonl.render(a, outcome.report);
-    try expect(std.mem.indexOf(u8, jsonl, "\"expected_compile\":\"must_fail\"") != null);
-    try expect(std.mem.indexOf(u8, jsonl, "\"expected_compile\":\"compiles\"") == null);
+    try expect(std.mem.find(u8, jsonl, "\"expected_compile\":\"must_fail\"") != null);
+    try expect(std.mem.find(u8, jsonl, "\"expected_compile\":\"compiles\"") == null);
 
     const junit = try report_junit.render(a, outcome.report, false);
-    try expect(std.mem.indexOf(u8, junit, "<property name=\"expected_compile\" value=\"must_fail\"/>") != null);
+    try expect(std.mem.find(u8, junit, "<property name=\"expected_compile\" value=\"must_fail\"/>") != null);
 }

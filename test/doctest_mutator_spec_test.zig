@@ -133,7 +133,7 @@ test "unparseable mutator-spec before blocks report backend parse diagnostics" {
     try expect(!v.pairs[0].matched);
     try expectEqual(@as(usize, 1), v.diagnostics.len);
     try expectEqualStrings("ZNTL_BACKEND_PARSE_ERROR", v.diagnostics[0].code);
-    try expect(std.mem.indexOf(u8, v.diagnostics[0].message, "could not parse") != null);
+    try expect(std.mem.find(u8, v.diagnostics[0].message, "could not parse") != null);
 }
 
 test "docs/MUTATOR_SPEC.md before/after pairs all match the mutators" {
@@ -192,7 +192,7 @@ test "property: transformation matching is independent of unrelated prose" {
     defer arena.deinit();
     const a = arena.allocator();
     const bare = try readFixture(a, base ++ "arithmetic.md");
-    const surrounded = try std.fmt.allocPrint(a, "# heading\n\nlots of prose\n\n{s}\ntrailing words\n", .{bare});
+    const surrounded = try a.print("# heading\n\nlots of prose\n\n{s}\ntrailing words\n", .{bare});
     const v1 = try md.validateDoc(a, "doc.md", bare);
     const v2 = try md.validateDoc(a, "doc.md", surrounded);
     try expect(v1.pairs[0].matched and v2.pairs[0].matched);

@@ -18,7 +18,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 const read_limit = std.Io.Limit.limited(1 << 20);
 
 fn copyFixtureFile(io: std.Io, dst: std.Io.Dir, name: []const u8, a: std.mem.Allocator) !void {
-    const src = try std.fmt.allocPrint(a, "{s}/{s}", .{ options.fixture_dir, name });
+    const src = try a.print("{s}/{s}", .{ options.fixture_dir, name });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, src, a, read_limit);
     try dst.writeFile(io, .{ .sub_path = name, .data = bytes });
 }
@@ -27,24 +27,24 @@ fn copyFixtureFile(io: std.Io, dst: std.Io.Dir, name: []const u8, a: std.mem.All
 /// the test runner's cwd (Zig 0.17 resolves build-root paths to `.`), so anchor
 /// it to the process cwd before any child process runs with a different cwd.
 fn rootDir(a: std.mem.Allocator) ![]const u8 {
-    if (std.fs.path.isAbsolute(options.root_dir)) return options.root_dir;
+    if (std.Io.Dir.path.isAbsolute(options.root_dir)) return options.root_dir;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
-    return std.fs.path.resolve(a, &.{ cwd, options.root_dir });
+    return std.Io.Dir.path.resolveAlloc(a, &.{ cwd, options.root_dir });
 }
 
 fn exePath(a: std.mem.Allocator) ![]const u8 {
-    return if (std.fs.path.isAbsolute(options.zentinel_exe))
+    return if (std.Io.Dir.path.isAbsolute(options.zentinel_exe))
         options.zentinel_exe
     else
-        try std.fs.path.resolve(a, &.{ try rootDir(a), options.zentinel_exe });
+        try std.Io.Dir.path.resolveAlloc(a, &.{ try rootDir(a), options.zentinel_exe });
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path[0..], suffix });
+    return a.print(".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path[0..], suffix });
 }
 
 fn absTmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]const u8 {
-    return std.fs.path.join(a, &.{ try rootDir(a), try tmpPath(a, tmp, suffix) });
+    return std.Io.Dir.path.join(a, &.{ try rootDir(a), try tmpPath(a, tmp, suffix) });
 }
 
 test "the built binary mutates a real fixture project and reports one killed and one surviving mutant" {
@@ -381,8 +381,8 @@ test "project.root moves doctest mutation docs and command evidence into the con
     const first = parsed.object.get("cases").?.array.items[0].object;
     const command = first.get("mutation").?.object.get("runner_evidence").?.object.get("command").?.object;
     const original = command.get("original").?.string;
-    try expect(std.mem.indexOf(u8, original, ".zig-cache/zentinel/doctest-mutate/") != null);
-    try expect(std.mem.indexOf(u8, original, "src/doctest.zig") == null);
+    try expect(std.mem.find(u8, original, ".zig-cache/zentinel/doctest-mutate/") != null);
+    try expect(std.mem.find(u8, original, "src/doctest.zig") == null);
     try expectEqualStrings("docs/killed.md", first.get("file").?.string);
 }
 
@@ -408,8 +408,8 @@ test "explicit doctest config failures are rejected before missing docs" {
         .exited => |code| try expectEqual(@as(u8, 2), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stderr, "config not found") != null);
-    try expect(std.mem.indexOf(u8, result.stderr, "documentation file not found") == null);
+    try expect(std.mem.find(u8, result.stderr, "config not found") != null);
+    try expect(std.mem.find(u8, result.stderr, "documentation file not found") == null);
 }
 
 test "explicit doctest AI invalid config is rejected instead of silently falling back" {
@@ -450,7 +450,7 @@ test "explicit doctest AI invalid config is rejected instead of silently falling
         .exited => |code| try expectEqual(@as(u8, 2), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stderr, "ZNTL_CONFIG_INVALID_VALUE") != null);
+    try expect(std.mem.find(u8, result.stderr, "ZNTL_CONFIG_INVALID_VALUE") != null);
     try expectEqual(@as(usize, 0), result.stdout.len);
 }
 
@@ -492,7 +492,7 @@ test "the built binary rejects explicit doctest AI config paths that escape root
         .exited => |code| try expectEqual(@as(u8, 2), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stderr, "--config must stay within the project root") != null);
+    try expect(std.mem.find(u8, result.stderr, "--config must stay within the project root") != null);
 }
 
 test "the built binary accepts a valid absolute root for config loading" {
@@ -600,7 +600,7 @@ test "the built binary rejects explicit config symlink escapes through the adapt
         .exited => |code| try expectEqual(@as(u8, 2), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stderr, "--config must stay within the project root") != null);
+    try expect(std.mem.find(u8, result.stderr, "--config must stay within the project root") != null);
 }
 
 test "run --help prints the run usage block on stdout and exits 0 without a config" {
@@ -624,9 +624,9 @@ test "run --help prints the run usage block on stdout and exits 0 without a conf
         .exited => |code| try expectEqual(@as(u8, 0), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stdout, "Usage:\n  zentinel [global options] run [options]") != null);
-    try expect(std.mem.indexOf(u8, result.stdout, "--fail-on-survivors") != null);
-    try expect(std.mem.indexOf(u8, result.stdout, "--report <text|json|jsonl|junit>") != null);
+    try expect(std.mem.find(u8, result.stdout, "Usage:\n  zentinel [global options] run [options]") != null);
+    try expect(std.mem.find(u8, result.stdout, "--fail-on-survivors") != null);
+    try expect(std.mem.find(u8, result.stdout, "--report <text|json|jsonl|junit>") != null);
     try expectEqual(@as(usize, 0), result.stderr.len);
 }
 
@@ -657,16 +657,16 @@ test "a run emits per-mutant progress on stderr and keeps the stdout report inta
     }
 
     // One progress line per fixture mutant, on stderr only, in completion order.
-    try expect(std.mem.indexOf(u8, result.stderr, "[1/3] ") != null);
-    try expect(std.mem.indexOf(u8, result.stderr, "[2/3] ") != null);
-    try expect(std.mem.indexOf(u8, result.stderr, "[3/3] ") != null);
+    try expect(std.mem.find(u8, result.stderr, "[1/3] ") != null);
+    try expect(std.mem.find(u8, result.stderr, "[2/3] ") != null);
+    try expect(std.mem.find(u8, result.stderr, "[3/3] ") != null);
     // Specific outcomes, not counts: the killed add mutant's line carries its
     // status, operator, and file:line (calc.zig:13, see the fixture).
-    try expect(std.mem.indexOf(u8, result.stderr, "killed arithmetic_add_sub calc.zig:13") != null);
-    try expect(std.mem.indexOf(u8, result.stderr, "survived arithmetic_mul_div calc.zig:17") != null);
+    try expect(std.mem.find(u8, result.stderr, "killed arithmetic_add_sub calc.zig:13") != null);
+    try expect(std.mem.find(u8, result.stderr, "survived arithmetic_mul_div calc.zig:17") != null);
 
     // stdout stays the pure JSON report: progress never leaks into it.
-    try expect(std.mem.indexOf(u8, result.stdout, "[1/3]") == null);
+    try expect(std.mem.find(u8, result.stdout, "[1/3]") == null);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
     try expectEqual(@as(i64, 3), parsed.object.get("summary").?.object.get("total").?.integer);
 }
@@ -693,7 +693,7 @@ test "run --quiet suppresses the stderr progress lines" {
         .exited => |code| try expectEqual(@as(u8, 0), code),
         else => return error.BinaryCrashed,
     }
-    try expect(std.mem.indexOf(u8, result.stderr, "[1/3]") == null);
+    try expect(std.mem.find(u8, result.stderr, "[1/3]") == null);
     // The report itself is unchanged by --quiet (json rendering is canonical).
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
     try expectEqual(@as(i64, 3), parsed.object.get("summary").?.object.get("total").?.integer);
@@ -728,8 +728,8 @@ test "init infers the project name from build.zig.zon" {
         else => return error.BinaryCrashed,
     }
     const toml = try tmp.dir.readFileAlloc(io, zentinel.config_default_path, a, read_limit);
-    try expect(std.mem.indexOf(u8, toml, "name = \"inferred_project\"") != null);
-    try expect(std.mem.indexOf(u8, toml, "name = \"example\"") == null);
+    try expect(std.mem.find(u8, toml, "name = \"inferred_project\"") != null);
+    try expect(std.mem.find(u8, toml, "name = \"example\"") == null);
 }
 
 test "init without build.zig.zon infers the project name from the cwd basename" {
@@ -754,9 +754,9 @@ test "init without build.zig.zon infers the project name from the cwd basename" 
     }
     // The cwd is the tmp dir, so the inferred name is its random basename
     // (base64-url alphabet: always TOML-embeddable).
-    const expected = try std.fmt.allocPrint(a, "name = \"{s}\"", .{tmp.sub_path[0..]});
+    const expected = try a.print("name = \"{s}\"", .{tmp.sub_path[0..]});
     const toml = try tmp.dir.readFileAlloc(io, zentinel.config_default_path, a, read_limit);
-    try expect(std.mem.indexOf(u8, toml, expected) != null);
+    try expect(std.mem.find(u8, toml, expected) != null);
 }
 
 test "init --name overrides any inference in the written config" {
@@ -781,6 +781,6 @@ test "init --name overrides any inference in the written config" {
         else => return error.BinaryCrashed,
     }
     const toml = try tmp.dir.readFileAlloc(io, zentinel.config_default_path, a, read_limit);
-    try expect(std.mem.indexOf(u8, toml, "name = \"explicit_name\"") != null);
-    try expect(std.mem.indexOf(u8, toml, "ignored_zon_name") == null);
+    try expect(std.mem.find(u8, toml, "name = \"explicit_name\"") != null);
+    try expect(std.mem.find(u8, toml, "ignored_zon_name") == null);
 }

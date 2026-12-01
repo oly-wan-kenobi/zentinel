@@ -94,7 +94,7 @@ test "argvForMode inserts -Doptimize before the `--` separator for zig build" {
     const argv = [_][]const u8{ "zig", "build", "test", "--", "--filter", "x" };
     const out = try safety_modes.argvForMode(arena, &argv, .ReleaseFast);
 
-    const flag_idx = indexOfArg(out, "-Doptimize=ReleaseFast") orelse return error.TestUnexpectedResult;
+    const flag_idx = indexOfArg(out, "-Doptimize=fast") orelse return error.TestUnexpectedResult;
     const sep_idx = indexOfArg(out, "--") orelse return error.TestUnexpectedResult;
     // Decisive: the optimize flag is a real `zig build` argument (left of `--`),
     // not a passthrough token (right of `--`).
@@ -120,7 +120,7 @@ test "argvForMode still appends -Doptimize when zig build has no separator" {
     const argv = [_][]const u8{ "zig", "build", "test" };
     const out = try safety_modes.argvForMode(arena, &argv, .ReleaseSafe);
     try expectEqual(@as(usize, 4), out.len);
-    try expectEqualStrings("-Doptimize=ReleaseSafe", out[3]);
+    try expectEqualStrings("-Doptimize=safe", out[3]);
 }
 
 // --- exec-runSpecs: sandbox.validate checks span/original without a copy ------

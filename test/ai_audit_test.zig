@@ -41,7 +41,7 @@ test "A1: explain stub redacts a secret-shaped report case id before rendering" 
     // The case is resolved by source_ref so the (untrusted) id can carry a
     // secret-shaped token; the explain stub echoes the id into both the summary
     // and evidence_refs[0].ref.
-    const report = try std.fmt.allocPrint(arena,
+    const report = try arena.print(
         \\{{ "cases": [ {{
         \\  "id": "{s}",
         \\  "file": "docs/CLI_SPEC.md",
@@ -67,9 +67,9 @@ test "A1: explain stub redacts a secret-shaped report case id before rendering" 
 
     // The raw token must not survive into the rendered JSON; the redaction marker
     // must appear in its place (summary + evidence ref).
-    try expect(std.mem.indexOf(u8, out.body, secret_token) == null);
-    try expect(std.mem.indexOf(u8, out.body, "ghp_") == null);
-    try expect(std.mem.indexOf(u8, out.body, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, out.body, secret_token) == null);
+    try expect(std.mem.find(u8, out.body, "ghp_") == null);
+    try expect(std.mem.find(u8, out.body, "[REDACTED]") != null);
 
     const value = parseValue(arena, out.body);
     try expectEqual(command.ResponseViolation.ok, command.validateResponse(.explain, value));
@@ -226,7 +226,7 @@ test "A4: block_refs are redacted (a secret-shaped block ref does not leak)" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const report_json = try std.fmt.allocPrint(arena,
+    const report_json = try arena.print(
         \\{{ "cases": [ {{
         \\  "id": "dt_secret_block",
         \\  "file": "docs/CLI_SPEC.md",

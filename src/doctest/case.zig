@@ -56,7 +56,7 @@ pub const Case = struct {
 /// doctest_command.zig, and mutator_doctest.zig all call it so the four formerly
 /// hand-rolled `n = n*10 + d` copies cannot drift again.
 pub fn lineOfRef(ref: []const u8) u32 {
-    const first = std.mem.indexOfScalar(u8, ref, ':') orelse return 0;
+    const first = std.mem.findScalar(u8, ref, ':') orelse return 0;
     var end = first + 1;
     while (end < ref.len and ref[end] >= '0' and ref[end] <= '9') : (end += 1) {}
     return std.fmt.parseInt(u32, ref[first + 1 .. end], 10) catch 0;
@@ -67,9 +67,9 @@ pub fn lineOfRef(ref: []const u8) u32 {
 /// SECOND `:` (so a label may itself contain `:`). An empty trailing segment
 /// (`file:line:`) is treated as no label.
 pub fn labelOfRef(ref: []const u8) ?[]const u8 {
-    const first = std.mem.indexOfScalar(u8, ref, ':') orelse return null;
+    const first = std.mem.findScalar(u8, ref, ':') orelse return null;
     const rest = ref[first + 1 ..];
-    const second = std.mem.indexOfScalar(u8, rest, ':') orelse return null;
+    const second = std.mem.findScalar(u8, rest, ':') orelse return null;
     const label = rest[second + 1 ..];
     return if (label.len == 0) null else label;
 }

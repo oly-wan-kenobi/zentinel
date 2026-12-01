@@ -151,8 +151,8 @@ test "review-tests redacts secret-shaped report ids before echoing them into clu
     const outcome = try command.run(a, input, .json);
     try expectEqual(@as(u8, 0), outcome.exit_code);
     // The secret is gone; a redacted id (m_ prefix preserved) remains.
-    try expect(std.mem.indexOf(u8, outcome.body, github_secret) == null);
-    try expect(std.mem.indexOf(u8, outcome.body, "m_") != null);
+    try expect(std.mem.find(u8, outcome.body, github_secret) == null);
+    try expect(std.mem.find(u8, outcome.body, "m_") != null);
 }
 
 test "explain still succeeds on a valid in-range report" {
@@ -240,13 +240,13 @@ test "explain context redacts absolute paths and secret tokens in every field (F
     const json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
 
     // Neither the absolute path nor the secret token survives into the context.
-    try expect(std.mem.indexOf(u8, json, abs_path_secret) == null);
-    try expect(std.mem.indexOf(u8, json, github_secret) == null);
-    try expect(std.mem.indexOf(u8, json, "/Users/") == null);
+    try expect(std.mem.find(u8, json, abs_path_secret) == null);
+    try expect(std.mem.find(u8, json, github_secret) == null);
+    try expect(std.mem.find(u8, json, "/Users/") == null);
     // redactions_applied is populated (not the always-empty list it used to be).
-    try expect(std.mem.indexOf(u8, json, "\"redactions_applied\": []") == null);
-    try expect(std.mem.indexOf(u8, json, "absolute_path") != null);
-    try expect(std.mem.indexOf(u8, json, "secret_value") != null);
+    try expect(std.mem.find(u8, json, "\"redactions_applied\": []") == null);
+    try expect(std.mem.find(u8, json, "absolute_path") != null);
+    try expect(std.mem.find(u8, json, "secret_value") != null);
 }
 
 test "ai.source_context_lines flows into the context window before_lines/after_lines" {
@@ -325,8 +325,8 @@ test "explain redacts secrets in the report mutant id and operator" {
     //     absolute path (from id) or the secret token (from operator).
     const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, report, stubSettings());
     const ctx_json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, ctx_json, "/Users/victim") == null);
-    try expect(std.mem.indexOf(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
+    try expect(std.mem.find(u8, ctx_json, "/Users/victim") == null);
+    try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
 
     // (2) The deterministic stub advisory rendered to stdout must not leak them
     //     either (it echoes id/operator into its summary).
@@ -338,8 +338,8 @@ test "explain redacts secrets in the report mutant id and operator" {
         .settings = stubSettings(),
     };
     const outcome = try command.run(a, input, .json);
-    try expect(std.mem.indexOf(u8, outcome.body, "/Users/victim") == null);
-    try expect(std.mem.indexOf(u8, outcome.body, "sk-ant-api03-LEAKEDSECRET01234567") == null);
+    try expect(std.mem.find(u8, outcome.body, "/Users/victim") == null);
+    try expect(std.mem.find(u8, outcome.body, "sk-ant-api03-LEAKEDSECRET01234567") == null);
 }
 
 // A report whose ONLY poisoned field is test_selection.strategy — an absolute
@@ -401,11 +401,11 @@ test "explain context redacts secrets in test_selection.strategy (selection_reas
     // and redactions_applied records both scrubs (the privacy contract must not
     // claim the leak did not happen).
     const ctx_json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, ctx_json, "/Users/victim") == null);
-    try expect(std.mem.indexOf(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
-    try expect(std.mem.indexOf(u8, ctx_json, "\"redactions_applied\": []") == null);
-    try expect(std.mem.indexOf(u8, ctx_json, "absolute_path") != null);
-    try expect(std.mem.indexOf(u8, ctx_json, "secret_value") != null);
+    try expect(std.mem.find(u8, ctx_json, "/Users/victim") == null);
+    try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
+    try expect(std.mem.find(u8, ctx_json, "\"redactions_applied\": []") == null);
+    try expect(std.mem.find(u8, ctx_json, "absolute_path") != null);
+    try expect(std.mem.find(u8, ctx_json, "secret_value") != null);
 }
 
 test "explain context preserves report command arrays instead of fabricating zig build test" {
@@ -467,9 +467,9 @@ test "explain context preserves report command arrays instead of fabricating zig
     const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings());
     const json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
 
-    try expect(std.mem.indexOf(u8, json, "zig test src/custom.zig --test-filter add") != null);
-    try expect(std.mem.indexOf(u8, json, "\"--test-filter\"") != null);
-    try expect(std.mem.indexOf(u8, json, "zig build test") == null);
+    try expect(std.mem.find(u8, json, "zig test src/custom.zig --test-filter add") != null);
+    try expect(std.mem.find(u8, json, "\"--test-filter\"") != null);
+    try expect(std.mem.find(u8, json, "zig build test") == null);
 }
 
 test "explain rejects mutants without structured command evidence instead of fabricating defaults" {
@@ -601,8 +601,8 @@ test "explain on an invalid (empty-commands) mutant builds context instead of re
     const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings());
     const json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
     // The context carries the empty command set and the mutant's invalid status.
-    try expect(std.mem.indexOf(u8, json, "\"commands\": []") != null);
-    try expect(std.mem.indexOf(u8, json, "\"status\": \"invalid\"") != null);
+    try expect(std.mem.find(u8, json, "\"commands\": []") != null);
+    try expect(std.mem.find(u8, json, "\"status\": \"invalid\"") != null);
 }
 
 test "explain context redacts project metadata before it reaches the prompt" {
@@ -665,10 +665,10 @@ test "explain context redacts project metadata before it reaches the prompt" {
     const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, parsed, settings);
     const json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
 
-    try expect(std.mem.indexOf(u8, json, project_secret) == null);
-    try expect(std.mem.indexOf(u8, json, "/Users/") == null);
-    try expect(std.mem.indexOf(u8, json, "[REDACTED]") != null);
-    try expect(std.mem.indexOf(u8, json, "<path>") != null);
+    try expect(std.mem.find(u8, json, project_secret) == null);
+    try expect(std.mem.find(u8, json, "/Users/") == null);
+    try expect(std.mem.find(u8, json, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, json, "<path>") != null);
 }
 
 test "explain rendered output no longer echoes absolute paths or secret tokens (F-4)" {
@@ -686,9 +686,9 @@ test "explain rendered output no longer echoes absolute paths or secret tokens (
     inline for (.{ .text, .json }) |fmt| {
         const outcome = try command.run(a, input, fmt);
         try expectEqual(@as(u8, 0), outcome.exit_code);
-        try expect(std.mem.indexOf(u8, outcome.body, abs_path_secret) == null);
-        try expect(std.mem.indexOf(u8, outcome.body, github_secret) == null);
-        try expect(std.mem.indexOf(u8, outcome.body, "/Users/") == null);
+        try expect(std.mem.find(u8, outcome.body, abs_path_secret) == null);
+        try expect(std.mem.find(u8, outcome.body, github_secret) == null);
+        try expect(std.mem.find(u8, outcome.body, "/Users/") == null);
     }
 }
 
@@ -768,9 +768,9 @@ test "doctest survivor context redacts absolute paths and secret tokens in every
     const ctx = try doctest_command.buildSurvivorContextValue(a, .stub, case, stubSettings());
     const json = try std.json.Stringify.valueAlloc(a, ctx, .{ .whitespace = .indent_2 });
 
-    try expect(std.mem.indexOf(u8, json, github_secret) == null);
-    try expect(std.mem.indexOf(u8, json, "/Users/") == null);
-    try expect(std.mem.indexOf(u8, json, "\"redactions_applied\": []") == null);
+    try expect(std.mem.find(u8, json, github_secret) == null);
+    try expect(std.mem.find(u8, json, "/Users/") == null);
+    try expect(std.mem.find(u8, json, "\"redactions_applied\": []") == null);
 }
 
 fn sharedErr(r: command.SharedOptionResult) ?[]const u8 {

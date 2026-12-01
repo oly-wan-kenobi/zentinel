@@ -181,7 +181,7 @@ test "a fail-fast-shortened mutant records skipped commands with a documented re
     try expectEqual(report.CommandStatus.failed, m.result.commands[0].status);
     try expectEqual(report.CommandStatus.skipped, m.result.commands[1].status);
     try expect(m.result.commands[1].skip_reason != null);
-    try expect(std.mem.indexOf(u8, m.result.commands[1].skip_reason.?, "fail-fast") != null);
+    try expect(std.mem.find(u8, m.result.commands[1].skip_reason.?, "fail-fast") != null);
     try expectEqual(report.Violation.ok, report.validate(outcome.report));
 }
 

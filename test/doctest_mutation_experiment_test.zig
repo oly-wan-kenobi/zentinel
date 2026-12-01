@@ -15,7 +15,7 @@ const report_snapshot = @embedFile("fixtures/doctest/mutation/report.experiment.
 const MockRunner = struct {
     fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
         _ = ctx;
-        const broke = std.mem.indexOf(u8, mutated, "return a - b") != null;
+        const broke = std.mem.find(u8, mutated, "return a - b") != null;
         return .{
             .exit_code = if (broke) 1 else 0,
             .timed_out = false,

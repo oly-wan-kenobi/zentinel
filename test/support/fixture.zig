@@ -75,7 +75,7 @@ pub fn discover(io: std.Io, arena: std.mem.Allocator) ![]FixtureRef {
         if (entry.kind != .directory) continue;
         // entry.name is only valid until the next iteration; copy it now.
         const name = try arena.dupe(u8, entry.name);
-        const raw = try std.fmt.allocPrint(arena, "{s}/{s}", .{ projects_root, name });
+        const raw = try arena.print("{s}/{s}", .{ projects_root, name });
         const path = try harness.normalizePath(arena, raw, "");
         try refs.append(arena, .{ .name = name, .path = path });
     }
@@ -90,7 +90,7 @@ fn lessByPath(_: void, a: FixtureRef, b: FixtureRef) bool {
 
 /// Read and validate the `fixture.toml` for a discovered fixture.
 pub fn loadMeta(io: std.Io, arena: std.mem.Allocator, ref: FixtureRef, diag: *Diagnostic) !FixtureMeta {
-    const toml_path = try std.fmt.allocPrint(arena, "{s}/fixture.toml", .{ref.path});
+    const toml_path = try arena.print("{s}/fixture.toml", .{ref.path});
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, toml_path, arena, read_limit);
     return parseMeta(arena, bytes, diag);
 }
@@ -132,7 +132,7 @@ pub fn parseMeta(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic
 /// Join a fixture-relative source path onto the fixture's project-relative path,
 /// normalized to forward slashes. Never produces an absolute path.
 pub fn targetPath(arena: std.mem.Allocator, ref: FixtureRef, target_file: []const u8) ![]const u8 {
-    const raw = try std.fmt.allocPrint(arena, "{s}/{s}", .{ ref.path, target_file });
+    const raw = try arena.print("{s}/{s}", .{ ref.path, target_file });
     return harness.normalizePath(arena, raw, "");
 }
 

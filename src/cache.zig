@@ -87,7 +87,7 @@ pub fn computeKey(arena: std.mem.Allocator, inputs: KeyInputs) std.mem.Allocator
     };
     var numbuf: [20]u8 = undefined;
     for (fields) |f| {
-        h.update(std.fmt.bufPrint(&numbuf, "{d}", .{f.len}) catch unreachable);
+        h.update(std.mem.print(&numbuf, "{d}", .{f.len}) catch unreachable);
         h.update("\n");
         h.update(f);
     }
@@ -228,9 +228,9 @@ pub const DoctestKeyInputs = struct {
 pub fn computeDoctestKey(arena: std.mem.Allocator, inputs: DoctestKeyInputs) std.mem.Allocator.Error![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var linebuf: [20]u8 = undefined;
-    const line_start = std.fmt.bufPrint(&linebuf, "{d}", .{inputs.line_start}) catch unreachable;
+    const line_start = std.mem.print(&linebuf, "{d}", .{inputs.line_start}) catch unreachable;
     var linebuf2: [20]u8 = undefined;
-    const line_end = std.fmt.bufPrint(&linebuf2, "{d}", .{inputs.line_end}) catch unreachable;
+    const line_end = std.mem.print(&linebuf2, "{d}", .{inputs.line_end}) catch unreachable;
     const fields = [_][]const u8{
         doctest_key_namespace,
         inputs.engine_version,
@@ -245,7 +245,7 @@ pub fn computeDoctestKey(arena: std.mem.Allocator, inputs: DoctestKeyInputs) std
     };
     var numbuf: [20]u8 = undefined;
     for (fields) |f| {
-        h.update(std.fmt.bufPrint(&numbuf, "{d}", .{f.len}) catch unreachable);
+        h.update(std.mem.print(&numbuf, "{d}", .{f.len}) catch unreachable);
         h.update("\n");
         h.update(f);
     }

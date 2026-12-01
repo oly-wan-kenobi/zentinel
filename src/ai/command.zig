@@ -389,7 +389,7 @@ fn categoryForOperator(operator: []const u8) []const u8 {
     return "other";
 }
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 fn buildContext(
@@ -659,9 +659,9 @@ fn stubMutantResponse(arena: std.mem.Allocator, flow: Flow, mutant: std.json.Val
             return .{ .explain = .{
                 .classification = classification,
                 .confidence = confidence,
-                .summary = try std.fmt.allocPrint(arena, "Mutant {s} in {s} ({s}) is {s}; the stub flags a {s} gap.", .{ id, file, operator, status, word }),
+                .summary = try arena.print("Mutant {s} in {s} ({s}) is {s}; the stub flags a {s} gap.", .{ id, file, operator, status, word }),
                 .evidence_refs = refs,
-                .next_action = try std.fmt.allocPrint(arena, "Add a test that exercises the {s} case in {s}.", .{ word, file }),
+                .next_action = try arena.print("Add a test that exercises the {s} case in {s}.", .{ word, file }),
             } };
         },
         .suggest => {
@@ -669,9 +669,9 @@ fn stubMutantResponse(arena: std.mem.Allocator, flow: Flow, mutant: std.json.Val
             values[0] = word;
             const suggestions = try arena.alloc(Suggestion, 1);
             suggestions[0] = .{
-                .title = try std.fmt.allocPrint(arena, "cover the {s} case", .{word}),
-                .test_name = try std.fmt.allocPrint(arena, "covers {s}", .{word}),
-                .intent = try std.fmt.allocPrint(arena, "Assert the {s} behavior so the mutant is killed on rerun.", .{word}),
+                .title = try arena.print("cover the {s} case", .{word}),
+                .test_name = try arena.print("covers {s}", .{word}),
+                .intent = try arena.print("Assert the {s} behavior so the mutant is killed on rerun.", .{word}),
                 .example_values = values,
                 .target_file = file,
             };
@@ -713,10 +713,10 @@ fn stubReview(arena: std.mem.Allocator, report: std.json.Value, patterns: []cons
         clusters[cn] = .{
             .classification = classes[i],
             .mutant_ids = members[0..mn],
-            .summary = try std.fmt.allocPrint(arena, "{d} survivor(s) share a {s} gap.", .{ mn, categoryWord(classes[i]) }),
-            .recommended_focus = try std.fmt.allocPrint(arena, "Add {s} tests for these survivors.", .{categoryWord(classes[i])}),
+            .summary = try arena.print("{d} survivor(s) share a {s} gap.", .{ mn, categoryWord(classes[i]) }),
+            .recommended_focus = try arena.print("Add {s} tests for these survivors.", .{categoryWord(classes[i])}),
         };
-        actions[cn] = try std.fmt.allocPrint(arena, "Prioritize {s} coverage ({d} survivor(s)).", .{ categoryWord(classes[i]), mn });
+        actions[cn] = try arena.print("Prioritize {s} coverage ({d} survivor(s)).", .{ categoryWord(classes[i]), mn });
         cn += 1;
     }
 
@@ -801,7 +801,7 @@ fn projectRelative(path: []const u8) bool {
     if (path.len == 0) return false;
     if (path[0] == '/' or path[0] == '~' or path[0] == '\\') return false;
     if (path.len >= 2 and path[1] == ':') return false; // drive-letter absolute
-    if (std.mem.indexOf(u8, path, "..") != null) return false;
+    if (std.mem.find(u8, path, "..") != null) return false;
     return true;
 }
 
@@ -905,7 +905,7 @@ pub fn validateResponse(flow: Flow, value: std.json.Value) ResponseViolation {
 
 fn renderText(arena: std.mem.Allocator, response: Response) ![]u8 {
     return switch (response) {
-        .explain => |r| std.fmt.allocPrint(arena,
+        .explain => |r| arena.print(
             \\classification: {s}
             \\confidence: {s}
             \\summary: {s}
@@ -913,20 +913,20 @@ fn renderText(arena: std.mem.Allocator, response: Response) ![]u8 {
             \\
         , .{ r.classification, r.confidence, r.summary, r.next_action }),
         .suggest => |r| blk: {
-            var body = try std.fmt.allocPrint(arena, "classification: {s}\nsuggestions:\n", .{r.classification});
+            var body = try arena.print("classification: {s}\nsuggestions:\n", .{r.classification});
             for (r.suggestions, 0..) |sg, idx| {
-                body = try std.fmt.allocPrint(arena, "{s}{d}. {s}\n   test: {s}\n   intent: {s}\n   target: {s}\n", .{ body, idx + 1, sg.title, sg.test_name, sg.intent, sg.target_file });
+                body = try arena.print("{s}{d}. {s}\n   test: {s}\n   intent: {s}\n   target: {s}\n", .{ body, idx + 1, sg.title, sg.test_name, sg.intent, sg.target_file });
             }
             break :blk body;
         },
         .review_tests => |r| blk: {
-            var body = try std.fmt.allocPrint(arena, "clusters: {d}\n", .{r.clusters.len});
+            var body = try arena.print("clusters: {d}\n", .{r.clusters.len});
             for (r.clusters) |c| {
-                body = try std.fmt.allocPrint(arena, "{s}- {s} ({d}): {s}\n", .{ body, c.classification, c.mutant_ids.len, c.summary });
+                body = try arena.print("{s}- {s} ({d}): {s}\n", .{ body, c.classification, c.mutant_ids.len, c.summary });
             }
-            body = try std.fmt.allocPrint(arena, "{s}top actions:\n", .{body});
+            body = try arena.print("{s}top actions:\n", .{body});
             for (r.top_actions) |a| {
-                body = try std.fmt.allocPrint(arena, "{s}- {s}\n", .{ body, a });
+                body = try arena.print("{s}- {s}\n", .{ body, a });
             }
             break :blk body;
         },

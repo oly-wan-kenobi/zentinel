@@ -144,8 +144,8 @@ test "survivor fixture: the catch mutant applies and SURVIVES a passing suite" {
     // Applying the candidate produces the intended `catch unreachable` mutation: a
     // wrong span or replacement would change these bytes.
     const mutated = try sandbox.apply(a, src, c[0]);
-    try expect(std.mem.indexOf(u8, mutated, "catch unreachable") != null);
-    try expect(std.mem.indexOf(u8, mutated, "catch 0") == null);
+    try expect(std.mem.find(u8, mutated, "catch unreachable") != null);
+    try expect(std.mem.find(u8, mutated, "catch 0") == null);
 
     // The fixture's error path is never exercised, so a passing suite leaves the
     // applied mutant SURVIVED -- the outcome the fixture name promises (not just
@@ -169,8 +169,8 @@ test "killed fixture: the catch mutant applies and is KILLED by a failing suite"
     try expectEqualStrings("0", c[0].original);
 
     const mutated = try sandbox.apply(a, src, c[0]);
-    try expect(std.mem.indexOf(u8, mutated, "catch unreachable") != null);
-    try expect(std.mem.indexOf(u8, mutated, "catch 0") == null);
+    try expect(std.mem.find(u8, mutated, "catch unreachable") != null);
+    try expect(std.mem.find(u8, mutated, "catch 0") == null);
 
     // The fixture's same-file test exercises the error path, so the applied mutant
     // fails the suite and is KILLED.
@@ -223,8 +223,8 @@ test "the applied error_catch_unreachable mutant compiles at a catch-with-captur
     try expectEqualStrings("unreachable", c[0].replacement);
 
     const mutated = try zentinel.sandbox.apply(a, src, c[0]);
-    try expect(std.mem.indexOf(u8, mutated, "catch unreachable") != null);
-    try expect(std.mem.indexOf(u8, mutated, "catch |err| unreachable") == null);
+    try expect(std.mem.find(u8, mutated, "catch unreachable") != null);
+    try expect(std.mem.find(u8, mutated, "catch |err| unreachable") == null);
     // The produced mutant must actually pass the compiler front-end (no unused
     // capture); the prior test only inspected candidate fields, never compiled it.
     try expect(try frontendAccepts(a, mutated));

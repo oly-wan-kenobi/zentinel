@@ -120,8 +120,8 @@ test "explain text format renders advisory lines" {
     input.case_ref = "dt_01hr7p6h0v2fj3drdzt9k2a0xe";
     const out = try dc.run(arena, input, .text);
     try expectEqual(@as(u8, 0), out.exit_code);
-    try expect(std.mem.indexOf(u8, out.body, "classification: doctest_output_mismatch") != null);
-    try expect(std.mem.indexOf(u8, out.body, "next action:") != null);
+    try expect(std.mem.find(u8, out.body, "classification: doctest_output_mismatch") != null);
+    try expect(std.mem.find(u8, out.body, "next action:") != null);
 }
 
 // --- advisory-only: AI cannot update expected output or doctest status ------

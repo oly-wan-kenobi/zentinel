@@ -155,7 +155,7 @@ test "property: invalid config diagnostics are deterministic for repeated runs" 
     const r1 = try runConfigContent(a, .config_fail, "[project]\nbogus = \"x\"\n");
     const r2 = try runConfigContent(a, .config_fail, "[project]\nbogus = \"x\"\n");
     try expectEqualStrings(r1.stdout_excerpt, r2.stdout_excerpt);
-    try expect(std.mem.indexOf(u8, r1.stdout_excerpt, "ZNTL_CONFIG_UNKNOWN_KEY") != null);
+    try expect(std.mem.find(u8, r1.stdout_excerpt, "ZNTL_CONFIG_UNKNOWN_KEY") != null);
 }
 
 test "property: reordered independent config sections validate equivalently" {

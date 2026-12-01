@@ -275,7 +275,7 @@ fn patternMatch(pat: []const u8, text: []const u8) bool {
     var ti: usize = 0;
     while (pi < pat.len and pat[pi] != '$') {
         if (pat[pi] == '[') {
-            const class_end = std.mem.indexOfScalarPos(u8, pat, pi + 1, ']') orelse return false;
+            const class_end = std.mem.findScalarPos(u8, pat, pi + 1, ']') orelse return false;
             const class = pat[pi + 1 .. class_end];
             pi = class_end + 1;
             // Optional quantifier.
@@ -285,7 +285,7 @@ fn patternMatch(pat: []const u8, text: []const u8) bool {
                 while (ti < text.len and charInClass(class, text[ti])) : (ti += 1) matched += 1;
                 if (matched == 0) return false;
             } else if (pi < pat.len and pat[pi] == '{') {
-                const brace_end = std.mem.indexOfScalarPos(u8, pat, pi + 1, '}') orelse return false;
+                const brace_end = std.mem.findScalarPos(u8, pat, pi + 1, '}') orelse return false;
                 const n = std.fmt.parseInt(usize, pat[pi + 1 .. brace_end], 10) catch return false;
                 pi = brace_end + 1;
                 var k: usize = 0;

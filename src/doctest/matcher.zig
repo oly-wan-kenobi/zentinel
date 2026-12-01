@@ -53,7 +53,7 @@ fn containsText(expected: []const u8, actual: []const u8) bool {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
         checked = true;
-        const idx = std.mem.indexOfPos(u8, actual, cursor, line) orelse return false;
+        const idx = std.mem.findPos(u8, actual, cursor, line) orelse return false;
         cursor = idx + line.len;
     }
     // An expectation with no non-empty lines asserts nothing. Treating it as a

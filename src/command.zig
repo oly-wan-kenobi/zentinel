@@ -99,7 +99,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8) std.mem.Allocator.Err
             // argv[0] must be a non-empty program name and may not be an
             // environment-variable assignment prefix such as `FOO=bar`.
             if (field.len == 0) return .{ .invalid = .empty_argv0 };
-            if (std.mem.indexOfScalar(u8, field, '=') != null) return .{ .invalid = .env_assignment };
+            if (std.mem.findScalar(u8, field, '=') != null) return .{ .invalid = .env_assignment };
         }
         try fields.append(arena, field);
         while (i < source.len and isSpace(source[i])) i += 1;

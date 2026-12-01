@@ -183,9 +183,9 @@ pub fn computeId(id: Identity) [id_len]u8 {
     hasher.update(id.operator);
     hasher.update("\n");
     var numbuf: [20]u8 = undefined;
-    hasher.update(std.fmt.bufPrint(&numbuf, "{d}", .{id.span_start}) catch unreachable);
+    hasher.update(std.mem.print(&numbuf, "{d}", .{id.span_start}) catch unreachable);
     hasher.update("\n");
-    hasher.update(std.fmt.bufPrint(&numbuf, "{d}", .{id.span_end}) catch unreachable);
+    hasher.update(std.mem.print(&numbuf, "{d}", .{id.span_end}) catch unreachable);
     hasher.update("\n");
     hasher.update(id.original);
     hasher.update("\n");
@@ -281,7 +281,7 @@ pub fn sortAndDedupe(arena: std.mem.Allocator, mutants: []const Mutant) std.mem.
         // Cheap exact-identity check first: an `m_...` id repeat is a duplicate
         // regardless of content, so skip building the (allocated) edit_key for it.
         if (seen_id.contains(m.id)) continue;
-        const edit_key = try std.fmt.allocPrint(arena, "{s}\x00{d}\x00{d}\x00{s}\x00{s}", .{ m.file, m.span.byte_start, m.span.byte_end, m.original, m.replacement });
+        const edit_key = try arena.print("{s}\x00{d}\x00{d}\x00{s}\x00{s}", .{ m.file, m.span.byte_start, m.span.byte_end, m.original, m.replacement });
         if (seen_edit.contains(edit_key)) continue;
         try seen_id.put(m.id, {});
         try seen_edit.put(edit_key, {});

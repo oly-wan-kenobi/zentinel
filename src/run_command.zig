@@ -968,9 +968,9 @@ fn cacheKeyForJob(
 /// which would let one cached verdict be reused for the other.
 pub fn joinCommands(arena: std.mem.Allocator, commands: []const []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}\n", .{commands.len}));
+    try out.appendSlice(arena, try arena.print("{d}\n", .{commands.len}));
     for (commands) |c| {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}\n", .{c.len}));
+        try out.appendSlice(arena, try arena.print("{d}\n", .{c.len}));
         try out.appendSlice(arena, c);
         try out.append(arena, '\n');
     }
@@ -1299,8 +1299,8 @@ fn buildEntry(
 fn computeDiff(arena: std.mem.Allocator, source: []const u8, candidate: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
     const start: usize = candidate.span.byte_start;
     const end: usize = candidate.span.byte_end;
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..start], '\n')) |i| i + 1 else 0;
-    const line_end = if (std.mem.indexOfScalarPos(u8, source, end, '\n')) |i| i else source.len;
+    const line_start = if (std.mem.findScalarLast(u8, source[0..start], '\n')) |i| i + 1 else 0;
+    const line_end = if (std.mem.findScalarPos(u8, source, end, '\n')) |i| i else source.len;
     const original_line = source[line_start..line_end];
 
     var patched: std.ArrayList(u8) = .empty;
@@ -1308,7 +1308,7 @@ fn computeDiff(arena: std.mem.Allocator, source: []const u8, candidate: mutant.M
     try patched.appendSlice(arena, candidate.replacement);
     try patched.appendSlice(arena, source[end..line_end]);
 
-    const minus = try std.fmt.allocPrint(arena, "- {s}", .{original_line});
-    const plus = try std.fmt.allocPrint(arena, "+ {s}", .{patched.items});
+    const minus = try arena.print("- {s}", .{original_line});
+    const plus = try arena.print("+ {s}", .{patched.items});
     return try arena.dupe([]const u8, &.{ minus, plus });
 }

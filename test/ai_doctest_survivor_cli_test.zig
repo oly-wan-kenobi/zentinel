@@ -43,7 +43,7 @@ fn readFile(a: std.mem.Allocator, path: []const u8) ![]const u8 {
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 // 1. explicit mutation-aware report + the default doctest report path.
@@ -184,10 +184,10 @@ test "survivor AI context redacts runner command evidence and skip reason" {
     );
     const ctx = try dc.buildSurvivorContextValue(arena, .stub, case, settings());
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
-    try expect(std.mem.indexOf(u8, bytes, secret) == null);
-    try expect(std.mem.indexOf(u8, bytes, "/Users/oli") == null);
-    try expect(std.mem.indexOf(u8, bytes, "[REDACTED]") != null);
-    try expect(std.mem.indexOf(u8, bytes, "<path>") != null);
+    try expect(std.mem.find(u8, bytes, secret) == null);
+    try expect(std.mem.find(u8, bytes, "/Users/oli") == null);
+    try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
+    try expect(std.mem.find(u8, bytes, "<path>") != null);
 }
 
 test "survivor AI context redacts the id/operator fields, not just file/source_ref" {
@@ -233,11 +233,11 @@ test "survivor AI context redacts the id/operator fields, not just file/source_r
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
 
     // No path or secret smuggled in an id/operator field reaches the provider...
-    try expect(std.mem.indexOf(u8, bytes, secret) == null);
-    try expect(std.mem.indexOf(u8, bytes, "/Users/victim") == null);
+    try expect(std.mem.find(u8, bytes, secret) == null);
+    try expect(std.mem.find(u8, bytes, "/Users/victim") == null);
     // ...and the scrubs are recorded, so redactions_applied stays truthful.
-    try expect(std.mem.indexOf(u8, bytes, "absolute_path") != null);
-    try expect(std.mem.indexOf(u8, bytes, "secret_value") != null);
+    try expect(std.mem.find(u8, bytes, "absolute_path") != null);
+    try expect(std.mem.find(u8, bytes, "secret_value") != null);
     // The redacted context still validates: the ds_/dm_/m_/dt_ prefixes survive.
     try expectEqual(dc.ContextViolation.ok, dc.validateSurvivorContext(ctx));
 }
@@ -361,7 +361,7 @@ test "survivor stub output uses the doctest survivor classification label" {
 const SurvivingMock = struct {
     fn run(ctx: *anyopaque, mutated: []const u8) runner.RawOutcome {
         _ = ctx;
-        const broke = std.mem.indexOf(u8, mutated, "return a - b") != null;
+        const broke = std.mem.find(u8, mutated, "return a - b") != null;
         return .{ .exit_code = if (broke) 1 else 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "", .stderr = if (broke) "doctest assertion failed" else "" };
     }
 };

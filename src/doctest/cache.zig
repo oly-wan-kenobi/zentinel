@@ -81,7 +81,7 @@ fn hashBlock(arena: std.mem.Allocator, index: std.AutoHashMap(u32, block.Block),
 /// Allocation failures fall back to the raw bytes (the caller treats a hash
 /// mismatch as a cache miss, never a correctness failure).
 fn normalizeLineEndings(arena: std.mem.Allocator, content: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, content, '\r') == null) return content; // fast path: no CR
+    if (std.mem.findScalar(u8, content, '\r') == null) return content; // fast path: no CR
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < content.len) : (i += 1) {

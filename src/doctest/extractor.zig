@@ -260,8 +260,8 @@ fn hexLower(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error
 }
 
 fn formatRef(arena: std.mem.Allocator, file: []const u8, line: u32, label: ?[]const u8) std.mem.Allocator.Error![]const u8 {
-    if (label) |l| return std.fmt.allocPrint(arena, "{s}:{d}:{s}", .{ file, line, l });
-    return std.fmt.allocPrint(arena, "{s}:{d}", .{ file, line });
+    if (label) |l| return arena.print("{s}:{d}:{s}", .{ file, line, l });
+    return arena.print("{s}:{d}", .{ file, line });
 }
 
 fn caseLessThan(_: void, a: case.Case, b: case.Case) bool {
@@ -339,7 +339,7 @@ fn jsonNumberField(arena: std.mem.Allocator, buf: *std.ArrayList(u8), name: []co
     try buf.appendSlice(arena, "      \"");
     try buf.appendSlice(arena, name);
     try buf.appendSlice(arena, "\": ");
-    try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}", .{value}));
+    try buf.appendSlice(arena, try arena.print("{d}", .{value}));
     try buf.appendSlice(arena, ",\n");
 }
 
@@ -347,7 +347,7 @@ fn jsonNumberFieldLast(arena: std.mem.Allocator, buf: *std.ArrayList(u8), name: 
     try buf.appendSlice(arena, "      \"");
     try buf.appendSlice(arena, name);
     try buf.appendSlice(arena, "\": ");
-    try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}", .{value}));
+    try buf.appendSlice(arena, try arena.print("{d}", .{value}));
     try buf.appendSlice(arena, "\n");
 }
 

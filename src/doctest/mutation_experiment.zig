@@ -230,7 +230,7 @@ fn applyCandidate(arena: std.mem.Allocator, source: []const u8, m: mutant.Mutant
     const start: usize = @intCast(m.span.byte_start);
     const end: usize = @intCast(m.span.byte_end);
     if (start > end or end > source.len) return arena.dupe(u8, source);
-    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ source[0..start], m.replacement, source[end..] });
+    return arena.print("{s}{s}{s}", .{ source[0..start], m.replacement, source[end..] });
 }
 
 // --- Stabilized mutation-aware doctest report -------------------
@@ -342,8 +342,8 @@ fn mutationCommand() StableCommand {
 
 fn mutatedDiff(arena: std.mem.Allocator, m: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
     const buf = try arena.alloc([]const u8, 2);
-    buf[0] = try std.fmt.allocPrint(arena, "- {s}", .{m.original});
-    buf[1] = try std.fmt.allocPrint(arena, "+ {s}", .{m.replacement});
+    buf[0] = try arena.print("- {s}", .{m.original});
+    buf[1] = try arena.print("+ {s}", .{m.replacement});
     return buf;
 }
 

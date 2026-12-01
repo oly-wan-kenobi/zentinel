@@ -119,7 +119,7 @@ fn checkSnapshot(a: std.mem.Allocator, path: []const u8, actual: []const u8) !vo
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 // --- Snapshots --------------------------------------------------------------
@@ -211,8 +211,8 @@ test "junit renderer replaces XML-illegal control chars from captured evidence" 
     const xml = try report_junit.render(a, completedReport(&ms), false);
 
     // No XML-1.0-illegal control byte survives into the output...
-    try expect(std.mem.indexOfScalar(u8, xml, 0x1b) == null);
-    try expect(std.mem.indexOfScalar(u8, xml, 0x07) == null);
+    try expect(std.mem.findScalar(u8, xml, 0x1b) == null);
+    try expect(std.mem.findScalar(u8, xml, 0x07) == null);
     // ...each illegal byte is replaced by `?`, legal whitespace (tab) is kept, and
     // the legible text is preserved verbatim.
     try expect(contains(xml, "<system-err>error: ?[31mboom?[0m\ttab?</system-err>"));

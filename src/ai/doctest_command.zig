@@ -472,10 +472,10 @@ fn isPublicDoc(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "docs/");
 }
 fn missingKindFor(path: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, path, "CONFIG") != null) return "config";
-    if (std.mem.indexOf(u8, path, "CLI") != null) return "cli";
-    if (std.mem.indexOf(u8, path, "REPORT") != null) return "report";
-    if (std.mem.indexOf(u8, path, "MUTATOR") != null) return "mutation";
+    if (std.mem.find(u8, path, "CONFIG") != null) return "config";
+    if (std.mem.find(u8, path, "CLI") != null) return "cli";
+    if (std.mem.find(u8, path, "REPORT") != null) return "report";
+    if (std.mem.find(u8, path, "MUTATOR") != null) return "mutation";
     return "zig_test";
 }
 
@@ -768,14 +768,14 @@ fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const
     return .{ .explain = .{
         .classification = classification,
         .confidence = if (eqStr(classification, "unclear")) "unclear" else "medium",
-        .summary = try std.fmt.allocPrint(arena, "Doctest case {s} in {s} is {s}; the stub classifies it as {s}.", .{ id, file, status, classification }),
+        .summary = try arena.print("Doctest case {s} in {s} is {s}; the stub classifies it as {s}.", .{ id, file, status, classification }),
         .evidence_refs = refs,
         .next_action = "Compare the normalized expected and actual output and update the example only after human review.",
     } };
 }
 
 fn supportedBlock(doc_path: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, doc_path, "CONFIG") != null) return "```toml config\n[project]\nname = \"example\"\n\n[test]\ncommands = [\"zig build test\"]\n```";
+    if (std.mem.find(u8, doc_path, "CONFIG") != null) return "```toml config\n[project]\nname = \"example\"\n\n[test]\ncommands = [\"zig build test\"]\n```";
     return "```bash cli\nzentinel version\n```";
 }
 
@@ -811,7 +811,7 @@ fn stubSnapshotReview(arena: std.mem.Allocator, case: std.json.Value, patterns: 
     refs[0] = .{ .kind = "block_ref", .ref = block_ref };
     return .{ .snapshot_review = .{
         .classification = classification,
-        .summary = try std.fmt.allocPrint(arena, "Normalized expected and actual output differ ({s}).", .{classification}),
+        .summary = try arena.print("Normalized expected and actual output differ ({s}).", .{classification}),
         .risk = risk,
         .evidence_refs = refs,
         .next_action = "Review the public wording before updating the expected output block; do not auto-apply.",
@@ -850,7 +850,7 @@ fn projectRelative(path: []const u8) bool {
     if (path.len == 0) return false;
     if (path[0] == '/' or path[0] == '~' or path[0] == '\\') return false;
     if (path.len >= 2 and path[1] == ':') return false;
-    if (std.mem.indexOf(u8, path, "..") != null) return false;
+    if (std.mem.find(u8, path, "..") != null) return false;
     return true;
 }
 
@@ -998,12 +998,12 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
 
 fn renderText(arena: std.mem.Allocator, response: Response) ![]u8 {
     return switch (response) {
-        .explain => |r| std.fmt.allocPrint(arena, "classification: {s}\nconfidence: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.confidence, r.summary, r.next_action }),
-        .snapshot_review => |r| std.fmt.allocPrint(arena, "classification: {s}\nrisk: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.risk, r.summary, r.next_action }),
+        .explain => |r| arena.print("classification: {s}\nconfidence: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.confidence, r.summary, r.next_action }),
+        .snapshot_review => |r| arena.print("classification: {s}\nrisk: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.risk, r.summary, r.next_action }),
         .suggest => |r| blk: {
-            var body = try std.fmt.allocPrint(arena, "suggestions: {d}\n", .{r.suggestions.len});
+            var body = try arena.print("suggestions: {d}\n", .{r.suggestions.len});
             for (r.suggestions, 0..) |sg, idx| {
-                body = try std.fmt.allocPrint(arena, "{s}{d}. {s}\n   reason: {s}\n", .{ body, idx + 1, sg.target_file, sg.reason });
+                body = try arena.print("{s}{d}. {s}\n   reason: {s}\n", .{ body, idx + 1, sg.target_file, sg.reason });
             }
             break :blk body;
         },
@@ -1247,7 +1247,7 @@ fn stubSurvivorExplain(arena: std.mem.Allocator, case: std.json.Value, patterns:
     return .{ .explain = .{
         .classification = "doctest_survivor_missing_assertion",
         .confidence = "medium",
-        .summary = try std.fmt.allocPrint(arena, "Documentation mutant {s} ({s}) survived: the example does not assert the mutated behavior. Survivor ref {s}.", .{ dm, operator, survivor_ref }),
+        .summary = try arena.print("Documentation mutant {s} ({s}) survived: the example does not assert the mutated behavior. Survivor ref {s}.", .{ dm, operator, survivor_ref }),
         .evidence_refs = refs,
         .next_action = "Strengthen the documentation example to assert the mutated behavior, then re-run zentinel doctest --mutate; do not mark the survivor equivalent, killed, or skipped without human review.",
     } };

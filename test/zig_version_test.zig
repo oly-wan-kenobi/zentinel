@@ -56,10 +56,10 @@ test "unsupported diagnostic names detected and required versions (snapshot)" {
     defer arena.deinit();
     const a = arena.allocator();
     const msg = try zig_version.message(a, .unsupported, "0.15.1");
-    const produced = try std.fmt.allocPrint(a, "{s}\n", .{msg});
+    const produced = try a.print("{s}\n", .{msg});
     try harness.expectSnapshot(unsupported_snapshot, produced);
-    try expect(std.mem.indexOf(u8, msg, "0.15.1") != null);
-    try expect(std.mem.indexOf(u8, msg, "0.17.1") != null);
+    try expect(std.mem.find(u8, msg, "0.15.1") != null);
+    try expect(std.mem.find(u8, msg, "0.17.1") != null);
 }
 
 test "version-command Zig status is silent when supported and coded otherwise" {
@@ -72,12 +72,12 @@ test "version-command Zig status is silent when supported and coded otherwise" {
 
     // Missing Zig: reported but non-fatal for `version` (the caller still exits 0).
     const missing = (try zig_version.statusLine(a, .not_found)).?;
-    try expect(std.mem.indexOf(u8, missing, "ZNTL_ZIG_NOT_FOUND") != null);
+    try expect(std.mem.find(u8, missing, "ZNTL_ZIG_NOT_FOUND") != null);
 
     // Unsupported Zig: reported with detected and required versions.
     const unsupported = (try zig_version.statusLine(a, .{ .version = "0.15.1" })).?;
-    try expect(std.mem.indexOf(u8, unsupported, "ZNTL_ZIG_UNSUPPORTED_VERSION") != null);
-    try expect(std.mem.indexOf(u8, unsupported, "0.15.1") != null);
+    try expect(std.mem.find(u8, unsupported, "ZNTL_ZIG_UNSUPPORTED_VERSION") != null);
+    try expect(std.mem.find(u8, unsupported, "0.15.1") != null);
 }
 
 test "execution paths use a fatal Zig diagnostic and never synthesize the pinned label" {
@@ -90,7 +90,7 @@ test "execution paths use a fatal Zig diagnostic and never synthesize the pinned
     try expect(zig_version.supportedLabel(.{ .version = "0.15.1" }) == null);
 
     const missing = try zig_version.fatalStatusLine(a, .not_found);
-    try expect(std.mem.indexOf(u8, missing, "ZNTL_ZIG_NOT_FOUND") != null);
+    try expect(std.mem.find(u8, missing, "ZNTL_ZIG_NOT_FOUND") != null);
     try expectEqual(@as(u8, 2), zig_version.failureExit(.not_found));
 
     const supported = try zig_version.fatalStatusLine(a, .{ .version = "0.17.1" });

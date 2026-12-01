@@ -94,7 +94,7 @@ test "recognized language blocks without a kind tag are documentation-only" {
     const a = arena.allocator();
 
     for ([_][]const u8{ "text", "json", "bash", "toml", "diagnostic" }) |lang| {
-        const src = try std.fmt.allocPrint(a, "```{s}\nsome content\n```\n", .{lang});
+        const src = try a.print("```{s}\nsome content\n```\n", .{lang});
         const p = try parse(a, src);
         try expectEqual(@as(usize, 0), p.diagnostics.len);
         try expectEqual(@as(usize, 1), p.blocks.len);
@@ -131,8 +131,8 @@ test "a quadruple-backtick block keeps a nested triple-backtick example as conte
     try expectEqual(@as(u8, 4), b.fence_len);
     try expectEqual(@as(u32, 1), b.line_start);
     try expectEqual(@as(u32, 5), b.line_end);
-    try expect(std.mem.indexOf(u8, b.content, "```zig test") != null);
-    try expect(std.mem.indexOf(u8, b.content, "const x = 1;") != null);
+    try expect(std.mem.find(u8, b.content, "```zig test") != null);
+    try expect(std.mem.find(u8, b.content, "const x = 1;") != null);
 }
 
 test "five-backtick fences are documentation-only even with a doctest tag" {

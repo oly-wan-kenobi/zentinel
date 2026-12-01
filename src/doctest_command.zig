@@ -365,7 +365,7 @@ fn selectByRef(arena: std.mem.Allocator, cases: []const case_mod.Case, doc_file:
             if (std.mem.eql(u8, c.id, ref)) match = c;
         }
     } else {
-        const file_end = std.mem.indexOfScalar(u8, ref, ':') orelse return error.CaseNotFound;
+        const file_end = std.mem.findScalar(u8, ref, ':') orelse return error.CaseNotFound;
         const ref_file = ref[0..file_end];
         const line = case_mod.lineOfRef(ref);
         const want_label = case_mod.labelOfRef(ref);
@@ -391,9 +391,8 @@ fn selectByRef(arena: std.mem.Allocator, cases: []const case_mod.Case, doc_file:
 
 pub fn renderText(arena: std.mem.Allocator, report: doc_report.Report) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "doctest: {d} cases\n", .{report.summary.total}));
-    try out.appendSlice(arena, try std.fmt.allocPrint(
-        arena,
+    try out.appendSlice(arena, try arena.print("doctest: {d} cases\n", .{report.summary.total}));
+    try out.appendSlice(arena, try arena.print(
         "  passed={d} failed={d} compile_error={d} expected_compile_error={d} timeout={d} skipped={d} invalid={d}\n",
         .{ report.summary.passed, report.summary.failed, report.summary.compile_error, report.summary.expected_compile_error, report.summary.timeout, report.summary.skipped, report.summary.invalid },
     ));
@@ -402,9 +401,9 @@ pub fn renderText(arena: std.mem.Allocator, report: doc_report.Report) std.mem.A
             .passed, .skipped, .expected_compile_error => continue,
             else => {},
         }
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "  {s} {s} {s}\n", .{ c.status.toString(), c.id, c.source_ref }));
+        try out.appendSlice(arena, try arena.print("  {s} {s} {s}\n", .{ c.status.toString(), c.id, c.source_ref }));
         for (c.diagnostics) |d| {
-            try out.appendSlice(arena, try std.fmt.allocPrint(arena, "    {s}: {s}\n", .{ d.code, d.message }));
+            try out.appendSlice(arena, try arena.print("    {s}: {s}\n", .{ d.code, d.message }));
         }
     }
     return out.toOwnedSlice(arena);

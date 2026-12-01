@@ -63,7 +63,7 @@ pub fn workspaceName(case_id: []const u8, content: []const u8, zig_version: []co
 /// Project-relative workspace directory for a case: `<root>/<name>`.
 pub fn workspaceDir(arena: std.mem.Allocator, case_id: []const u8, content: []const u8, zig_version: []const u8) std.mem.Allocator.Error![]const u8 {
     const name = workspaceName(case_id, content, zig_version);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ root, name });
+    return arena.print("{s}/{s}", .{ root, name });
 }
 
 pub const GeneratedFile = struct {
@@ -82,7 +82,7 @@ pub const Plan = struct {
 /// `<dir>/src/doctest.zig`. The returned path is confined under `dir`.
 pub fn zigPlan(arena: std.mem.Allocator, case_id: []const u8, snippet: []const u8, zig_version: []const u8) std.mem.Allocator.Error!Plan {
     const dir = try workspaceDir(arena, case_id, snippet, zig_version);
-    const src_path = try std.fmt.allocPrint(arena, "{s}/src/doctest.zig", .{dir});
+    const src_path = try arena.print("{s}/src/doctest.zig", .{dir});
     const files = try arena.alloc(GeneratedFile, 1);
     files[0] = .{ .rel_path = src_path, .contents = snippet };
     return .{ .dir = dir, .files = files };

@@ -16,7 +16,7 @@ fn readTarget(a: std.mem.Allocator) ![]const u8 {
 }
 
 fn plusMutant(source: []const u8, original: []const u8) mutant.Mutant {
-    const at: u32 = @intCast(std.mem.indexOf(u8, source, "a + b").? + 2);
+    const at: u32 = @intCast(std.mem.find(u8, source, "a + b").? + 2);
     return .{
         .id = "m_demo",
         .backend = .ast,
@@ -162,7 +162,7 @@ test "workspace creation failure is classified invalid (F-010)" {
     const res = try classify(a, src, "+", .create_failed, &.{"zig build test"}, &.{});
     try expectEqual(report.ResultStatus.invalid, res.status);
     try expect(res.classifier_source == .sandbox_validation);
-    try expect(std.mem.indexOf(u8, res.evidence.failure_summary, "workspace") != null);
+    try expect(std.mem.find(u8, res.evidence.failure_summary, "workspace") != null);
 }
 
 /// An executor mock that records the exact argv it was handed, so a test can
@@ -194,20 +194,20 @@ test "the optimize mode reaches the executor as a real argv element, not just a 
     const src = try readTarget(a);
 
     // A ReleaseFast run of a generated `zig test <file>` command: the spawned argv
-    // must carry `-OReleaseFast`, otherwise every `--mode` silently runs Debug and
+    // must carry `-Ofast`, otherwise every `--mode` silently runs Debug and
     // `result.mode` is an untruthful label.
     var mock = ArgvCaptureMock{ .result = outcome(0, false, false) };
     const res = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, &.{"zig test target.zig"}, "<project>", mock.exec(), .ReleaseFast);
     try expectEqual(report.Mode.ReleaseFast, res.mode);
-    try expect(containsArg(mock.last_argv, "-OReleaseFast"));
+    try expect(containsArg(mock.last_argv, "-Ofast"));
     // The recorded report argv is truthful about what actually ran.
-    try expect(containsArg(res.commands[0].command.argv, "-OReleaseFast"));
+    try expect(containsArg(res.commands[0].command.argv, "-Ofast"));
 
     // A configured `zig build test` uses the build-system optimize form
     // (`zig build` rejects `-O<mode>`; verified on pinned Zig 0.16).
     var mock2 = ArgvCaptureMock{ .result = outcome(0, false, false) };
     _ = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, &.{"zig build test"}, "<project>", mock2.exec(), .ReleaseSafe);
-    try expect(containsArg(mock2.last_argv, "-Doptimize=ReleaseSafe"));
+    try expect(containsArg(mock2.last_argv, "-Doptimize=safe"));
 
     // Debug is the compiler default: no optimize flag is injected, so the
     // default/no-`--mode` path stays byte-for-byte identical to before.

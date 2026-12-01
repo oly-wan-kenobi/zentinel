@@ -119,27 +119,27 @@ test "[C10] --case file:line:label resolves the case only when the label matches
     var alpha: ?zentinel.doctest.report.Case = null;
     var beta: ?zentinel.doctest.report.Case = null;
     for (all.report.cases) |c| {
-        if (std.mem.indexOf(u8, c.source_ref, ":alpha") != null) alpha = c;
-        if (std.mem.indexOf(u8, c.source_ref, ":beta") != null) beta = c;
+        if (std.mem.find(u8, c.source_ref, ":alpha") != null) alpha = c;
+        if (std.mem.find(u8, c.source_ref, ":beta") != null) beta = c;
     }
     try expect(alpha != null);
     try expect(beta != null);
 
     // Correct label resolves exactly the matching case.
-    const alpha_ref = try std.fmt.allocPrint(a, "{s}:{d}:alpha", .{ labeled_fixture, alpha.?.line_start });
+    const alpha_ref = try a.print("{s}:{d}:alpha", .{ labeled_fixture, alpha.?.line_start });
     const by_alpha = try runWith(a, .{ .file = labeled_fixture, .case_ref = alpha_ref });
     try expectEqual(@as(usize, 1), by_alpha.report.cases.len);
     try expectEqualStrings(alpha.?.id, by_alpha.report.cases[0].id);
 
     // Same anchor line, WRONG label: previously accepted (label ignored), now
     // rejected as CaseNotFound.
-    const wrong_ref = try std.fmt.allocPrint(a, "{s}:{d}:beta", .{ labeled_fixture, alpha.?.line_start });
+    const wrong_ref = try a.print("{s}:{d}:beta", .{ labeled_fixture, alpha.?.line_start });
     const src = try readFixture(a, labeled_fixture);
     try std.testing.expectError(error.CaseNotFound, dc.run(a, .{ .file = labeled_fixture, .case_ref = wrong_ref }, labeled_fixture, src, obs(), deps()));
 
     // A bare `file:line` (no label suffix) still resolves the case at that line,
     // unchanged from before.
-    const bare_ref = try std.fmt.allocPrint(a, "{s}:{d}", .{ labeled_fixture, beta.?.line_start });
+    const bare_ref = try a.print("{s}:{d}", .{ labeled_fixture, beta.?.line_start });
     const by_bare = try runWith(a, .{ .file = labeled_fixture, .case_ref = bare_ref });
     try expectEqual(@as(usize, 1), by_bare.report.cases.len);
     try expectEqualStrings(beta.?.id, by_bare.report.cases[0].id);

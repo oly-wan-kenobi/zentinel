@@ -74,7 +74,7 @@ test "unknown mutator rejection names the offending operator" {
     try expectError(error.Invalid, load(arena.allocator(), "[mutators]\nenabled = [\"make_it_fast\"]\n", &diag));
     try expectEqual(config.Code.invalid_value, diag.code);
     // The offending name must appear in the message so the user can find it.
-    try expect(std.mem.indexOf(u8, diag.message, "make_it_fast") != null);
+    try expect(std.mem.find(u8, diag.message, "make_it_fast") != null);
 }
 
 test "preview-only mutator rejection names the offending operator" {
@@ -86,8 +86,8 @@ test "preview-only mutator rejection names the offending operator" {
     var diag: config.Diagnostic = .{};
     try expectError(error.Invalid, load(arena.allocator(), "[mutators]\nenabled = [\"optional_orelse_default\"]\n", &diag));
     try expectEqual(config.Code.invalid_value, diag.code);
-    try expect(std.mem.indexOf(u8, diag.message, "optional_orelse_default") != null);
-    try expect(std.mem.indexOf(u8, diag.message, "preview") != null);
+    try expect(std.mem.find(u8, diag.message, "optional_orelse_default") != null);
+    try expect(std.mem.find(u8, diag.message, "preview") != null);
 }
 
 // --- C4: a stray token after a value is a value error, not a key error -------
@@ -102,7 +102,7 @@ test "a trailing token after a value reports unexpected-token, not expected '='"
     // second token after the value.
     var pdiag: toml.Diagnostic = .{};
     try expectError(error.ParseError, toml.parse(a, "[test]\ntimeout_ms = 30 000\n", &pdiag));
-    try expect(std.mem.indexOf(u8, pdiag.message, "unexpected token after value") != null);
+    try expect(std.mem.find(u8, pdiag.message, "unexpected token after value") != null);
 
     // It surfaces through config.load as a parse_error too.
     var diag: config.Diagnostic = .{};
@@ -112,11 +112,11 @@ test "a trailing token after a value reports unexpected-token, not expected '='"
     // A trailing token after a string/boolean is caught the same way.
     var pdiag2: toml.Diagnostic = .{};
     try expectError(error.ParseError, toml.parse(a, "[project]\nname = \"x\" oops\n", &pdiag2));
-    try expect(std.mem.indexOf(u8, pdiag2.message, "unexpected token after value") != null);
+    try expect(std.mem.find(u8, pdiag2.message, "unexpected token after value") != null);
 
     var pdiag3: toml.Diagnostic = .{};
     try expectError(error.ParseError, toml.parse(a, "[cache]\nenabled = true false\n", &pdiag3));
-    try expect(std.mem.indexOf(u8, pdiag3.message, "unexpected token after value") != null);
+    try expect(std.mem.find(u8, pdiag3.message, "unexpected token after value") != null);
 }
 
 test "a value followed only by inline space, a comment, or EOF still parses" {

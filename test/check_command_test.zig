@@ -152,8 +152,8 @@ test "check treats unsupported Zig as a fatal environment error" {
     const r = try runCheck(arena.allocator(), valid_cfg, .{ .version = "0.15.1" });
     try expectEqual(@as(u8, 2), r.exit_code);
     try expectEqualStrings("ZNTL_ZIG_UNSUPPORTED_VERSION", r.code);
-    try expect(std.mem.indexOf(u8, r.message, "0.15.1") != null);
-    try expect(std.mem.indexOf(u8, r.message, "0.17.1") != null);
+    try expect(std.mem.find(u8, r.message, "0.15.1") != null);
+    try expect(std.mem.find(u8, r.message, "0.17.1") != null);
 }
 
 test "check rejects include paths outside the project root" {

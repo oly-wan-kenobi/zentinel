@@ -196,10 +196,10 @@ fn skipZonWhitespace(zon: []const u8, start: usize) usize {
 /// opening quote). Values containing escapes are rejected (a verbatim slice
 /// would mis-decode them), as is an empty string.
 fn zonQuotedValue(zon: []const u8, start: usize) ?[]const u8 {
-    const end = std.mem.indexOfScalarPos(u8, zon, start, '"') orelse return null;
+    const end = std.mem.findScalarPos(u8, zon, start, '"') orelse return null;
     if (end == start) return null;
     const value = zon[start..end];
-    if (std.mem.indexOfScalar(u8, value, '\\') != null) return null;
+    if (std.mem.findScalar(u8, value, '\\') != null) return null;
     return value;
 }
 
@@ -210,7 +210,7 @@ fn zonQuotedValue(zon: []const u8, start: usize) ?[]const u8 {
 /// dependency on zon validity -- and returns a slice into `zon` or null.
 pub fn projectNameFromZon(zon: []const u8) ?[]const u8 {
     var search: usize = 0;
-    while (std.mem.indexOfPos(u8, zon, search, ".name")) |idx| {
+    while (std.mem.findPos(u8, zon, search, ".name")) |idx| {
         search = idx + ".name".len;
         var j = search;
         // `.names`/`.name_x` are different fields, not a match.
@@ -248,12 +248,12 @@ pub fn initConfigText(arena: std.mem.Allocator, test_command: ?[]const u8, name_
     var text: []const u8 = default_config;
     if (name_override) |name| {
         if (!std.mem.eql(u8, name, "example")) {
-            const replacement = try std.fmt.allocPrint(arena, "name = \"{s}\"", .{name});
+            const replacement = try arena.print("name = \"{s}\"", .{name});
             text = try replaceAlloc(arena, text, "name = \"example\"", replacement);
         }
     }
     if (test_command) |cmd| {
-        const replacement = try std.fmt.allocPrint(arena, "commands = [\"{s}\"]", .{cmd});
+        const replacement = try arena.print("commands = [\"{s}\"]", .{cmd});
         text = try replaceAlloc(arena, text, "commands = [\"zig build test\"]", replacement);
     }
     return text;
@@ -697,7 +697,7 @@ pub const ConfigPathError = error{ConfigOutsideRoot} || std.mem.Allocator.Error;
 pub fn resolveConfigPathForRoot(arena: std.mem.Allocator, globals: Globals) ConfigPathError![]const u8 {
     if (globals.config_explicit and config.isOutsideRoot(globals.config_path)) return error.ConfigOutsideRoot;
     if (std.mem.eql(u8, globals.root, ".")) return arena.dupe(u8, globals.config_path);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ globals.root, globals.config_path });
+    return arena.print("{s}/{s}", .{ globals.root, globals.config_path });
 }
 
 /// The single stable cleanup-warning diagnostic format, shared by the allocating
@@ -707,7 +707,7 @@ const cleanup_warning_fmt = "warning: failed to remove {d} mutation workspace(s)
 
 /// Stable cleanup warning surface shared by the CLI adapter and tests.
 pub fn cleanupWarningText(arena: std.mem.Allocator, count: u32) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, cleanup_warning_fmt, .{count});
+    return arena.print(cleanup_warning_fmt, .{count});
 }
 
 /// Adapter-visible cleanup warning emission. A zero count is intentionally silent;
@@ -730,7 +730,7 @@ pub fn redactCliDiagnosticPath(arena: std.mem.Allocator, path: []const u8) ![]co
 /// id, and distinct nonces always yield distinct ids. The adapter `allocRunId`
 /// supplies a random nonce; tests supply fixed nonces to assert the format.
 pub fn runIdWithNonce(arena: std.mem.Allocator, prefix: []const u8, ts_ms: i64, nonce: [8]u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}_{x}_{s}", .{
+    return arena.print("{s}_{x}_{s}", .{
         prefix,
         @as(u64, @intCast(@max(0, ts_ms))),
         std.fmt.bytesToHex(nonce, .lower),

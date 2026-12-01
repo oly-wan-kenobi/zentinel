@@ -241,7 +241,7 @@ fn normalizeDurations(arena: std.mem.Allocator, text: []const u8) std.mem.Alloca
 /// `value_prefix` is non-empty, only replace when the value starts with it (so a
 /// generic key like `id` only matches the run id, not case ids).
 fn replaceKeyStringValue(arena: std.mem.Allocator, text: []const u8, key: []const u8, placeholder: []const u8, value_prefix: []const u8) std.mem.Allocator.Error![]const u8 {
-    const needle = try std.fmt.allocPrint(arena, "\"{s}\":", .{key});
+    const needle = try arena.print("\"{s}\":", .{key});
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {

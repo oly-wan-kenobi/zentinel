@@ -98,10 +98,10 @@ fn emitForOperand(
     // boundary is dropped here: a negative replacement is outside the non-negative
     // decimal-literal model and the -1 site is only reachable for signed operands.)
     if (std.math.add(u128, value, 1)) |plus| {
-        try emit(collector, file, span, text, try std.fmt.allocPrint(collector.allocator, "{d}", .{plus}));
+        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{plus}));
     } else |_| {}
     if (std.math.sub(u128, value, 1)) |minus| {
-        try emit(collector, file, span, text, try std.fmt.allocPrint(collector.allocator, "{d}", .{minus}));
+        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{minus}));
     } else |_| {}
 }
 

@@ -217,8 +217,8 @@ test "cache diagnostics serialize under diagnostics.cache and keep the report sc
     wired.diagnostics = .{ .cache = cd };
     try expectEqual(report.Violation.ok, report.validate(wired));
     const rjson = try report.toJson(a, wired);
-    try expect(std.mem.indexOf(u8, rjson, "\"cache\"") != null);
-    try expect(std.mem.indexOf(u8, rjson, "metadata_only") != null);
+    try expect(std.mem.find(u8, rjson, "\"cache\"") != null);
+    try expect(std.mem.find(u8, rjson, "metadata_only") != null);
 }
 
 // The concrete numeric CI smoke budgets in docs/PERFORMANCE_STRATEGY.md are
@@ -236,9 +236,9 @@ test "benchmark.sh describes its committed deterministic snapshot, not a timing 
     // reference EQUIVALENCE result, validated by the benchmark_snapshot test above),
     // not a live wall-clock measurement -- so it must not claim to feed a
     // performance "trend comparison".
-    try expect(std.mem.indexOf(u8, sh, "trend comparison") == null);
+    try expect(std.mem.find(u8, sh, "trend comparison") == null);
     // It still names what it actually does: runs the deterministic suite that pins
     // the snapshot.
-    try expect(std.mem.indexOf(u8, sh, "deterministic") != null);
-    try expect(std.mem.indexOf(u8, sh, "zig build test") != null);
+    try expect(std.mem.find(u8, sh, "deterministic") != null);
+    try expect(std.mem.find(u8, sh, "zig build test") != null);
 }

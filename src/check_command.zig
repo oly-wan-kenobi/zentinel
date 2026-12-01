@@ -33,7 +33,7 @@ fn fail(code: []const u8, message: []const u8) Result {
 pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Result {
     // 1. Config file presence.
     const source = input.config_source orelse {
-        const msg = try std.fmt.allocPrint(arena, "config file not found: {s}", .{input.config_path});
+        const msg = try arena.print("config file not found: {s}", .{input.config_path});
         return fail(config.Code.not_found.token(), msg);
     };
 
@@ -58,12 +58,12 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
     // 4. Include/exclude paths must stay within the project root.
     for (cfg.include) |p| {
         if (config.isOutsideRoot(p)) {
-            return fail(config.Code.invalid_value.token(), try std.fmt.allocPrint(arena, "include path escapes the project root: {s}", .{p}));
+            return fail(config.Code.invalid_value.token(), try arena.print("include path escapes the project root: {s}", .{p}));
         }
     }
     for (cfg.exclude) |p| {
         if (config.isOutsideRoot(p)) {
-            return fail(config.Code.invalid_value.token(), try std.fmt.allocPrint(arena, "exclude path escapes the project root: {s}", .{p}));
+            return fail(config.Code.invalid_value.token(), try arena.print("exclude path escapes the project root: {s}", .{p}));
         }
     }
 
@@ -73,7 +73,7 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
         switch (try command.parse(arena, c)) {
             .ok => {},
             .invalid => |reason| {
-                const msg = try std.fmt.allocPrint(arena, "invalid test command syntax ({s}): {s}", .{ @tagName(reason), c });
+                const msg = try arena.print("invalid test command syntax ({s}): {s}", .{ @tagName(reason), c });
                 return fail(config.Code.invalid_command.token(), msg);
             },
         }
@@ -84,10 +84,10 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
 
 fn configMessage(arena: std.mem.Allocator, diag: config.Diagnostic) std.mem.Allocator.Error![]const u8 {
     if (diag.line > 0) {
-        return std.fmt.allocPrint(arena, "{s} (line {d})", .{ diag.message, diag.line });
+        return arena.print("{s} (line {d})", .{ diag.message, diag.line });
     }
     if (diag.section.len > 0 and diag.key.len > 0) {
-        return std.fmt.allocPrint(arena, "{s} [{s}.{s}]", .{ diag.message, diag.section, diag.key });
+        return arena.print("{s} [{s}.{s}]", .{ diag.message, diag.section, diag.key });
     }
     return arena.dupe(u8, diag.message);
 }

@@ -54,7 +54,7 @@ pub const Version = struct {
 pub fn parseVersion(s: []const u8) ?Version {
     var core = s;
     var pre = false;
-    if (std.mem.indexOfAny(u8, s, "-+")) |idx| {
+    if (std.mem.findAny(u8, s, "-+")) |idx| {
         core = s[0..idx];
         pre = true;
     }
@@ -119,9 +119,9 @@ pub fn codeFor(status: Status) Code {
 pub fn message(arena: std.mem.Allocator, status: Status, detected: []const u8) std.mem.Allocator.Error![]const u8 {
     return switch (status) {
         .supported => arena.dupe(u8, ""),
-        .not_found => std.fmt.allocPrint(arena, "Zig executable not found; zentinel requires Zig {s}", .{supported_version}),
-        .unsupported => std.fmt.allocPrint(arena, "unsupported Zig version {s}; zentinel requires Zig {s}", .{ detected, supported_version }),
-        .malformed => std.fmt.allocPrint(arena, "could not parse Zig version '{s}'; zentinel requires Zig {s}", .{ detected, supported_version }),
+        .not_found => arena.print("Zig executable not found; zentinel requires Zig {s}", .{supported_version}),
+        .unsupported => arena.print("unsupported Zig version {s}; zentinel requires Zig {s}", .{ detected, supported_version }),
+        .malformed => arena.print("could not parse Zig version '{s}'; zentinel requires Zig {s}", .{ detected, supported_version }),
     };
 }
 
@@ -137,7 +137,7 @@ pub fn statusLine(arena: std.mem.Allocator, discovery: Discovery) std.mem.Alloca
         .not_found => "",
     };
     const msg = try message(arena, status, detected);
-    return try std.fmt.allocPrint(arena, "error[{s}]: {s}", .{ codeFor(status).token(), msg });
+    return try arena.print("error[{s}]: {s}", .{ codeFor(status).token(), msg });
 }
 
 /// Return the discovered version only when it is the pinned supported Zig. This

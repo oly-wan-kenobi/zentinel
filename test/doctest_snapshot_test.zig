@@ -76,9 +76,9 @@ test "property: text normalization preserves meaningful line order" {
     defer arena.deinit();
     const a = arena.allocator();
     const out = try norm(a, "bravo\nalpha\ncharlie\n", .{});
-    const b = std.mem.indexOf(u8, out, "bravo").?;
-    const al = std.mem.indexOf(u8, out, "alpha").?;
-    const c = std.mem.indexOf(u8, out, "charlie").?;
+    const b = std.mem.find(u8, out, "bravo").?;
+    const al = std.mem.find(u8, out, "alpha").?;
+    const c = std.mem.find(u8, out, "charlie").?;
     try expect(b < al and al < c);
 }
 

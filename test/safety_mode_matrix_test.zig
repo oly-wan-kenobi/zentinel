@@ -28,11 +28,27 @@ test "parse accepts the four modes and rejects unknown" {
     try expect(safety_modes.parse("") == null);
 }
 
-test "buildFlag maps modes to the -O optimize flag" {
-    try expectEqualStrings("-ODebug", safety_modes.buildFlag(.Debug));
-    try expectEqualStrings("-OReleaseFast", safety_modes.buildFlag(.ReleaseFast));
-    try expectEqualStrings("-OReleaseSafe", safety_modes.buildFlag(.ReleaseSafe));
-    try expectEqualStrings("-OReleaseSmall", safety_modes.buildFlag(.ReleaseSmall));
+test "buildFlag maps modes to the canonical Zig 0.17 -O optimize flag" {
+    // Zig 0.17 spells the modes debug/safe/fast/small (`zig test --help`); the
+    // capitalized Release* forms are deprecated aliases slated for removal.
+    try expectEqualStrings("-Odebug", safety_modes.buildFlag(.Debug));
+    try expectEqualStrings("-Ofast", safety_modes.buildFlag(.ReleaseFast));
+    try expectEqualStrings("-Osafe", safety_modes.buildFlag(.ReleaseSafe));
+    try expectEqualStrings("-Osmall", safety_modes.buildFlag(.ReleaseSmall));
+}
+
+test "buildOption maps modes to the canonical Zig 0.17 -Doptimize value" {
+    try expectEqualStrings("-Doptimize=debug", safety_modes.buildOption(.Debug));
+    try expectEqualStrings("-Doptimize=fast", safety_modes.buildOption(.ReleaseFast));
+    try expectEqualStrings("-Doptimize=safe", safety_modes.buildOption(.ReleaseSafe));
+    try expectEqualStrings("-Doptimize=small", safety_modes.buildOption(.ReleaseSmall));
+}
+
+test "public mode names are unchanged by the compiler spelling" {
+    // Config `zig.modes` and report `result.mode` keep zentinel's stable names.
+    try expectEqualStrings("ReleaseFast", @tagName(report.Mode.ReleaseFast));
+    try expectEqual(report.Mode.ReleaseSafe, safety_modes.parse("ReleaseSafe").?);
+    try expect(safety_modes.parse("safe") == null);
 }
 
 test "argvForMode appends the command-correct optimize flag, leaving Debug and custom commands untouched" {
@@ -46,12 +62,12 @@ test "argvForMode appends the command-correct optimize flag, leaving Debug and c
     try expectEqualStrings("zig", t[0]);
     try expectEqualStrings("test", t[1]);
     try expectEqualStrings("f.zig", t[2]);
-    try expectEqualStrings("-OReleaseFast", t[3]);
+    try expectEqualStrings("-Ofast", t[3]);
 
     // `zig build ...` takes `-Doptimize=<mode>` (`zig build` rejects `-O<mode>`).
     const b = try safety_modes.argvForMode(arena, &.{ "zig", "build", "test" }, .ReleaseSafe);
     try expectEqual(@as(usize, 4), b.len);
-    try expectEqualStrings("-Doptimize=ReleaseSafe", b[3]);
+    try expectEqualStrings("-Doptimize=safe", b[3]);
 
     // Debug is the compiler default: argv is returned unchanged (no flag), so the
     // default/no-`--mode` path is byte-for-byte identical to before.
@@ -141,8 +157,8 @@ test "result.mode_matrix is omitted when null (single-mode reports unchanged)" {
         .mode_matrix = null,
     };
     const json = try std.json.Stringify.valueAlloc(arena, result, .{});
-    try expect(std.mem.indexOf(u8, json, "mode_matrix") == null);
-    try expect(std.mem.indexOf(u8, json, "\"mode\":\"Debug\"") != null);
+    try expect(std.mem.find(u8, json, "mode_matrix") == null);
+    try expect(std.mem.find(u8, json, "\"mode\":\"Debug\"") != null);
 }
 
 test "result.mode_matrix is emitted when present, preserving result.mode" {
@@ -164,9 +180,9 @@ test "result.mode_matrix is emitted when present, preserving result.mode" {
         .mode_matrix = &matrix,
     };
     const json = try std.json.Stringify.valueAlloc(arena, result, .{});
-    try expect(std.mem.indexOf(u8, json, "\"mode_matrix\"") != null);
-    try expect(std.mem.indexOf(u8, json, "\"mode\":\"Debug\"") != null); // result.mode preserved
-    try expect(std.mem.indexOf(u8, json, "ReleaseFast") != null);
+    try expect(std.mem.find(u8, json, "\"mode_matrix\"") != null);
+    try expect(std.mem.find(u8, json, "\"mode\":\"Debug\"") != null); // result.mode preserved
+    try expect(std.mem.find(u8, json, "ReleaseFast") != null);
 }
 
 // --- Config: multiple modes accepted only now ------------------------------
@@ -209,6 +225,6 @@ test "the Debug-vs-ReleaseFast fixture carries a safety-mode-sensitive mutation 
     // The comparison boundary plus the overflow-prone increment are the mutation
     // point whose status differs between Debug (overflow safety check kills it)
     // and ReleaseFast (check elided, the mutant survives).
-    try expect(std.mem.indexOf(u8, overflow_fixture, "acc < 255") != null);
-    try expect(std.mem.indexOf(u8, overflow_fixture, "acc + 1") != null);
+    try expect(std.mem.find(u8, overflow_fixture, "acc < 255") != null);
+    try expect(std.mem.find(u8, overflow_fixture, "acc + 1") != null);
 }

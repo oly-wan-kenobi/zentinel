@@ -914,8 +914,8 @@ test "run rejects --backend with a dedicated error and the backend docs state th
     // (The AIR backend was retired -- see docs/ZIR_BACKEND.md / root.zig.)
     {
         const text = try readDoc(a, "docs/ZIR_BACKEND.md");
-        try expect(std.mem.indexOf(u8, text, "re-tag") != null);
-        try expect(std.mem.indexOf(u8, text, "list-mutants") != null);
+        try expect(std.mem.find(u8, text, "re-tag") != null);
+        try expect(std.mem.find(u8, text, "list-mutants") != null);
     }
 }
 
