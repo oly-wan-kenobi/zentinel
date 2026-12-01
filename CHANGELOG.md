@@ -18,6 +18,21 @@ change between minor versions; breaking changes are called out here.
   durable `m_`/`dm_`/`ds_` mutant id and every result-cache key changes. Results
   cached under Zig 0.16.0 are not reused. Regenerate any baselines keyed by
   mutant id.
+- `--mode`/mode-matrix runs pass Zig 0.17's canonical optimize spellings
+  (`-Ofast`, `-Doptimize=safe`, ...) instead of the deprecated
+  `-OReleaseFast`/`-Doptimize=ReleaseSafe` aliases. zentinel's own mode
+  names in config and reports are unchanged.
+
+### Fixed
+
+- **The baseline now runs in every mode mutants are evaluated in.** Before,
+  the baseline always ran in Debug, while `--mode`/`zig.modes` mutant
+  commands received an optimize flag. A suite that was already red under,
+  for example, ReleaseFast (a test relying on runtime safety checks)
+  passed the Debug baseline, and then every mutant in that mode was
+  reported `killed`, inflating the mutation score. Such a run now ends
+  `baseline_failed` (exit 3), with the failing mode's command as evidence.
+  Default single-mode Debug runs are unchanged.
 
 ### Added
 

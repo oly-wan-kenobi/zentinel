@@ -260,7 +260,7 @@ A documented option must not be silently ignored; command dispatch must reject u
 | `--output <path>` | Writes the **canonical JSON** report to the configured or explicit output path (this is the durable machine artifact that `--input-report` consumers read back). `--report` selects only the **stdout** rendering; it does not change the format written to `--output`. So `--output ci.json --report junit` writes canonical JSON to `ci.json` and prints JUnit to stdout. |
 | `--no-cache` | Disables zentinel result-cache reads and writes for the invocation; Zig build-cache isolation is handled by the runner and worker pool. |
 | `--jobs <n>` | Overrides normalized `run.jobs` for the invocation. |
-| `--mode <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` | Overrides configured `zig.modes` for a single-mode run. |
+| `--mode <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` | Overrides configured `zig.modes` for a single-mode run. The baseline also runs in that mode, so a suite that fails only in that mode is reported as `baseline_failed` (exit `3`), not as killed mutants. |
 | `--changed-only` | Restricts the run to source files changed in the working tree, derived from git. |
 | `--diff <ref>` | Restricts the run to source files changed relative to the given git ref (e.g. a branch or commit). |
 | `--scope-files <list>` | Restricts the run to an explicit comma-separated list of source files. |
