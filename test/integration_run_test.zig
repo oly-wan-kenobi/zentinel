@@ -189,6 +189,63 @@ test "zentinel init writes its config at zentinel.config_default_path, not a pri
     try tmp.dir.access(io, zentinel.config_default_path, .{});
 }
 
+// --- Result-cache reuse must see every workspace input -----------------------
+//
+// A mutant's verdict depends on everything its workspace contains, not only on
+// the mutated source: the tests, build.zig, helpers. The cache key previously
+// hashed only the `project.include` sources, so strengthening a test that kills
+// a surviving mutant still served the old `survived` from the cache.
+
+fn runAndStatuses(a: std.mem.Allocator, io: std.Io, tmp: std.testing.TmpDir, extra: []const []const u8) ![]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ try exePath(a), "run", "--quiet" });
+    try argv.appendSlice(a, extra);
+    const result = try std.process.run(a, io, .{
+        .argv = argv.items,
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+    const bytes = try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const mutants = parsed.object.get("mutants").?.array.items;
+    var out: std.ArrayList(u8) = .empty;
+    for (mutants) |m| {
+        try out.appendSlice(a, m.object.get("result").?.object.get("status").?.string);
+        try out.append(a, ' ');
+    }
+    return out.items;
+}
+
+test "strengthening a test that is not a mutated source invalidates the cached verdict" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Only lib.zig is mutated; the suite lives in tests.zig, outside `include`.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.zig", .data = "pub fn positive(x: i32) bool {\n    return x > 0;\n}\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"lib.zig\"]\n\n[mutators]\nenabled = [\"comparison_boundary\"]\n\n[test]\ncommands = [\"zig test tests.zig\"]\n",
+    });
+    // Weak suite: `x > 0` -> `x >= 0` survives.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests.zig", .data = "const std = @import(\"std\");\nconst lib = @import(\"lib.zig\");\ntest \"weak\" {\n    try std.testing.expect(lib.positive(5));\n}\n" });
+    try expectEqualStrings("survived ", try runAndStatuses(a, io, tmp, &.{}));
+
+    // Strengthen ONLY the test file; the mutated source is unchanged.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests.zig", .data = "const std = @import(\"std\");\nconst lib = @import(\"lib.zig\");\ntest \"strong\" {\n    try std.testing.expect(lib.positive(5));\n    try std.testing.expect(!lib.positive(0));\n}\n" });
+    try expectEqualStrings("killed ", try runAndStatuses(a, io, tmp, &.{}));
+
+    // Unchanged inputs still reuse the cache: a third run is served, same verdict.
+    try expectEqualStrings("killed ", try runAndStatuses(a, io, tmp, &.{}));
+    const bytes = try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit);
+    try expect(std.mem.find(u8, bytes, "\"hits\": 1") != null);
+}
+
 test "a successful run leaves no per-run workspace dir under .zig-cache/zentinel/workspaces" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

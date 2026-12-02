@@ -2,8 +2,9 @@
 //
 // Cache key construction and cache metadata (docs/PERFORMANCE_STRATEGY.md). This
 // module is pure: it computes deterministic result-cache keys and serializes
-// cache metadata. It performs no storage — cache reads/writes are a side-effect
-// adapter concern wired later, and Phase 1 keeps result reuse disabled (I-013).
+// cache metadata. It performs no storage: reads and writes go through the
+// adapter's result store (src/result_store.zig), and run_command decides when a
+// stored verdict may be reused (I-013).
 const std = @import("std");
 const report = @import("report.zig");
 
@@ -25,9 +26,10 @@ pub const KeyInputs = struct {
     operator: []const u8,
     /// Hex SHA-256 of the mutated file's content (never a bare file path).
     source_hash: []const u8,
-    /// Hex SHA-256 over every discovered source path and content hash. This is
-    /// required before result reuse because tests may depend on helper files
-    /// outside the mutated source.
+    /// Hex SHA-256 over every discovered source path and content, plus the
+    /// adapter's digest of every other workspace input (tests, build files,
+    /// helpers, workspace siblings). Required for result reuse: a verdict depends
+    /// on the tests and helpers, not only on the mutated source.
     project_hash: []const u8,
     config_hash: []const u8,
     /// Canonical injective encoding of the commands actually EXECUTED for this

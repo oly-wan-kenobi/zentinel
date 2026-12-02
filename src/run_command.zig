@@ -134,6 +134,13 @@ pub const Observation = struct {
     zig_cache_namespace: []const u8 = "",
     /// Hash of the minimal command environment actually used for execution.
     environment_hash: []const u8 = "",
+    /// Hex SHA-256 of every input a mutant's workspace can observe beyond the
+    /// discovered sources: the full workspace copy (tests, build.zig, helpers,
+    /// data files) and the contents of `project.workspace_siblings`. Computed by
+    /// the adapter (src/cli.zig, worker_pool.hashProjectTree) and folded into the
+    /// result-cache `project_hash`, so editing a test invalidates cached verdicts.
+    /// Empty only where no workspace exists (unit tests with a mock executor).
+    workspace_inputs_hash: []const u8 = "",
     duration_ms: u64 = 0,
 };
 
@@ -569,7 +576,7 @@ pub fn run(
     // are computed ONCE here and reused for reuse-lookup (below), persistence
     // (after Phase B.5), and the Phase C metadata emit -- the looked-up and stored
     // keys are therefore guaranteed identical.
-    const project_hash = try projectHash(arena, files);
+    const project_hash = try projectHash(arena, files, obs.workspace_inputs_hash);
     const source_hashes = try buildSourceHashIndex(arena, files);
     // Keys are computed whenever the cache is enabled (single- AND multi-mode) so
     // the metadata artifact is unchanged. `job_keys[i]` is null only when caching
@@ -982,7 +989,12 @@ fn fileSourceLess(_: void, a: FileSource, b: FileSource) bool {
     return std.mem.lessThan(u8, a.path, b.path);
 }
 
-fn projectHash(arena: std.mem.Allocator, files: []const FileSource) std.mem.Allocator.Error![]const u8 {
+/// Result-cache `project_hash`: every discovered source (path + content) plus
+/// `workspace_inputs_hash`, the adapter's digest of everything else a workspace
+/// contains. A mutant's verdict depends on the tests and build files too, not
+/// only on the mutated sources, so a key without them could serve a stale
+/// `survived` after a test was strengthened.
+fn projectHash(arena: std.mem.Allocator, files: []const FileSource, workspace_inputs_hash: []const u8) std.mem.Allocator.Error![]const u8 {
     const sorted = try arena.dupe(FileSource, files);
     std.mem.sort(FileSource, sorted, {}, fileSourceLess);
 
@@ -992,6 +1004,13 @@ fn projectHash(arena: std.mem.Allocator, files: []const FileSource) std.mem.Allo
         h.update(f.path);
         h.update("\n");
         h.update(f.source);
+        h.update("\n");
+    }
+    // Appended only when present, so a run without a workspace digest keeps the
+    // exact key it had before (deterministic unit tests and their snapshots).
+    if (workspace_inputs_hash.len > 0) {
+        h.update("workspace-inputs\n");
+        h.update(workspace_inputs_hash);
         h.update("\n");
     }
     var digest: [32]u8 = undefined;

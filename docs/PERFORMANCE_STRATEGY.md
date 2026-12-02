@@ -21,6 +21,7 @@ Cache keys must include:
 - backend name and backend version
 - operator name
 - source file content hash
+- project hash: every discovered source, plus a digest of every other input a mutant's workspace can observe. That means each file the workspace copy receives (tests, `build.zig`, `build.zig.zon`, helpers, data files) and the contents of each `project.workspace_siblings` entry, minus zentinel's own `cache.directory` and `report.output_dir`. A verdict depends on the tests as much as on the mutated source: without this, strengthening a test would keep serving the old `survived`. If any input cannot be read, the run uses no result cache rather than a key that could miss a change.
 - config hash
 - test command
 - mode
@@ -71,7 +72,7 @@ Warm *local* cache savings after a one-file mutation: `cache.zig` ~0%, `report.z
 
 Because per-mutant wall-clock is effectively fixed, the highest-payoff lever is reducing the mutant **count**. Diff-scoped runs do this, opt-in and default off (`run --changed-only` / `--diff <ref>` / `--scope-files`): they restrict mutation to a resolved set of project-relative files. Git derivation lives only in the CLI adapter; the deterministic core applies it as a candidate filter alongside operator/mutant filters, leaving the discovered file set (and thus `projectHash`, same-file selection, and the source index) complete. Scoping omits out-of-scope mutants and never changes a retained mutant's verdict, so a full-scope run is byte-for-byte identical to an unscoped run (proven in `test/diff_scope_test.zig`).
 
-Result-cache *reuse* (skipping unchanged mutants across runs) remains the highest-value follow-up for the iterative loop; today the cache computes keys but does not yet reuse them.
+Result-cache *reuse* (skipping unchanged mutants across runs) is wired. With `cache.enabled = true` (the default) and without `--no-cache`, a single-mode run serves a mutant from `<cache.directory>/results/` when its whole key matches, including the project hash over every workspace input above, and runs only the rest. Multi-mode runs compute keys but do not reuse results.
 
 ## Parallel Worker Architecture
 

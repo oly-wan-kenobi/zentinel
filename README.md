@@ -154,12 +154,12 @@ Mitigations that exist now:
   These narrow which files are mutated; every retained mutant's verdict is
   byte-for-byte identical to the full run (scoping omits, never changes, results).
 - Scoped `include` globs and operator selection keep the mutant count down.
-- The result cache computes a content key per mutant today, but **result reuse
-  across runs is not wired yet** — it does not yet skip unchanged mutants.
+- The result cache skips unchanged mutants on re-runs (single-mode runs). A
+  mutant is re-run whenever anything its workspace can see changes, including
+  tests and build files. `--no-cache` or `cache.enabled = false` turns it off.
 
-On the roadmap, in order of payoff now that the warm-cache lever is measured
-marginal: wiring result-cache reuse (skip unchanged mutants on re-runs) and
-coverage-guided test selection (run only the tests that exercise a mutant).
+Next on the roadmap is coverage-guided test selection (run only the tests that
+exercise a mutant).
 
 ## Security model
 
