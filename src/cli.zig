@@ -30,17 +30,20 @@ pub fn run(
             // stdout stays the policy-only version text; discovered Zig status
             // is environment information on stderr and never makes `version` fatal.
             try stdout.writeAll(zentinel.version_text);
-            if (try zentinel.zig_version.statusLine(gpa, discoverZig(gpa, io))) |line| {
+            if (try zentinel.zig_version.statusLine(gpa, discoverZig(gpa, io, dir, parent_env))) |line| {
                 try stderr.print("{s}\n", .{line});
             }
             return 0;
         },
         .check => |globals| {
             const resolved = (try configPathOrReject(gpa, io, dir, globals, stderr)) orelse return 2;
+            const config_source = readResolvedConfig(gpa, io, dir, resolved);
             const result = try zentinel.check_command.run(gpa, .{
-                .config_source = readResolvedConfig(gpa, io, dir, resolved),
+                .config_source = config_source,
                 .config_path = resolved,
-                .zig = discoverZig(gpa, io),
+                // Validate the compiler the baseline will actually run: discovered
+                // in the effective project root with the test environment.
+                .zig = discoverZigInProject(gpa, io, dir, globals.root, configProjectRoot(gpa, config_source), parent_env),
             });
             if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
             if (result.code.len > 0) {
@@ -51,11 +54,11 @@ pub fn run(
             return result.exit_code;
         },
         .run => |inv| return runRun(gpa, io, dir, inv, stdout, stderr, parent_env),
-        .list_mutants => |inv| return runListMutants(gpa, io, dir, inv, stdout, stderr),
+        .list_mutants => |inv| return runListMutants(gpa, io, dir, inv, stdout, stderr, parent_env),
         .doctest => |inv| return runDoctest(gpa, io, dir, inv, stdout, stderr, parent_env),
-        .explain => |inv| return runAiCommand(gpa, io, dir, inv, .explain, stdout, stderr),
-        .suggest => |inv| return runAiCommand(gpa, io, dir, inv, .suggest, stdout, stderr),
-        .review_tests => |inv| return runAiCommand(gpa, io, dir, inv, .review_tests, stdout, stderr),
+        .explain => |inv| return runAiCommand(gpa, io, dir, inv, .explain, stdout, stderr, parent_env),
+        .suggest => |inv| return runAiCommand(gpa, io, dir, inv, .suggest, stdout, stderr, parent_env),
+        .review_tests => |inv| return runAiCommand(gpa, io, dir, inv, .review_tests, stdout, stderr, parent_env),
         .command_help => |topic| {
             // `<command> --help`: deterministic usage block on stdout, exit 0,
             // before any command-local option parsing (docs/CLI_SPEC.md).
@@ -171,9 +174,23 @@ fn readResolvedConfig(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path:
 
 /// Run `zig version` and classify the result. Any failure to obtain a version
 /// (executable missing, non-zero exit, empty output) is reported as not found.
-fn discoverZig(gpa: std.mem.Allocator, io: std.Io) zentinel.zig_version.Discovery {
+///
+/// Discovery runs Zig the way test commands run it: with cwd = `cwd_dir` (the
+/// effective project root, where the baseline runs) and the minimal command
+/// environment built from `parent_env` (docs/SANDBOX_SECURITY.md). Otherwise a
+/// per-directory toolchain shim (asdf, mise, a `.zig-version` wrapper) or a
+/// `--root` that differs from the process cwd could validate and record one
+/// compiler while the tests run another, and the full developer environment would
+/// leak into the probe. Output is bounded: a version string is a few bytes.
+fn discoverZig(gpa: std.mem.Allocator, io: std.Io, cwd_dir: std.Io.Dir, parent_env: *const std.process.Environ.Map) zentinel.zig_version.Discovery {
+    var env = zentinel.runner.minimalEnviron(gpa, parent_env) catch return .not_found;
+    defer env.deinit();
     const result = std.process.run(gpa, io, .{
         .argv = &.{ "zig", "version" },
+        .cwd = .{ .dir = cwd_dir },
+        .environ_map = &env,
+        .stdout_limit = zig_version_output_limit,
+        .stderr_limit = zig_version_output_limit,
         .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(5000), .clock = .awake } },
     }) catch return .not_found;
     switch (result.term) {
@@ -183,6 +200,42 @@ fn discoverZig(gpa: std.mem.Allocator, io: std.Io) zentinel.zig_version.Discover
     const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
     if (trimmed.len == 0) return .not_found;
     return .{ .version = trimmed };
+}
+
+/// Bound for `zig version` output: a version string is a few dozen bytes, so
+/// anything larger is not a Zig version and is reported as not found.
+const zig_version_output_limit = std.Io.Limit.limited(4096);
+
+/// `discoverZig` in the effective project root (`selected_root` joined with the
+/// config's `project_root`) for commands that need the version before, or without,
+/// opening the root themselves. Best effort: when a directory cannot be opened it
+/// falls back to the nearest one that can (the command reports the open failure
+/// itself), so discovery never turns a config problem into a Zig problem.
+fn discoverZigInProject(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    selected_root: []const u8,
+    project_root: []const u8,
+    parent_env: *const std.process.Environ.Map,
+) zentinel.zig_version.Discovery {
+    var selected = dir.openDir(io, selected_root, .{}) catch return discoverZig(gpa, io, dir, parent_env);
+    defer selected.close(io);
+    if (std.mem.eql(u8, project_root, ".") or zentinel.config.pathEscapesRoot(io, selected, project_root)) {
+        return discoverZig(gpa, io, selected, parent_env);
+    }
+    var nested = selected.openDir(io, project_root, .{}) catch return discoverZig(gpa, io, selected, parent_env);
+    defer nested.close(io);
+    return discoverZig(gpa, io, nested, parent_env);
+}
+
+/// The `project.root` a config declares, or "." when there is no config or it does
+/// not parse (the command itself reports that).
+fn configProjectRoot(gpa: std.mem.Allocator, config_source: ?[]const u8) []const u8 {
+    const bytes = config_source orelse return ".";
+    var diag: zentinel.config.Diagnostic = .{};
+    const cfg = zentinel.config.load(gpa, bytes, &diag) catch return ".";
+    return cfg.project_root;
 }
 
 // --- `zentinel run` (Phase 1) ----------------------------------------------
@@ -744,14 +797,6 @@ fn runRun(
         return 2;
     };
 
-    const zig = discoverZig(gpa, io);
-    const fatal_zig = try zentinel.zig_version.fatalStatusLine(gpa, zig);
-    if (fatal_zig.len > 0) {
-        try stderr.print("{s}\n", .{fatal_zig});
-        return zentinel.zig_version.failureExit(zig);
-    }
-    const zig_label = zentinel.zig_version.supportedLabel(zig).?;
-
     var selected_root_dir = try dir.openDir(io, inv.globals.root, .{ .iterate = true });
     defer selected_root_dir.close(io);
     var effective_root_dir: ?std.Io.Dir = null;
@@ -767,6 +812,17 @@ fn runRun(
         };
     }
     const root_dir = effective_root_dir orelse selected_root_dir;
+
+    // Discover Zig exactly as the baseline will run it (cwd = the effective
+    // project root, minimal command environment), so the version validated and
+    // recorded in the report is the compiler the tests actually use.
+    const zig = discoverZig(gpa, io, root_dir, parent_env);
+    const fatal_zig = try zentinel.zig_version.fatalStatusLine(gpa, zig);
+    if (fatal_zig.len > 0) {
+        try stderr.print("{s}\n", .{fatal_zig});
+        return zentinel.zig_version.failureExit(zig);
+    }
+    const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
     const discovered = try zentinel.project_model.discover(gpa, io, root_dir, cfg.include, cfg.exclude);
     var files: std.ArrayList(zentinel.run_command.FileSource) = .empty;
@@ -969,6 +1025,7 @@ fn runListMutants(
     inv: zentinel.RunInvocation,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
 ) !u8 {
     // Extract the experimental `--backend <ast|zir>` opt-in here in the
     // adapter: the frozen list-mutants parser owns only
@@ -1062,7 +1119,7 @@ fn runListMutants(
         // comparison mutation sites recognized from the cmp_* instructions; other
         // operators become out-of-report diagnostics. The stable AST default and the
         // `run` path are unaffected.
-        const zig_disc = discoverZig(gpa, io);
+        const zig_disc = discoverZig(gpa, io, root_dir, parent_env);
         const listing = zentinel.zir_backend.listFromTrees(gpa, cfg, zig_disc, files.items, candidates, backend) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.ExperimentalBackendNotEnabled => {
@@ -1181,6 +1238,7 @@ fn runAiCommand(
     flow: zentinel.ai.command.Flow,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
 ) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1216,7 +1274,7 @@ fn runAiCommand(
         return aiOptionError(stderr, try arena.print("{s} must stay within the project root", .{opt}));
     }
 
-    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr)) orelse return 2;
+    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr, parent_env)) orelse return 2;
 
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, ai_cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
@@ -1276,8 +1334,11 @@ fn aiSettings(
     dir: std.Io.Dir,
     globals: zentinel.Globals,
     stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
 ) !?AiCliSettings {
-    const zig_label: []const u8 = zentinel.zig_version.supportedLabel(discoverZig(gpa, io)) orelse "unknown";
+    // Advisory label only: AI commands never run Zig. Discovered in the selected
+    // root with the test environment, like every other probe.
+    const zig_label: []const u8 = zentinel.zig_version.supportedLabel(discoverZigInProject(gpa, io, dir, globals.root, ".", parent_env)) orelse "unknown";
     var settings = zentinel.ai.command.Settings{
         .ai_enabled = false,
         .config_mode = .disabled,
@@ -1330,6 +1391,7 @@ fn runDoctestAi(
     flow: zentinel.ai.doctest_command.Flow,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
 ) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1384,7 +1446,7 @@ fn runDoctestAi(
         if (zentinel.config.isOutsideRoot(d)) return aiOptionError(stderr, "documentation path must stay within the project root");
     }
 
-    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr)) orelse return 2;
+    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr, parent_env)) orelse return 2;
 
     // A required positional missing (doc-path for suggest, case-ref for explain /
     // review-snapshot) is a CLI usage error, surfaced like the top-level AI commands'
@@ -1450,6 +1512,7 @@ fn runDoctestSurvivorAi(
     inv: zentinel.RunInvocation,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
 ) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1483,7 +1546,7 @@ fn runDoctestSurvivorAi(
         return aiOptionError(stderr, try arena.print("{s} must stay within the project root", .{opt}));
     }
 
-    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr)) orelse return 2;
+    const ai_cfg = (try aiSettings(arena, gpa, io, dir, inv.globals, stderr, parent_env)) orelse return 2;
 
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, ai_cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
@@ -1524,11 +1587,11 @@ fn runDoctest(
     // suggest flow instead of being hijacked by `--mutate`.
     switch (zentinel.doctest_command.route(inv.args)) {
         .mutate => return runDoctestMutate(gpa, io, dir, inv, stdout, stderr, parent_env),
-        .explain => return runDoctestAi(gpa, io, dir, inv, .explain_doctest_failure, stdout, stderr),
-        .suggest => return runDoctestAi(gpa, io, dir, inv, .suggest_doctest, stdout, stderr),
-        .review_snapshot => return runDoctestAi(gpa, io, dir, inv, .review_snapshot, stdout, stderr),
-        .suggest_missing => return runDoctestAi(gpa, io, dir, inv, .suggest_missing_doctests, stdout, stderr),
-        .explain_survivor => return runDoctestSurvivorAi(gpa, io, dir, inv, stdout, stderr),
+        .explain => return runDoctestAi(gpa, io, dir, inv, .explain_doctest_failure, stdout, stderr, parent_env),
+        .suggest => return runDoctestAi(gpa, io, dir, inv, .suggest_doctest, stdout, stderr, parent_env),
+        .review_snapshot => return runDoctestAi(gpa, io, dir, inv, .review_snapshot, stdout, stderr, parent_env),
+        .suggest_missing => return runDoctestAi(gpa, io, dir, inv, .suggest_missing_doctests, stdout, stderr, parent_env),
+        .explain_survivor => return runDoctestSurvivorAi(gpa, io, dir, inv, stdout, stderr, parent_env),
         .parse => {},
     }
 
@@ -1547,17 +1610,19 @@ fn runDoctest(
     const doc_file = options.file orelse default_doctest_file;
     const cfg = (try doctestConfigOrDefault(gpa, io, dir, inv.globals, stderr)) orelse return 2;
 
-    const zig = discoverZig(gpa, io);
+    var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
+    defer roots.close(io);
+    const root_dir = roots.dir();
+
+    // Discover Zig the way the doctest commands will run it (cwd = the effective
+    // project root, minimal command environment).
+    const zig = discoverZig(gpa, io, root_dir, parent_env);
     const fatal_zig = try zentinel.zig_version.fatalStatusLine(gpa, zig);
     if (fatal_zig.len > 0) {
         try stderr.print("{s}\n", .{fatal_zig});
         return zentinel.zig_version.failureExit(zig);
     }
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
-
-    var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
-    defer roots.close(io);
-    const root_dir = roots.dir();
 
     if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
@@ -1729,16 +1794,18 @@ fn runDoctestMutate(
     // Opt-in: passing `--mutate` explicitly is the opt-in (the hardcoded
     // fixtures-only gate was retired, so it now runs over any --file documentation).
 
-    const zig = discoverZig(gpa, io);
+    var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
+    defer roots.close(io);
+    const root_dir = roots.dir();
+
+    // Discover Zig the way the mutated doctests will run it (cwd = the effective
+    // project root, minimal command environment).
+    const zig = discoverZig(gpa, io, root_dir, parent_env);
     const fatal_zig = try zentinel.zig_version.fatalStatusLine(gpa, zig);
     if (fatal_zig.len > 0) {
         try stderr.print("{s}\n", .{fatal_zig});
         return zentinel.zig_version.failureExit(zig);
     }
-
-    var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
-    defer roots.close(io);
-    const root_dir = roots.dir();
     if (zentinel.config.pathEscapesRoot(io, root_dir, doc)) {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
         return 2;

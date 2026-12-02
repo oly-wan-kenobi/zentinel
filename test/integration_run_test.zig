@@ -784,3 +784,145 @@ test "init --name overrides any inference in the written config" {
     try expect(std.mem.find(u8, toml, "name = \"explicit_name\"") != null);
     try expect(std.mem.find(u8, toml, "ignored_zon_name") == null);
 }
+
+// --- Zig discovery runs the way test commands run ---------------------------
+//
+// `zig version` must be discovered the way test commands run Zig: from the
+// effective project root, with the minimal command environment. Otherwise a
+// per-directory toolchain shim (asdf, mise, a `.zig-version` wrapper) or a
+// `--root` that differs from the process cwd validates and records one compiler
+// while the tests run another. These tests put a stub `zig` first on PATH that
+// reports the pinned version only when its cwd holds a marker file (else an
+// unsupported one), and that fails outright when a canary variable from the
+// parent environment reaches it. Ported from SamiSoftB/zentinel@17378c4.
+
+const stub_marker = ".stub-zig-pinned";
+
+const stub_zig_script =
+    \\#!/bin/sh
+    \\# Stub `zig` for discovery tests (test/integration_run_test.zig).
+    \\if [ -n "$ZNTL_DISCOVERY_CANARY" ]; then
+    \\  echo "parent environment leaked into zig discovery" >&2
+    \\  exit 1
+    \\fi
+    \\if [ "$1" = "version" ]; then
+    \\  if [ -f ./.stub-zig-pinned ]; then echo "$ZNTL_STUB_PINNED"; else echo 0.16.0; fi
+    \\  exit 0
+    \\fi
+    \\exit 1
+    \\
+;
+
+/// Install the stub `zig` under `<tmp>/bin` and return a child environment whose
+/// PATH resolves it first. With `canary`, the environment also carries a variable
+/// that must never reach discovery.
+fn stubZigEnv(a: std.mem.Allocator, io: std.Io, tmp: std.testing.TmpDir, canary: bool) !std.process.Environ.Map {
+    try tmp.dir.createDirPath(io, "bin");
+    // The pinned version is baked into the script (ZNTL_STUB_PINNED would itself
+    // be filtered out of the minimal environment).
+    const script = try std.mem.replaceOwned(u8, a, stub_zig_script, "$ZNTL_STUB_PINNED", zentinel.zig_version.supported_version);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bin/zig",
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", try a.print("{s}:/usr/bin:/bin", .{try absTmpPath(a, tmp, "bin")}));
+    if (canary) try env.put("ZNTL_DISCOVERY_CANARY", "1");
+    return env;
+}
+
+fn expectExit(result: std.process.RunResult, want: u8) !void {
+    switch (result.term) {
+        .exited => |code| {
+            if (code != want) std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ result.stdout, result.stderr });
+            try expectEqual(want, code);
+        },
+        else => return error.BinaryCrashed,
+    }
+}
+
+test "check discovers Zig in the --root project, not the process cwd" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX stub script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var env = try stubZigEnv(a, io, tmp, false);
+
+    // Only `proj` carries the marker, so the stub reports the pinned version only
+    // when discovery runs there; from the process cwd (tmp) it reports 0.16.0.
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/" ++ stub_marker, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = "[project]\nname = \"p\"\n" });
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "--root", "proj", "check" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &env,
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+}
+
+test "run discovers Zig in the --root project and records that version" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX stub script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var env = try stubZigEnv(a, io, tmp, false);
+
+    // The suite is a no-op script so the run needs no real compiler: what is under
+    // test is which `zig version` the run validates and records.
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/" ++ stub_marker, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/ok.sh", .data = "exit 0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[mutators]\nenabled = [\"arithmetic_add_sub\"]\n\n[test]\ncommands = [\"sh ok.sh\"]\n\n[report]\nformats = [\"json\"]\n",
+    });
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "--root", "proj", "run", "--report", "json" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &env,
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+    const want = try a.print("\"zig_version\": \"{s}\"", .{zentinel.zig_version.supported_version});
+    try expect(std.mem.indexOf(u8, result.stdout, want) != null);
+}
+
+test "zig discovery runs with the minimal environment, not the parent's" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX stub script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The canary is in zentinel's own environment; the stub fails if it sees it.
+    var env = try stubZigEnv(a, io, tmp, true);
+    try tmp.dir.writeFile(io, .{ .sub_path = stub_marker, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data = "[project]\nname = \"p\"\n" });
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "check" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &env,
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+}
