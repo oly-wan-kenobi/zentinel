@@ -25,6 +25,16 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **The same-file selection preflight now runs in every evaluated mode.**
+  When selection narrows a mutant to its file's own tests
+  (`zig test <file>`), zentinel first checks that this command passes on
+  unmodified code. That check ran only in Debug. If the file's tests were
+  red only under, for example, ReleaseFast, and the configured suite did not
+  cover them, every ReleaseFast mutant in that file was reported `killed`
+  whatever the mutation. The preflight now runs once per mode, stopping at
+  the first failing mode, and the narrowed command is used only if it passed
+  in all of them. Otherwise selection falls back to the configured suite.
+  Default single-mode Debug runs are unchanged.
 - **The baseline now runs in every mode mutants are evaluated in.** Before,
   the baseline always ran in Debug, while `--mode`/`zig.modes` mutant
   commands received an optimize flag. A suite that was already red under,

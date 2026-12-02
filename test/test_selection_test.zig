@@ -75,7 +75,7 @@ test "same_file_then_package selects zig test <file> when the preflight passes" 
     const a = arena.allocator();
 
     const tests = try discover(a, "src/range.zig");
-    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, preflight(.passed), false);
+    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, &.{preflight(.passed)}, false);
 
     try expectEqual(@as(usize, 1), res.commands.len);
     try expectEqualStrings("zig test src/range.zig", res.commands[0]);
@@ -107,7 +107,7 @@ test "a failed preflight falls back to configured commands and records the evide
     const a = arena.allocator();
 
     const tests = try discover(a, "src/range.zig");
-    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, preflight(.failed), false);
+    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, &.{preflight(.failed)}, false);
 
     try expectEqual(@as(usize, 1), res.commands.len);
     try expectEqualStrings("zig build test", res.commands[0]);
@@ -117,12 +117,42 @@ test "a failed preflight falls back to configured commands and records the evide
     try expectEqual(report.CommandStatus.failed, res.selection.preflight_commands[0].status);
 }
 
+test "per-mode preflights authorize the generated command only when every mode passed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tests = try discover(a, "src/range.zig");
+
+    // Debug + ReleaseFast both green: the narrowed command is kept and both
+    // preflight entries are recorded as evidence, in order.
+    const green = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, &.{ preflight(.passed), preflight(.passed) }, false);
+    try expect(!green.selection.fallback_used);
+    try expectEqualStrings("zig test src/range.zig", green.commands[0]);
+    try expectEqual(@as(usize, 2), green.selection.preflight_commands.len);
+
+    // Green in Debug but red in a later mode: the command cannot classify in that
+    // mode, and selection is shared across modes, so it falls back for all.
+    const red_later = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, &.{ preflight(.passed), preflight(.failed) }, false);
+    try expect(red_later.selection.fallback_used);
+    try expectEqualStrings("zig build test", red_later.commands[0]);
+    try expectEqual(@as(usize, 2), red_later.selection.preflight_commands.len);
+    try expectEqual(report.CommandStatus.failed, red_later.selection.preflight_commands[1].status);
+}
+
+test "preflightsPassed requires at least one preflight and no non-passing one" {
+    try expect(!ts.preflightsPassed(&.{}));
+    try expect(ts.preflightsPassed(&.{preflight(.passed)}));
+    try expect(ts.preflightsPassed(&.{ preflight(.passed), preflight(.passed) }));
+    try expect(!ts.preflightsPassed(&.{ preflight(.passed), preflight(.failed) }));
+    try expect(!ts.preflightsPassed(&.{preflight(.timeout)}));
+}
+
 test "missing same-file tests fall back to configured commands" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const res = try ts.resolve(a, .same_file_then_package, "src/util.zig", &.{}, &configured, null, false);
+    const res = try ts.resolve(a, .same_file_then_package, "src/util.zig", &.{}, &configured, &.{}, false);
     try expectEqualStrings("zig build test", res.commands[0]);
     try expect(res.selection.fallback_used);
     try expectEqual(@as(usize, 0), res.selection.selected.len);
@@ -136,7 +166,7 @@ test "a generated command already in the baseline set needs no preflight" {
 
     const tests = try discover(a, "src/range.zig");
     const baseline = [_][]const u8{"zig test src/range.zig"};
-    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &baseline, null, true);
+    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &baseline, &.{}, true);
 
     try expectEqualStrings("zig test src/range.zig", res.commands[0]);
     try expect(!res.selection.fallback_used);
@@ -148,7 +178,7 @@ test "the all strategy runs configured commands with no selection" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const res = try ts.resolve(a, .all, "src/range.zig", &.{}, &configured, null, false);
+    const res = try ts.resolve(a, .all, "src/range.zig", &.{}, &configured, &.{}, false);
     try expectEqualStrings("zig build test", res.commands[0]);
     try expect(!res.selection.fallback_used);
     try expectEqual(@as(usize, 0), res.selection.selected.len);
@@ -282,7 +312,7 @@ test "snapshot: selection metadata has exactly the documented fields" {
     const a = arena.allocator();
 
     const tests = try discover(a, "src/range.zig");
-    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, preflight(.passed), false);
+    const res = try ts.resolve(a, .same_file_then_package, "src/range.zig", tests, &configured, &.{preflight(.passed)}, false);
     const json = try std.json.Stringify.valueAlloc(a, res.selection, .{ .whitespace = .indent_2 });
 
     const path = "test/fixtures/test_selection/selection_metadata.json";

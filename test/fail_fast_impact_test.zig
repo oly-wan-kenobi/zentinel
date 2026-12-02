@@ -98,7 +98,7 @@ test "impact_graph narrows to the same-file impact set when it is already covere
 
     // generated_in_baseline = true: the narrowed same-file command is part of the
     // baseline, so impact_graph runs only that command (no fallback).
-    const resolution = try ts.resolve(a, .impact_graph, "src/sample.zig", selected, &.{"zig build test"}, null, true);
+    const resolution = try ts.resolve(a, .impact_graph, "src/sample.zig", selected, &.{"zig build test"}, &.{}, true);
     try expectEqual(report.Strategy.impact_graph, resolution.selection.strategy);
     try expect(!resolution.selection.fallback_used);
     try expectEqual(@as(usize, 1), resolution.commands.len);
@@ -114,7 +114,7 @@ test "impact_graph conservatively falls back to the full suite when impact is un
     const selected = try ts.sameFileTests(a, parsed, "src/sample.zig");
 
     // No passing preflight and not already in baseline -> conservative fallback.
-    const resolution = try ts.resolve(a, .impact_graph, "src/sample.zig", selected, &.{"zig build test"}, null, false);
+    const resolution = try ts.resolve(a, .impact_graph, "src/sample.zig", selected, &.{"zig build test"}, &.{}, false);
     try expectEqual(report.Strategy.impact_graph, resolution.selection.strategy);
     try expect(resolution.selection.fallback_used);
     try expectEqualStrings("zig build test", resolution.commands[0]);

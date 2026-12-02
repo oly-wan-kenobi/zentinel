@@ -553,8 +553,8 @@ pub fn run(
             for (spec_cache.items) |c| {
                 if (std.mem.eql(u8, c.file, candidate.file)) break :blk c;
             }
-            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, obs.project_root);
-            const resolution = try test_selection.resolve(arena, strategy, candidate.file, fsel.same_file_tests, cfg.test_commands, fsel.preflight, fsel.generated_in_baseline);
+            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, obs.project_root, matrix_modes);
+            const resolution = try test_selection.resolve(arena, strategy, candidate.file, fsel.same_file_tests, cfg.test_commands, fsel.preflights, fsel.generated_in_baseline);
             const specs = try commandSpecsForSelection(arena, resolution.commands, candidate.file);
             const computed = FileSpec{ .file = candidate.file, .resolution = resolution, .specs = specs };
             try spec_cache.append(arena, computed);
@@ -1010,12 +1010,13 @@ fn strategyFromConfig(s: []const u8) test_selection.Strategy {
 }
 
 /// Per-file selection inputs: the discovered same-file tests, the (already-run)
-/// generated-command preflight result, and whether the generated command was
-/// already a baseline command (so it needs no preflight).
+/// generated-command preflight results (one per evaluated mode, ending at the
+/// first non-passing mode), and whether the generated command was already a
+/// baseline command (so it needs no preflight).
 const FileSelection = struct {
     file: []const u8,
     same_file_tests: []const report.SelectedTest,
-    preflight: ?report.CommandResult,
+    preflights: []const report.CommandResult,
     generated_in_baseline: bool,
 };
 
@@ -1083,7 +1084,10 @@ pub var ast_parse_count: usize = 0;
 /// baseline command, this runs the generated command against the UNMUTATED
 /// project through the baseline executor and records the preflight evidence, so
 /// a generated command must pass an unmutated preflight before it classifies a
-/// mutant (docs/TEST_SELECTION.md).
+/// mutant (docs/TEST_SELECTION.md). Like the baseline, the preflight runs in every
+/// evaluated mode (canonical order, with the mutant commands' optimize flag) and
+/// stops at the first non-passing mode: a command red in some mode before any
+/// mutation cannot be evidence about a mutant in that mode.
 fn selectionForFile(
     arena: std.mem.Allocator,
     sel_cache: *std.ArrayList(FileSelection),
@@ -1093,6 +1097,7 @@ fn selectionForFile(
     configured: []const []const u8,
     baseline_executor: runner.Executor,
     cwd: []const u8,
+    modes: []const report.Mode,
 ) std.mem.Allocator.Error!FileSelection {
     for (sel_cache.items) |c| {
         if (std.mem.eql(u8, c.file, file)) return c;
@@ -1109,15 +1114,22 @@ fn selectionForFile(
     const generated = try test_selection.generatedCommand(arena, file);
     const generated_in_baseline = contains(configured, generated);
 
-    var preflight: ?report.CommandResult = null;
+    var preflights: std.ArrayList(report.CommandResult) = .empty;
     if (same_file_enabled and same_file_tests.len > 0 and !generated_in_baseline) {
-        preflight = try runPreflight(arena, baseline_executor, generated, try test_selection.generatedCommandArgv(arena, file), cwd);
+        const base_argv = try test_selection.generatedCommandArgv(arena, file);
+        for (modes) |mode| {
+            const argv = try safety_modes.argvForMode(arena, base_argv, mode);
+            const result = try runPreflight(arena, baseline_executor, generated, argv, cwd);
+            try preflights.append(arena, result);
+            // Fail-fast: one non-passing mode already forces the fallback.
+            if (result.status != .passed) break;
+        }
     }
 
     const sel = FileSelection{
         .file = file,
         .same_file_tests = same_file_tests,
-        .preflight = preflight,
+        .preflights = try preflights.toOwnedSlice(arena),
         .generated_in_baseline = generated_in_baseline,
     };
     try sel_cache.append(arena, sel);
@@ -1133,7 +1145,7 @@ fn contains(haystack: []const []const u8, needle: []const u8) bool {
 
 /// Run the generated selected command against the unmutated project and classify
 /// it as a `selection_preflight` command result.
-fn runPreflight(arena: std.mem.Allocator, executor: runner.Executor, original: []const u8, argv: []const []const u8, cwd: []const u8) std.mem.Allocator.Error!?report.CommandResult {
+fn runPreflight(arena: std.mem.Allocator, executor: runner.Executor, original: []const u8, argv: []const []const u8, cwd: []const u8) std.mem.Allocator.Error!report.CommandResult {
     const raw = executor.run(argv);
     return try runner.classifyCommand(arena, .selection_preflight, original, argv, cwd, raw);
 }
