@@ -77,7 +77,7 @@ test "mutant whose project fails to compile is classified compile_error, not kil
     defer arena.deinit();
     const a = arena.allocator();
     const src = try readTarget(a);
-    // A pinned-Zig-0.16 compile diagnostic with no test-runner summary: the mutated
+    // A pinned-Zig-0.17.1 compile diagnostic with no test-runner summary: the mutated
     // project never compiled, so the tests cannot have caught it (audit F-2, I-010).
     const diag =
         \\target.zig:2:14: error: expected type 'i64', found 'bool'
@@ -204,7 +204,7 @@ test "the optimize mode reaches the executor as a real argv element, not just a 
     try expect(containsArg(res.commands[0].command.argv, "-Ofast"));
 
     // A configured `zig build test` uses the build-system optimize form
-    // (`zig build` rejects `-O<mode>`; verified on pinned Zig 0.16).
+    // (`zig build` rejects `-O<mode>`; verified on pinned Zig 0.17.1).
     var mock2 = ArgvCaptureMock{ .result = outcome(0, false, false) };
     _ = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, &.{"zig build test"}, "<project>", mock2.exec(), .ReleaseSafe);
     try expect(containsArg(mock2.last_argv, "-Doptimize=safe"));
