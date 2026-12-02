@@ -46,6 +46,13 @@ change between minor versions; breaking changes are called out here.
   the first failing mode, and the narrowed command is used only if it passed
   in all of them. Otherwise selection falls back to the configured suite.
   Default single-mode Debug runs are unchanged.
+- **Real reports now validate against `schemas/report.v1.schema.json`.** The
+  schema required `run.id` to match `^run_[A-Za-z0-9]+$`, but zentinel emits
+  `run_<hex ms>_<16-hex nonce>` (a second underscore). Every report from a real
+  `zentinel run` therefore failed schema validation. Tests used fixed ids that
+  never went through the generator. The pattern is now `^run_[A-Za-z0-9_]+$`.
+  It accepts every id previously accepted, so consumers only need the updated
+  schema file.
 - **The baseline now runs in every mode mutants are evaluated in.** Before,
   the baseline always ran in Debug, while `--mode`/`zig.modes` mutant
   commands received an optimize flag. A suite that was already red under,

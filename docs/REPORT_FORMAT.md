@@ -19,7 +19,7 @@ JSON is the canonical report format.
 {
   "schema_version": "zentinel.report.v1",
   "run": {
-    "id": "run_01hr7pc9qdyj2f3d7z7me3x1rk",
+    "id": "run_19adc5be000_6b651e0ac1a03fc1",
     "status": "completed",
     "error": null,
     "zentinel_version": "0.1.0",
@@ -77,6 +77,8 @@ JSON is the canonical report format.
   "mutants": []
 }
 ```
+
+`run.id` has the form `run_<start time in ms since the Unix epoch, lowercase hex>_<16 lowercase hex chars of random nonce>`, for example `run_19adc5be000_6b651e0ac1a03fc1`. The nonce keeps two runs started in the same millisecond apart. The schema pattern is `^run_[A-Za-z0-9_]+$`, so consumers should treat the id as an opaque token rather than parse it.
 
 `run.id`, `started_at`, and `duration_ms` are observation metadata. They may be real in normal reports, but snapshots, cache comparisons, dogfood repeated-run checks, and release acceptance checks must normalize them before comparing reports.
 

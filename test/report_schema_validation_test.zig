@@ -195,6 +195,32 @@ test "rendered baseline_failed report validates against report.v1 schema" {
     try expect(json_schema.validate(schema, instance, schema));
 }
 
+test "a report whose run.id comes from the real run-id generator validates" {
+    // The fixed ids above never went through the generator, which emits
+    // `run_<ms-timestamp hex>_<16-hex nonce>` (two underscores). Every real report
+    // used to fail the schema's run.id pattern; validate a generated id directly.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try readJson(a, "schemas/report.v1.schema.json");
+    var r = completedReport(&one_mutant);
+    r.run.id = try zentinel.runIdWithNonce(a, "run", 1_764_633_600_000, .{ 0x6b, 0x65, 0x1e, 0x0a, 0xc1, 0xa0, 0x3f, 0xc1 });
+    try std.testing.expectEqualStrings("run_19adc5be000_6b651e0ac1a03fc1", r.run.id);
+    try expect(json_schema.validate(schema, try renderAndParse(a, r), schema));
+}
+
+test "the run.id pattern still rejects ids that are not run ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try readJson(a, "schemas/report.v1.schema.json");
+    inline for (.{ "doctest_run_19adc5be000_6b651e0ac1a03fc1", "run_", "run-19ad9e14000", "m_abc" }) |bad| {
+        var r = completedReport(&one_mutant);
+        r.run.id = bad;
+        try expect(!json_schema.validate(schema, try renderAndParse(a, r), schema));
+    }
+}
+
 test "embedded minimal snapshot validates against report.v1 schema" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
