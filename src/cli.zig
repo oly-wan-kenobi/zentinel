@@ -997,13 +997,25 @@ fn runRun(
     // core additionally restricts reuse to single-mode runs and terminal
     // post-reverify verdicts (src/run_command.zig). `result_store` must outlive the
     // run call, so it lives in this scope.
-    const cache_active = cfg.cache_enabled and !options.no_cache;
+    var cache_active = cfg.cache_enabled and !options.no_cache;
     var result_store: zentinel.result_store.DiskResultStore = undefined;
     var results_dir_path: []const u8 = "";
     if (cache_active) {
         results_dir_path = try gpa.print("{s}/results", .{cfg.cache_directory});
-        result_store = .{ .io = io, .root_dir = root_dir, .dir_path = results_dir_path, .gpa = gpa };
-        options.result_cache = result_store.store();
+        // Symlink-safe containment: config validation already rejects `..` and
+        // absolute cache directories, but an in-tree component that is a symlink
+        // could still lead outside the project, and the store both writes and
+        // prunes (deletes) entries there. Such a directory gets no result store;
+        // the run itself proceeds, as the cache is best-effort.
+        if (zentinel.config.pathEscapesRoot(io, root_dir, results_dir_path)) {
+            cache_active = false;
+            // Reported as disabled (diagnostics.cache.mode), not read_write.
+            options.no_cache = true;
+            if (!options.quiet) stderr.print("note: result cache disabled: cache.directory {s} leaves the project root through a symlink\n", .{cfg.cache_directory}) catch {};
+        } else {
+            result_store = .{ .io = io, .root_dir = root_dir, .dir_path = results_dir_path, .gpa = gpa };
+            options.result_cache = result_store.store();
+        }
     }
 
     const outcome = zentinel.run_command.run(gpa, cfg, files.items, options, baseline_executor, mutant_executor, obs) catch |err| switch (err) {

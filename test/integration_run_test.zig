@@ -740,6 +740,54 @@ test "Ctrl-C (SIGINT to zentinel's process group) also kills the running test co
     return error.DescendantSurvivedInterrupt;
 }
 
+// --- cache.directory cannot escape the project through a symlink -------------
+//
+// The config check rejects `..` and absolute cache directories; this covers the
+// other route out: an in-tree path whose component is a symlink to a directory
+// outside the project. The result store writes and prunes entries there, so it
+// must refuse such a directory rather than follow the link.
+
+test "a symlinked cache.directory that leaves the project is never written through" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest; // symlinks need privileges on Windows
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "proj");
+    // proj/escape -> ../outside: an in-tree name that resolves outside the project.
+    try tmp.dir.symLink(io, "../outside", "proj/escape", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/ok.sh", .data = "exit 0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[mutators]\nenabled = [\"arithmetic_add_sub\"]\n\n[test]\ncommands = [\"sh ok.sh\"]\n\n[cache]\ndirectory = \"escape/cache\"\n",
+    });
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "--root", "proj", "run", "--quiet" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    switch (result.term) {
+        .exited => |code| try expectEqual(@as(u8, 0), code),
+        else => return error.BinaryCrashed,
+    }
+    // Nothing may have been created behind the link.
+    var outside = try tmp.dir.openDir(io, "outside", .{ .iterate = true });
+    defer outside.close(io);
+    var it = outside.iterate();
+    if (try it.next(io)) |entry| {
+        std.debug.print("unexpected entry outside the project: {s}\n", .{entry.name});
+        return error.CacheEscapedProjectRoot;
+    }
+}
+
 test "run --help prints the run usage block on stdout and exits 0 without a config" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
