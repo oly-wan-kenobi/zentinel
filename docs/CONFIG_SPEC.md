@@ -293,7 +293,7 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Enables deterministic cache. |
-| `directory` | string | `.zig-cache/zentinel` | Cache storage path. |
+| `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root. Must stay within the project root: an absolute path or a `..` segment is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
 
 ## Report Section
 
@@ -328,6 +328,7 @@ Config validation must reject:
 - invalid test command syntax
 - `ai.provider = "remote"` unless `ai.remote_allowed = true`, reported as `ZNTL_CONFIG_INVALID_VALUE`
 - output directory outside project root unless explicitly allowed by future policy
+- cache directory outside project root (`cache.directory` absolute or containing `..`)
 - mutator names not defined in `MUTATOR_SPEC.md`
 - non-positive worker counts
 - a `test.env_passthrough` entry that is empty or carries `=`

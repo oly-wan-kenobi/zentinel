@@ -62,6 +62,12 @@ change between minor versions; breaking changes are called out here.
   zentinel could validate and record one Zig version while the tests ran
   another. Discovery now runs in the effective project root with the minimal
   environment and bounded output. Ported from SamiSoftB's fork.
+- **`cache.directory` can no longer point outside the project.** It was not
+  validated like `report.output_dir`, so `directory = "../x"` let `run` write
+  result-cache entries outside the project root. The store also prunes
+  (deletes) old entries there. An absolute or `..` cache directory is now
+  rejected with `ZNTL_CONFIG_INVALID_VALUE`. One that leaves the project
+  through a symlink gets no result cache for that run.
 
 ### Added
 

@@ -313,6 +313,25 @@ test "output directory outside project root is rejected" {
     try expect(diag.code == .invalid_value);
 }
 
+test "cache directory outside project root is rejected" {
+    // The result store writes AND prunes (deletes) entries under
+    // `<cache.directory>/results`, so an escaping path could touch files outside
+    // the analyzed project. It gets the same containment rule as report.output_dir.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{ "../escape", "/tmp/zentinel-cache", "a/../../escape" }) |dir| {
+        var diag: config.Diagnostic = .{};
+        try expectError(error.Invalid, load(arena.allocator(), "[cache]\ndirectory = \"" ++ dir ++ "\"\n", &diag));
+        try expect(diag.code == .invalid_value);
+        try expectEqualStrings("cache", diag.section);
+        try expectEqualStrings("directory", diag.key);
+    }
+    // An in-tree directory stays valid.
+    var diag: config.Diagnostic = .{};
+    const cfg = try load(arena.allocator(), "[cache]\ndirectory = \"build-cache/zentinel\"\n", &diag);
+    try expectEqualStrings("build-cache/zentinel", cfg.cache_directory);
+}
+
 test "non-positive worker count is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

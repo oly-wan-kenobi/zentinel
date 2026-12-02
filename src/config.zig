@@ -453,6 +453,13 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     if (outsideRoot(report_output_dir)) {
         return fail(diag, .invalid_value, "report", "output_dir", "output directory must stay within the project root");
     }
+    // The result store writes AND prunes (deletes) entries under
+    // `<cache.directory>/results`, so the cache directory gets the same
+    // containment rule as the report output directory.
+    const cache_directory = try normalizePath(arena, try look.getString("cache", "directory", ".zig-cache/zentinel", diag));
+    if (outsideRoot(cache_directory)) {
+        return fail(diag, .invalid_value, "cache", "directory", "cache directory must stay within the project root");
+    }
     const report_formats = try look.getArray("report", "formats", &.{ "text", "json" }, diag);
     for (report_formats) |fmt| {
         if (!inList(&known_report_formats, fmt)) {
@@ -508,7 +515,7 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
         .baseline_required = baseline_required,
         .run_jobs = run_jobs,
         .cache_enabled = try look.getBool("cache", "enabled", true, diag),
-        .cache_directory = try normalizePath(arena, try look.getString("cache", "directory", ".zig-cache/zentinel", diag)),
+        .cache_directory = cache_directory,
         .report_formats = report_formats,
         .report_output_dir = report_output_dir,
         .ai_enabled = try look.getBool("ai", "enabled", false, diag),

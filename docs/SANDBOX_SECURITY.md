@@ -77,7 +77,7 @@ Rules:
 - shared Zig compiler cache use is allowed only for content-addressed cache entries that cannot be corrupted by concurrent writes
 - cleanup failures are warnings unless they risk source corruption
 - patch application validates original text before replacement
-- workspace, scratch, report, config, and documentation paths are checked with the shared project-root containment guard before filesystem access
+- workspace, scratch, report, cache, config, and documentation paths are checked with the shared project-root containment guard before filesystem access; `cache.directory` is rejected at config load when absolute or containing `..`, and a cache directory reached through an escaping symlink gets no result store, because the store prunes (deletes) entries there
 - a workspace is a copy of the project root alone; a build input the package reads from `..` (a `build.zig.zon` path dependency, a `b.path("../x")`) reaches it only through `project.workspace_siblings`, as a relative symlink placed in the run container beside the workspaces, never by copying the sibling and never by widening the copy to the parent tree. The sibling is read through the link; the workspace's own `.zig-cache` and `zig-out` stay inside the workspace. `check` and `run` refuse an entry that is not present beside the project root
 
 No two workers may write the same local cache, output, or temporary build artifact path. This includes `.zig-cache/`, `zig-out/`, generated doctest workspaces, and mutation runner scratch files.
