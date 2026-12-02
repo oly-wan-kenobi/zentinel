@@ -322,6 +322,128 @@ test "a mode-matrix baseline red in a later mode fails fast and records the exec
     try expectEqual(report.Violation.ok, report.validate(outcome.report));
 }
 
+// --- Selection preflight runs in every evaluated mode ----------------------
+
+fn hasArg(argv: []const []const u8, want: []const u8) bool {
+    for (argv) |tok| if (std.mem.eql(u8, tok, want)) return true;
+    return false;
+}
+
+/// True for the generated same-file command (`zig test <file> ...`), as opposed
+/// to the configured `zig build test` suite.
+fn isGeneratedZigTest(argv: []const []const u8) bool {
+    return argv.len >= 2 and std.mem.eql(u8, argv[0], "zig") and std.mem.eql(u8, argv[1], "test");
+}
+
+/// Unmutated project: the configured `zig build test` suite is green in every
+/// mode, but the generated same-file `zig test <file>` command is RED under
+/// ReleaseFast (`-Ofast`) -- e.g. a same-file test relying on runtime safety.
+fn generatedRedUnderFastBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = ctx;
+    if (isGeneratedZigTest(argv) and hasArg(argv, "-Ofast")) return failure();
+    return pass();
+}
+
+/// Mutant commands behave like the unmutated project: the generated command fails
+/// under `-Ofast` for reasons unrelated to the mutation, and the configured suite
+/// does not detect the mutant in any mode (it survives).
+fn generatedRedUnderFastMutantCmd(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    return generatedRedUnderFastBaseline(ctx, argv);
+}
+fn generatedRedUnderFastRunFn(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, commands: []const []const u8, mode: report.Mode) mutant_runner.MutationResult {
+    const env: *Env = @ptrCast(@alignCast(ctx));
+    spinLock(&env.lock);
+    defer spinUnlock(&env.lock);
+    const ex = runner.Executor{ .ctx = env, .runFn = generatedRedUnderFastMutantCmd };
+    return mutant_runner.run(env.arena, m, source, .created, commands, env.cwd, ex, mode) catch @panic("mutant run failed");
+}
+
+test "--mode selection preflight runs in that mode: a same-file command red only under ReleaseFast cannot classify" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // reverify_src has a same-file test, so selection would narrow to
+    // `zig test src/calc.zig`. That command is red under ReleaseFast before any
+    // mutation, so its failures say nothing about a mutant. Previously its
+    // preflight ran only in Debug, passed, and every ReleaseFast mutant was
+    // reported `killed` by the narrowed command.
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const bx = runner.Executor{ .ctx = &env, .runFn = generatedRedUnderFastBaseline };
+    const mr = rc.MutantRunner{ .ctx = &env, .runFn = generatedRedUnderFastRunFn };
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mode_override = .ReleaseFast }, bx, mr, observation());
+
+    try expectEqual(report.RunStatus.completed, outcome.report.run.status);
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        // Classified by the configured suite, which does not detect the mutant.
+        try expectEqual(report.ResultStatus.survived, m.result.status);
+        try expect(m.test_selection.fallback_used);
+        try expectEqualStrings("zig build test", m.test_selection.commands[0]);
+        // The failing preflight evidence is the ReleaseFast run, flag included.
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 1), pf.len);
+        try expectEqual(report.CommandStatus.failed, pf[0].status);
+        try expect(hasArg(pf[0].command.argv, "-Ofast"));
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a mode-matrix selection preflight red in a later mode falls back and records the executed prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const bx = runner.Executor{ .ctx = &env, .runFn = generatedRedUnderFastBaseline };
+    const mr = rc.MutantRunner{ .ctx = &env, .runFn = generatedRedUnderFastRunFn };
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{}, bx, mr, observation());
+
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(m.test_selection.fallback_used);
+        // Debug preflight passed (no flag), ReleaseFast preflight failed (-Ofast).
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 2), pf.len);
+        try expectEqual(report.CommandStatus.passed, pf[0].status);
+        try expectEqual(@as(usize, 3), pf[0].command.argv.len);
+        try expectEqual(report.CommandStatus.failed, pf[1].status);
+        try expect(hasArg(pf[1].command.argv, "-Ofast"));
+        // Every mode column is classified by the configured suite: no spurious
+        // ReleaseFast kill, so no spurious safety-mode effect either.
+        const mm = m.result.mode_matrix orelse return error.TestUnexpectedResult;
+        for (mm) |row| try expectEqual(report.ResultStatus.survived, row.status);
+        try expect(!zentinel.safety_modes.isModeDependent(mm));
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a mode-matrix selection preflight green in every mode keeps the narrowed command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(!m.test_selection.fallback_used);
+        try expectEqualStrings("zig test src/calc.zig", m.test_selection.commands[0]);
+        // One passing preflight per mode, mode-major in canonical order.
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 2), pf.len);
+        for (pf) |c| try expectEqual(report.CommandStatus.passed, c.status);
+        try expectEqual(@as(usize, 3), pf[0].command.argv.len);
+        try expect(hasArg(pf[1].command.argv, "-Ofast"));
+        try expectEqual(report.ResultStatus.killed, m.result.status);
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
 // --- Orchestration / classification ---------------------------------------
 
 test "baseline failure exits 3 with a baseline_failed report and no mutants" {

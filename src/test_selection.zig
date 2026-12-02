@@ -3,9 +3,9 @@
 // Test selection (docs/TEST_SELECTION.md): the default `same_file_then_package`
 // strategy prefers a generated `zig test <file>` command for a mutated file and
 // falls back to the configured package/build commands. Pure: it decides the
-// selection from discovered same-file tests, the configured commands, and an
-// (already-executed) preflight result; the preflight itself is run by the
-// orchestrator/adapter. Selection never uses AI and never hides a mutant from
+// selection from discovered same-file tests, the configured commands, and the
+// (already-executed) per-mode preflight results; the preflight itself is run by
+// the orchestrator/adapter. Selection never uses AI and never hides a mutant from
 // the report (I-012).
 const std = @import("std");
 const report = @import("report.zig");
@@ -78,10 +78,26 @@ pub const Resolution = struct {
     commands: []const []const u8,
 };
 
-/// Resolve the selection for one mutated file. `preflight` is the result of
-/// running the generated command against the unmutated project (null when no
-/// generated command was run, e.g. it was already a baseline command, or the
-/// file has no same-file tests). `generated_in_baseline` is true when the
+/// True when the generated command's preflight evidence authorizes it to classify
+/// mutants: at least one preflight ran and every executed one passed. The
+/// orchestrator runs one preflight per evaluated mode and stops at the first
+/// non-passing mode, so "all executed passed" means "passed in every mode".
+pub fn preflightsPassed(preflights: []const report.CommandResult) bool {
+    if (preflights.len == 0) return false;
+    for (preflights) |p| {
+        if (p.status != .passed) return false;
+    }
+    return true;
+}
+
+/// Resolve the selection for one mutated file. `preflights` are the results of
+/// running the generated command against the unmutated project, one per
+/// evaluated mode in canonical order, ending early at the first non-passing mode
+/// (empty when no generated command was run, e.g. it was already a baseline
+/// command, or the file has no same-file tests). The selection is shared by every
+/// mode, so the generated command classifies mutants only when it passed in
+/// every mode; otherwise selection falls back to the configured commands, which
+/// the baseline verified in every mode. `generated_in_baseline` is true when the
 /// generated command is already in the configured baseline set and so needs no
 /// separate preflight.
 pub fn resolve(
@@ -90,7 +106,7 @@ pub fn resolve(
     file: []const u8,
     same_file_tests: []const report.SelectedTest,
     configured_commands: []const []const u8,
-    preflight: ?report.CommandResult,
+    preflights: []const report.CommandResult,
     generated_in_baseline: bool,
 ) std.mem.Allocator.Error!Resolution {
     // `impact_graph` is reserved / not-yet-implemented: it currently resolves as an
@@ -104,37 +120,32 @@ pub fn resolve(
     const same_file_enabled = strategy == .same_file or strategy == .same_file_then_package or strategy == .impact_graph;
 
     if (same_file_enabled and same_file_tests.len > 0) {
-        const preflight_passed = if (preflight) |p| p.status == .passed else false;
-        if (generated_in_baseline or preflight_passed) {
+        if (generated_in_baseline or preflightsPassed(preflights)) {
             const generated = try generatedCommand(arena, file);
             const commands = try arena.dupe([]const u8, &.{generated});
-            const preflights: []const report.CommandResult = if (generated_in_baseline)
+            const evidence: []const report.CommandResult = if (generated_in_baseline)
                 &.{}
             else
-                try arena.dupe(report.CommandResult, &.{preflight.?});
+                try arena.dupe(report.CommandResult, preflights);
             return .{
                 .selection = .{
                     .strategy = strategy,
                     .selected = same_file_tests,
                     .commands = commands,
-                    .preflight_commands = preflights,
+                    .preflight_commands = evidence,
                     .fallback_used = false,
                 },
                 .commands = commands,
             };
         }
-        // Same-file tests exist but the generated command failed its preflight:
-        // record the evidence and fall back to the configured commands.
-        const preflights: []const report.CommandResult = if (preflight) |p|
-            try arena.dupe(report.CommandResult, &.{p})
-        else
-            &.{};
+        // Same-file tests exist but the generated command failed its preflight in
+        // some mode: record the evidence and fall back to the configured commands.
         return .{
             .selection = .{
                 .strategy = strategy,
                 .selected = same_file_tests,
                 .commands = configured_commands,
-                .preflight_commands = preflights,
+                .preflight_commands = try arena.dupe(report.CommandResult, preflights),
                 .fallback_used = true,
             },
             .commands = configured_commands,
