@@ -25,6 +25,17 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **`timeout_ms` now bounds a test command's total wall time, and teardown
+  kills its whole process tree.** `std.process.run` applies the timeout to
+  each read of the command's output, so a command that kept printing (for
+  example `zig build` progress from a mutant stuck in a loop) never timed out.
+  On teardown it killed only the direct child, orphaning the build runner and
+  test binary below it. A fork user reported a mutant that ran 100 minutes
+  against a 30 s timeout and reached 42.9 GB RSS. Test, doctest and git
+  commands now run through `src/exec.zig`, which uses one absolute deadline
+  and kills the command's process group. Because those groups no longer get
+  the terminal's Ctrl-C, zentinel forwards SIGINT/SIGTERM/SIGHUP to them
+  before exiting. Ported from jaidaken's fork.
 - **The same-file selection preflight now runs in every evaluated mode.**
   When selection narrows a mutant to its file's own tests
   (`zig test <file>`), zentinel first checks that this command passes on

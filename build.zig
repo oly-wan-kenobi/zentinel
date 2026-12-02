@@ -21,13 +21,26 @@ pub fn build(b: *std.Build) void {
     version_opts.addOption([]const u8, "version", manifestVersion());
     zentinel_mod.addImport("zentinel_build_options", version_opts.createModule());
 
+    // The process-execution side-effect adapter (wall-clock timeouts, process-group
+    // teardown, interrupt forwarding) is its own module rather than a root.zig
+    // export: the deterministic-core hub must not import adapters (ADR-0009,
+    // docs/INTERNAL_API_CONTRACTS.md). The CLI and the tests import it directly.
+    const exec_mod = b.addModule("zentinel_exec", .{
+        .root_source_file = b.path("src/exec.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe = b.addExecutable(.{
         .name = "zentinel",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zentinel", .module = zentinel_mod }},
+            .imports = &.{
+                .{ .name = "zentinel", .module = zentinel_mod },
+                .{ .name = "zentinel_exec", .module = exec_mod },
+            },
         }),
     });
     b.installArtifact(exe);
@@ -38,7 +51,7 @@ pub fn build(b: *std.Build) void {
     // ending in `_test.zig` are test entrypoints; other fixture sources are
     // excluded by that suffix convention.
     const test_step = b.step("test", "Run all test/**/*_test.zig files");
-    addDiscoveredTests(b, test_step, zentinel_mod, target, optimize);
+    addDiscoveredTests(b, test_step, zentinel_mod, exec_mod, target, optimize);
 
     // Task 004: prove the minimal mutation fixture project compiles "through a
     // test command". Fixture project sources do not end in `_test.zig`, so the
@@ -118,6 +131,7 @@ fn addDiscoveredTests(
     b: *std.Build,
     test_step: *std.Build.Step,
     zentinel_mod: *std.Build.Module,
+    exec_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
 ) void {
@@ -172,7 +186,10 @@ fn addDiscoveredTests(
                 .root_source_file = b.path(path),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "zentinel", .module = zentinel_mod }},
+                .imports = &.{
+                    .{ .name = "zentinel", .module = zentinel_mod },
+                    .{ .name = "zentinel_exec", .module = exec_mod },
+                },
             }),
         });
         const run_unit_test = b.addRunArtifact(unit_test);
