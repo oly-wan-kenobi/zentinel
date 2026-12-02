@@ -111,6 +111,10 @@ Default CI must not require network access after dependencies and Zig are instal
 
 Remote AI provider tests, if ever added, must run in separate opt-in jobs with explicit secrets and no deterministic report authority.
 
+## Workflow Supply Chain
+
+GitHub Actions workflows run with least privilege (`permissions: contents: read` unless a job needs more) and pin every third-party action to a full commit SHA, with the release tag in a trailing comment (`uses: owner/action@<sha> # vX.Y.Z`). A tag can be moved or re-pointed, and a SHA cannot, so the pin fixes exactly which code CI runs. To bump an action, resolve the new release tag to its commit (for example `git ls-remote --tags https://github.com/<owner>/<action>`) and update the SHA and the comment together.
+
 ## Artifact Policy
 
 CI should upload:
