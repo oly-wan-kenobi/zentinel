@@ -3,7 +3,16 @@
 //! (jaidaken/zentinel@b324a0f), where each was proven red against the unfixed
 //! `std.process.run` path first.
 const std = @import("std");
+const builtin = @import("builtin");
 const exec = @import("zentinel_exec");
+
+/// These tests drive a POSIX shell (`sh -c`), and the descendant test also uses
+/// POSIX signals and pids, so they are skipped where neither exists. The skip is
+/// comptime-known, so the POSIX-only code below it is never compiled for Windows.
+const posix_shell_available = switch (builtin.os.tag) {
+    .windows, .wasi => false,
+    else => true,
+};
 
 const expectEqual = std.testing.expectEqual;
 
@@ -27,6 +36,7 @@ fn elapsedMs(io: std.Io, start: Clock.Timestamp) i64 {
 // hanging the suite.
 
 test "run_times_out_on_wall_clock_while_child_keeps_writing" {
+    if (!posix_shell_available) return error.SkipZigTest;
     const io = std.testing.io;
 
     // The child writes every ~50ms for ~5s, then exits on its own. Against a
@@ -52,6 +62,7 @@ test "run_times_out_on_wall_clock_while_child_keeps_writing" {
 }
 
 test "run_kills_descendants_that_outlive_the_direct_child" {
+    if (!posix_shell_available) return error.SkipZigTest;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
@@ -97,7 +108,7 @@ test "run_kills_descendants_that_outlive_the_direct_child" {
 }
 
 test "the live child-group registry is empty after normal and timed-out runs" {
-    if (!exec.process_groups_supported) return error.SkipZigTest;
+    if (!posix_shell_available or !exec.process_groups_supported) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
