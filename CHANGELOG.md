@@ -54,6 +54,14 @@ change between minor versions; breaking changes are called out here.
   reported `killed`, inflating the mutation score. Such a run now ends
   `baseline_failed` (exit 3), with the failing mode's command as evidence.
   Default single-mode Debug runs are unchanged.
+- **Zig version discovery now probes the compiler the tests actually run.**
+  `zig version` ran in zentinel's own working directory with the full
+  developer environment, while test commands run in the project root with the
+  minimal environment. With a per-directory toolchain manager (asdf, mise,
+  `.zig-version` wrappers) or a `--root` other than the current directory,
+  zentinel could validate and record one Zig version while the tests ran
+  another. Discovery now runs in the effective project root with the minimal
+  environment and bounded output. Ported from SamiSoftB's fork.
 
 ### Added
 

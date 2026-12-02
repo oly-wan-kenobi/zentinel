@@ -58,6 +58,8 @@ The version check must:
 - compare it with zentinel's compiled-in pinned supported Zig version
 - fail fast when unsupported
 - use a bounded discovery timeout and classify timeout or execution failure as Zig not found
+- bound the captured output, treating oversized output as Zig not found
+- run `zig version` the way test commands run Zig: with the effective project root (`--root` joined with `project.root`) as the working directory and the minimal command environment (`docs/SANDBOX_SECURITY.md`), not zentinel's own working directory and environment. Per-directory toolchain managers (asdf, mise, `.zig-version` wrappers) resolve `zig` by working directory and environment. Probing anywhere else could validate and record one compiler in the report and cache keys while the tests run another. `zentinel version`, which has no project, probes from its own working directory with the minimal environment
 - include remediation text
 
 Example diagnostic:
