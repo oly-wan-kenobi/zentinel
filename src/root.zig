@@ -475,6 +475,9 @@ pub const default_config =
     \\include = ["src/**/*.zig"]
     \\# Paths excluded from mutation.
     \\exclude = [".zig-cache/**", "zig-out/**", "test/**"]
+    \\# Siblings of the project root (`../<name>`) linked beside every per-mutant
+    \\# workspace, for a path dependency or a build input the package reads from `..`.
+    \\workspace_siblings = []
     \\
     \\# Zig toolchain policy.
     \\[zig]
@@ -508,6 +511,9 @@ pub const default_config =
     \\[test]
     \\# Baseline and mutation test commands (parsed to argv, no shell).
     \\commands = ["zig build test"]
+    \\# Parent environment variable NAMES copied into the minimal command environment
+    \\# on top of the fixed allowlist (a database DSN a suite needs).
+    \\env_passthrough = []
     \\# Test selection: same_file_then_package, same_file, package, or all.
     \\selection = "same_file_then_package"
     \\# Per-command timeout in milliseconds.

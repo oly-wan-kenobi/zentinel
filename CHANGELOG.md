@@ -65,6 +65,18 @@ change between minor versions; breaking changes are called out here.
 
 ### Added
 
+- **`[project] workspace_siblings`** (`["../core", ...]`): each named sibling
+  of the project root is symlinked beside the per-mutant workspace copies,
+  so a package whose build reads `../core` (a `build.zig.zon` path
+  dependency, a `b.path("../x")`) builds inside every workspace. Before, such
+  builds failed in every workspace, and a failing build reads as a killed
+  mutant. `check` and `run` refuse an entry that is missing. Ported from
+  jaidaken's fork.
+- **`[test] env_passthrough`** (`["NAME", ...]`): named parent environment
+  variables, such as a database URL, are copied into the minimal test
+  environment. Names only; the values enter `environment_hash`, and
+  `ZIG_LOCAL_CACHE_DIR` stays forced per workspace. Ported from jaidaken's
+  fork.
 - `zentinel init` now writes a **commented** config — each section and key has a
   short inline `#` comment explaining its purpose.
 - A real JSON-Schema validation test wires `schemas/report.v1.schema.json` and

@@ -373,3 +373,33 @@ test "minimalEnviron forces a cwd-relative ZIG_LOCAL_CACHE_DIR, overriding a hos
     try expectEqualStrings("./.zig-cache", minimal.get("ZIG_LOCAL_CACHE_DIR").?);
     try expect(!std.mem.eql(u8, minimal.get("ZIG_LOCAL_CACHE_DIR").?, "/tmp/shared-zig-cache"));
 }
+
+test "minimalEnvironWith copies exactly the configured passthrough keys that the parent holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("PATH", "/usr/bin");
+    try parent.put("KC_TEST_DB_URI", "postgresql://kc@127.0.0.1:5/kitcrew");
+    try parent.put("ZNTL_SECRET", "leak");
+
+    // A named key present in the parent crosses with its value; a named key the
+    // parent lacks is omitted, never synthesized; an unnamed key stays out.
+    var minimal = try runner.minimalEnvironWith(a, &parent, &.{ "KC_TEST_DB_URI", "KC_TEST_RLS_DB_URI" });
+    defer minimal.deinit();
+    try expectEqualStrings("postgresql://kc@127.0.0.1:5/kitcrew", minimal.get("KC_TEST_DB_URI").?);
+    try expect(minimal.get("KC_TEST_RLS_DB_URI") == null);
+    try expect(minimal.get("ZNTL_SECRET") == null);
+    // PATH, LC_ALL, LANG, ZIG_LOCAL_CACHE_DIR, KC_TEST_DB_URI: nothing else.
+    try expectEqual(@as(usize, 5), minimal.keys().len);
+
+    // A passthrough name cannot override the forced per-workspace cache.
+    var parent2 = std.process.Environ.Map.init(a);
+    defer parent2.deinit();
+    try parent2.put("ZIG_LOCAL_CACHE_DIR", "/tmp/shared-zig-cache");
+    var minimal2 = try runner.minimalEnvironWith(a, &parent2, &.{"ZIG_LOCAL_CACHE_DIR"});
+    defer minimal2.deinit();
+    try expectEqualStrings("./.zig-cache", minimal2.get("ZIG_LOCAL_CACHE_DIR").?);
+}
