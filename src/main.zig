@@ -1,8 +1,15 @@
 // Layer: presentation_adapter
 const std = @import("std");
 const cli = @import("cli.zig");
+const exec = @import("zentinel_exec");
 
 pub fn main(init: std.process.Init) !u8 {
+    // Every test command runs in its own process group (so a timeout can kill its
+    // whole tree), which also takes it out of the terminal's foreground group. So
+    // Ctrl-C, SIGTERM and SIGHUP are forwarded to the live child groups before
+    // zentinel exits on them (src/exec.zig).
+    exec.installInterruptForwarding();
+
     const io = init.io;
     const arena = init.arena.allocator();
 

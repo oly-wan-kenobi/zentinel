@@ -603,6 +603,86 @@ test "the built binary rejects explicit config symlink escapes through the adapt
     try expect(std.mem.find(u8, result.stderr, "--config must stay within the project root") != null);
 }
 
+// --- Interrupt forwarding to child process groups ----------------------------
+//
+// Every test command runs in its own process group so a timeout can kill its
+// whole tree (src/exec.zig). That also takes it out of the terminal's foreground
+// process group, so a Ctrl-C would no longer reach it; zentinel forwards
+// SIGINT/SIGTERM/SIGHUP to the live child groups. This test reproduces a terminal
+// Ctrl-C exactly: zentinel runs as its own process group (as a foreground job
+// does) and SIGINT is sent to that GROUP, while the baseline command has left a
+// long-lived grandchild behind. Without forwarding the grandchild, sitting in the
+// child's group, would survive zentinel.
+
+test "Ctrl-C (SIGINT to zentinel's process group) also kills the running test command's process tree" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
+    // The baseline command backgrounds a sleeper that records its own pid, then
+    // waits on it. The generous timeout means only the interrupt can end it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "hang.sh", .data = "sh -c 'echo $$ > sleeper.pid; exec sleep 300' &\nwait\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try exePath(a), "run" },
+        .cwd = .{ .dir = tmp.dir },
+        .pgid = 0, // its own process group, like a terminal's foreground job
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const zentinel_pgid = child.id.?;
+    var reaped = false;
+    // Never leave the job behind, whatever the outcome.
+    defer if (!reaped) {
+        std.posix.kill(-zentinel_pgid, .KILL) catch {};
+        _ = child.wait(io) catch {};
+    };
+
+    // Wait for the baseline's grandchild to exist.
+    const pid = blk: {
+        var waited: u32 = 0;
+        while (waited < 20_000) : (waited += 50) {
+            if (tmp.dir.readFileAlloc(io, "sleeper.pid", a, .limited(64))) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) break :blk try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+            } else |_| {}
+            try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+        }
+        return error.SleeperNeverStarted;
+    };
+
+    // Ctrl-C: the terminal signals the foreground process GROUP.
+    try std.posix.kill(-zentinel_pgid, .INT);
+
+    // zentinel must terminate by the forwarded SIGINT (exit status unchanged)...
+    const term = try child.wait(io);
+    reaped = true;
+    try std.testing.expect(term == .signal and term.signal == .INT);
+
+    // ...and the grandchild in the test command's own process group must be gone.
+    var waited: u32 = 0;
+    while (waited < 3000) : (waited += 50) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    std.posix.kill(pid, .KILL) catch {};
+    return error.DescendantSurvivedInterrupt;
+}
+
 test "run --help prints the run usage block on stdout and exits 0 without a config" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

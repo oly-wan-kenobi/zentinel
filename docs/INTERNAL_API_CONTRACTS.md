@@ -37,6 +37,8 @@ These layer names are architecture contracts, not package names. If a file's res
 
 `src/root.zig` is the `zentinel` library module root and the deterministic-core module-export hub (ADR-0009). Tests reach code through `@import("zentinel")`, so every new deterministic-core module must be re-exported from `src/root.zig`, and the shared CLI command dispatch lives there because deterministic-core modules may not import presentation adapters.
 
+Side-effect adapters are not re-exported from `src/root.zig`, because that would make the deterministic-core hub import an adapter. An adapter that needs direct tests is wired as its own build module instead: `src/exec.zig` (wall-bounded process execution with process-group teardown and interrupt forwarding) is the `zentinel_exec` module, imported by the CLI and by the tests.
+
 Because nearly every source task must touch it, `src/root.zig` is a project-wide `allowed_files` scope exception, like the task-control files and the gap registries. A task need not list `src/root.zig` in its `allowed_files`; it may edit `src/root.zig` to re-export the deterministic-core modules it introduces and to wire shared dispatch. These edits are limited to module re-exports and dispatch wiring — not unrelated product logic — and the architecture-layer validator still forbids deterministic-core from importing adapter layers.
 
 ## Module Dependency Direction

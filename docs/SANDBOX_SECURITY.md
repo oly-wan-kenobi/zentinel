@@ -22,7 +22,9 @@ The runner must:
 - use a controlled current working directory
 - apply one mutant per isolated workspace
 - avoid modifying the developer working tree
-- enforce timeouts
+- enforce timeouts as a bound on each command's total wall time, not on the gap between reads of its output (a command that keeps printing must still time out)
+- run each command as the leader of its own process group, and on timeout or teardown terminate the whole group, so descendants (`zig` -> build runner -> test binary) never outlive the command
+- forward an interrupt (SIGINT, SIGTERM, SIGHUP) delivered to zentinel to every running command's process group before exiting, since a separate process group no longer receives the terminal's Ctrl-C
 - bound captured stdout and stderr
 - record commands in reports
 - not pass secret environment variables to AI prompts
