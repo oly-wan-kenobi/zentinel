@@ -126,7 +126,7 @@
       "required": ["id", "status", "error", "zentinel_version", "zig_version", "command", "config_hash", "project_root", "started_at", "duration_ms"],
       "additionalProperties": false,
       "properties": {
-        "id": { "type": "string", "pattern": "^run_[A-Za-z0-9]+$" },
+        "id": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
         "status": { "enum": ["completed", "baseline_failed", "internal_error"] },
         "error": {
           "anyOf": [
