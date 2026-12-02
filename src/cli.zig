@@ -42,6 +42,12 @@ pub fn run(
                 .config_path = resolved,
                 .zig = discoverZig(gpa, io),
             });
+            // Once the config itself checks out, every `project.workspace_siblings`
+            // entry must exist beside the effective project root (which the config
+            // names), or each mutant's workspace links to nothing.
+            if (result.exit_code == 0) {
+                if (try checkWorkspaceSiblings(gpa, io, dir, globals.root, readResolvedConfig(gpa, io, dir, resolved), stderr)) |code| return code;
+            }
             if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
             if (result.code.len > 0) {
                 try stderr.print("error[{s}]: {s}\n", .{ result.code, result.message });
@@ -206,6 +212,8 @@ const RunCtx = struct {
     root_label: []const u8,
     run_id: []const u8,
     timeout: std.Io.Timeout,
+    /// `project.workspace_siblings`, linked beside every per-mutant workspace.
+    siblings: []const []const u8,
     /// The minimal command environment actually passed to every spawned test
     /// command (docs/SANDBOX_SECURITY.md). This is what makes the report's
     /// `environment_policy = minimal` label truthful.
@@ -297,7 +305,7 @@ const Workspace = zentinel.worker_pool.Workspace;
 /// lifecycle (creation + failure-path unwind) lives in worker_pool beside
 /// the workspace path helpers; on success the caller owns `ws.dir`/`ws.rel`.
 fn setupWorkspace(rt: *RunCtx, m: zentinel.mutant.Mutant, patched: []const u8) !Workspace {
-    return zentinel.worker_pool.createMutantWorkspace(rt.io, rt.gpa, rt.root_dir, rt.run_id, m.id, m.file, patched, &rt.cleanup_failures);
+    return zentinel.worker_pool.createMutantWorkspace(rt.io, rt.gpa, rt.root_dir, rt.run_id, m.id, m.file, patched, &rt.cleanup_failures, rt.siblings);
 }
 
 /// Number of times to attempt the per-mutant workspace copy before giving up.
@@ -540,6 +548,46 @@ fn openEffectiveProjectRoot(
         return null;
     };
     return .{ .selected = selected, .nested = nested };
+}
+
+/// Filesystem-backed `check_command.SiblingProbe`: does `../name` exist beside
+/// the effective project root.
+const SiblingFsProbe = struct {
+    io: std.Io,
+    root_dir: std.Io.Dir,
+
+    fn exists(ctx: *anyopaque, path: []const u8) bool {
+        const self: *SiblingFsProbe = @ptrCast(@alignCast(ctx));
+        self.root_dir.access(self.io, path, .{}) catch return false;
+        return true;
+    }
+};
+
+/// `zentinel check`'s workspace-sibling probe: returns an exit code (after
+/// printing the diagnostic) when a configured `project.workspace_siblings` entry
+/// is missing beside the effective project root, else null. Runs only after the
+/// config passed every other check, so an unparsable config never reaches it.
+fn checkWorkspaceSiblings(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    selected_root: []const u8,
+    config_source: ?[]const u8,
+    stderr: *std.Io.Writer,
+) !?u8 {
+    const bytes = config_source orelse return null;
+    var diag: zentinel.config.Diagnostic = .{};
+    const cfg = zentinel.config.load(gpa, bytes, &diag) catch return null;
+    if (cfg.workspace_siblings.len == 0) return null;
+    var roots = (try openEffectiveProjectRoot(io, dir, selected_root, cfg.project_root, stderr)) orelse return 2;
+    defer roots.close(io);
+    var fs_probe: SiblingFsProbe = .{ .io = io, .root_dir = roots.dir() };
+    const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &fs_probe, .existsFn = SiblingFsProbe.exists };
+    if (try zentinel.check_command.missingSibling(gpa, cfg, probe)) |failure| {
+        try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
+        return failure.exit_code;
+    }
+    return null;
 }
 
 fn defaultLoadedConfig(arena: std.mem.Allocator) !zentinel.config.Config {
@@ -788,9 +836,18 @@ fn runRun(
     // unscoped (today's behavior, byte-for-byte).
     if (try resolveScopeFiles(gpa, io, root_dir, &options, files.items, stderr)) |code| return code;
 
+    // A sibling that is not there makes every workspace link dangle and every
+    // mutant fail to build, which the gate reads as nothing decided; refuse first.
+    for (cfg.workspace_siblings) |entry| {
+        root_dir.access(io, entry, .{}) catch {
+            try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: workspace sibling not found beside the project root: {s}\n", .{entry});
+            return 2;
+        };
+    }
+
     // Build the minimal command environment once; every test command this run
     // spawns is restricted to it (docs/SANDBOX_SECURITY.md).
-    var minimal_env = try zentinel.runner.minimalEnviron(gpa, parent_env);
+    var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
     var obs = try buildObservation(gpa, io, cfg_bytes, zig_label, "<project>");
     obs.environment_hash = try zentinel.cache.environmentHash(gpa, &minimal_env);
@@ -809,6 +866,7 @@ fn runRun(
         .root_label = "<project>",
         .run_id = obs.run_id,
         .timeout = timeoutFromMs(cfg.test_timeout_ms),
+        .siblings = cfg.workspace_siblings,
         .env = &minimal_env,
         .cleanup_failures = std.atomic.Value(u32).init(0),
     };
@@ -1580,7 +1638,7 @@ fn runDoctest(
     };
     const command = try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label });
 
-    var minimal_env = try zentinel.runner.minimalEnviron(gpa, parent_env);
+    var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
 
     var dctx = DoctestCtx{
@@ -1748,7 +1806,7 @@ fn runDoctestMutate(
         return 2;
     };
 
-    var minimal_env = try zentinel.runner.minimalEnviron(gpa, parent_env);
+    var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
 
     var ctx = DoctestMutateCtx{
