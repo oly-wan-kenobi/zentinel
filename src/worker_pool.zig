@@ -241,6 +241,29 @@ pub fn copyProjectTree(
     dst: std.Io.Dir,
     copyExcluded: *const fn (path: []const u8) bool,
 ) !void {
+    const Copier = struct {
+        io: std.Io,
+        src: std.Io.Dir,
+        dst: std.Io.Dir,
+        fn file(self: @This(), path: []const u8) !void {
+            try self.src.copyFile(path, self.dst, path, self.io, .{ .make_path = true });
+        }
+    };
+    try walkCopyable(io, gpa, src, copyExcluded, Copier{ .io = io, .src = src, .dst = dst });
+}
+
+/// Visit exactly the files `copyProjectTree` copies: descend into every directory
+/// except `excluded_descent_dirs`, take regular files only, skip `copyExcluded`
+/// paths, and reject an entry that escapes `src` by symlink. Shared by the copy and
+/// by `hashProjectTree`, so the result-cache key covers precisely what a mutant's
+/// workspace receives and the two can never drift apart.
+fn walkCopyable(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    src: std.Io.Dir,
+    copyExcluded: *const fn (path: []const u8) bool,
+    visitor: anytype,
+) !void {
     var walker = try src.walkSelectively(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
@@ -254,7 +277,79 @@ pub fn copyProjectTree(
         if (entry.kind != .file) continue;
         if (copyExcluded(entry.path)) continue;
         if (config.pathEscapesRoot(io, src, entry.path)) return error.WorkspaceCreateFailed;
-        try src.copyFile(entry.path, dst, entry.path, io, .{ .make_path = true });
+        try visitor.file(entry.path);
+    }
+}
+
+fn noneExcluded(_: []const u8) bool {
+    return false;
+}
+
+/// Fold into `hasher` every file a workspace copy of `src` would contain (the
+/// `walkCopyable` set), minus paths `skip` rejects: each relative path (with
+/// `prefix` prepended) followed by the SHA-256 of its content, in sorted path
+/// order so the digest is independent of directory iteration order. A file that
+/// is added, removed, renamed or edited changes the digest. `skip` exempts
+/// zentinel's own output directories, which change on every run. Pass
+/// `copyExcluded = null` for a tree that is linked rather than copied (a
+/// workspace sibling), which still skips the excluded descent dirs.
+pub fn hashProjectTree(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    src: std.Io.Dir,
+    copyExcluded: ?*const fn (path: []const u8) bool,
+    skip: []const []const u8,
+    prefix: []const u8,
+    hasher: *std.crypto.hash.sha2.Sha256,
+) !void {
+    const Collector = struct {
+        gpa: std.mem.Allocator,
+        paths: *std.ArrayList([]const u8),
+        skip: []const []const u8,
+        fn file(self: @This(), path: []const u8) !void {
+            for (self.skip) |dir| {
+                if (dir.len == 0) continue;
+                if (std.mem.eql(u8, path, dir)) return;
+                if (std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/') return;
+            }
+            try self.paths.append(self.gpa, try self.gpa.dupe(u8, path));
+        }
+    };
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (paths.items) |p| gpa.free(p);
+        paths.deinit(gpa);
+    }
+    try walkCopyable(io, gpa, src, copyExcluded orelse noneExcluded, Collector{ .gpa = gpa, .paths = &paths, .skip = skip });
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    var numbuf: [20]u8 = undefined;
+    var read_buf: [64 * 1024]u8 = undefined;
+    var chunk: [64 * 1024]u8 = undefined;
+    for (paths.items) |path| {
+        // Length-prefixed fields keep the encoding injective.
+        const full_len = prefix.len + path.len;
+        hasher.update(std.mem.print(&numbuf, "{d}", .{full_len}) catch unreachable);
+        hasher.update("\n");
+        hasher.update(prefix);
+        hasher.update(path);
+
+        var file = try src.openFile(io, path, .{});
+        defer file.close(io);
+        var reader = file.reader(io, &read_buf);
+        var content = std.crypto.hash.sha2.Sha256.init(.{});
+        while (true) {
+            const n = try reader.interface.readSliceShort(&chunk);
+            content.update(chunk[0..n]);
+            if (n < chunk.len) break;
+        }
+        var digest: [32]u8 = undefined;
+        content.final(&digest);
+        hasher.update(&digest);
     }
 }
 

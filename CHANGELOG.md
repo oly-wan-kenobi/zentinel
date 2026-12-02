@@ -25,6 +25,13 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **The result cache no longer serves stale verdicts after a test changes.**
+  The cache key covered only the mutated sources (`project.include`), so after
+  strengthening a test to kill a surviving mutant, a re-run still reported
+  `survived` from the cache. The key now covers every input a mutant's
+  workspace can observe: tests, build files, helpers, and the contents of
+  `workspace_siblings`. Existing cache entries are re-keyed automatically and
+  simply miss once.
 - **`timeout_ms` now bounds a test command's total wall time, and teardown
   kills its whole process tree.** `std.process.run` applies the timeout to
   each read of the command's output, so a command that kept printing (for

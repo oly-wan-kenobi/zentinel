@@ -541,6 +541,39 @@ fn mutantRunModesFn(
 }
 
 /// Build the run observation metadata (run id, ISO timestamp, config hash).
+/// Hex SHA-256 of every input a mutant's workspace can observe beyond the
+/// discovered sources (`run_command.Observation.workspace_inputs_hash`): the files
+/// `worker_pool.copyProjectTree` copies into each workspace, plus the contents of
+/// each `project.workspace_siblings` entry, which workspaces reach through a link.
+/// zentinel's own result-cache and report directories are skipped, since they
+/// change on every run and would otherwise defeat all reuse.
+fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, cfg: zentinel.config.Config) ![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zentinel.workspace-inputs.v1\n");
+    const skip = [_][]const u8{ cfg.cache_directory, cfg.report_output_dir };
+    try zentinel.worker_pool.hashProjectTree(io, gpa, root_dir, zentinel.worker_pool.excludedCopyPath, &skip, "", &h);
+    for (cfg.workspace_siblings) |entry| {
+        h.update("sibling\n");
+        h.update(entry);
+        h.update("\n");
+        // An entry is one directory or one file beside the project root.
+        if (root_dir.openDir(io, entry, .{ .iterate = true })) |opened| {
+            var sibling = opened;
+            defer sibling.close(io);
+            const prefix = try gpa.print("{s}/", .{entry});
+            try zentinel.worker_pool.hashProjectTree(io, gpa, sibling, null, &.{}, prefix, &h);
+        } else |_| {
+            const bytes = try root_dir.readFileAlloc(io, entry, gpa, .unlimited);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            h.update(&digest);
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return gpa.dupe(u8, &std.fmt.bytesToHex(out, .lower));
+}
+
 fn buildObservation(gpa: std.mem.Allocator, io: std.Io, cfg_bytes: []const u8, zig_label: []const u8, root_label: []const u8) !zentinel.run_command.Observation {
     const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
     const run_id = try zentinel.allocRunId(gpa, io, "run", ts);
@@ -911,6 +944,18 @@ fn runRun(
     defer minimal_env.deinit();
     var obs = try buildObservation(gpa, io, cfg_bytes, zig_label, "<project>");
     obs.environment_hash = try zentinel.cache.environmentHash(gpa, &minimal_env);
+    // The result-cache key must cover everything a mutant's workspace can observe,
+    // not only the mutated sources: tests, build.zig, helpers and sibling trees.
+    // If any input cannot be read, the run gets no result cache at all (neither
+    // reuse nor persistence) rather than a key that might miss a change.
+    if (!options.no_cache and cfg.cache_enabled) {
+        if (workspaceInputsHash(gpa, io, root_dir, cfg)) |digest| {
+            obs.workspace_inputs_hash = digest;
+        } else |err| {
+            options.no_cache = true;
+            if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs ({s})\n", .{@errorName(err)}) catch {};
+        }
+    }
 
     // The parallel mutant phase (worker_pool.run with --jobs > 1) has worker
     // threads allocate concurrently through rt.gpa (sandbox.apply, std.process.run
