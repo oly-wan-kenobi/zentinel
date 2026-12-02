@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
 jobs:
   ci:
     # Run the canonical CI entrypoint across the three GitHub-hosted OSes.
@@ -24,11 +28,14 @@ jobs:
             continue-on-error: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.continue-on-error || false }}
+    # Third-party actions are pinned to full commit SHAs (the release tag is in
+    # the trailing comment), so a moved or compromised tag cannot change what CI
+    # runs. Bump a pin by resolving the new tag to its commit and updating both.
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 
