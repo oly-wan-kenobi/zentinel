@@ -368,3 +368,98 @@ test "junit: a newline in an attribute value is numeric-encoded; element text ke
     // The <system-out> element TEXT content keeps the raw newline (valid in content).
     try expect(contains(xml, "<system-out>line1\nline2</system-out>"));
 }
+
+// --- JUnit evidence comes from the command that decided the result ----------
+
+fn commandWith(status: report.CommandStatus, kind: report.FailureKind, stdout: []const u8, stderr: []const u8) report.CommandResult {
+    var c = mutantCommand();
+    c.status = status;
+    c.failure_kind = kind;
+    c.exit_code = if (status == .passed) 0 else if (status == .failed) 1 else null;
+    c.timed_out = status == .timeout;
+    c.skip_reason = if (status == .skipped) "fail-fast: an earlier command decided the result" else null;
+    c.evidence = .{ .stdout_excerpt = stdout, .stderr_excerpt = stderr, .failure_summary = "" };
+    return c;
+}
+
+test "regression: junit shows the output of the command that killed a mutant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A real mutant result keeps its output on the COMMAND results; the
+    // mutant-level evidence is empty. The renderer read only the latter, so no
+    // testcase ever had a <system-out>/<system-err>.
+    const cmds = [_]report.CommandResult{
+        commandWith(.passed, .none, "lint ok\n", ""),
+        commandWith(.failed, .test_failure, "1/2 tests passed\n", "expected 5, found -1\n"),
+        commandWith(.skipped, .skipped, "", ""),
+    };
+    var m = mutant(1, .killed, "src/x.zig", false);
+    m.result.commands = &cmds;
+    const ms = [_]report.Mutant{m};
+    const xml = try report_junit.render(a, completedReport(&ms), false);
+
+    try expect(contains(xml, "<system-out>1/2 tests passed\n</system-out>"));
+    try expect(contains(xml, "<system-err>expected 5, found -1\n</system-err>"));
+    // The passing command before it did not decide anything.
+    try expect(!contains(xml, "lint ok"));
+}
+
+test "junit shows the deciding output for timeouts, crashes and compile errors, and nothing for survivors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const timeout_cmds = [_]report.CommandResult{commandWith(.timeout, .timeout, "step 3 of 9\n", "")};
+    var timed_out = mutant(1, .timeout, "src/x.zig", false);
+    timed_out.result.commands = &timeout_cmds;
+    const crash_cmds = [_]report.CommandResult{commandWith(.compiler_crash, .compiler_crash, "", "thread <tid> panic: compiler bug\n")};
+    var crashed = mutant(2, .compiler_crash, "src/x.zig", false);
+    crashed.result.commands = &crash_cmds;
+    const compile_cmds = [_]report.CommandResult{commandWith(.failed, .compile_error, "", "src/x.zig:3:9: error: expected type 'bool'\n")};
+    var uncompilable = mutant(3, .compile_error, "src/x.zig", false);
+    uncompilable.result.commands = &compile_cmds;
+    const pass_cmds = [_]report.CommandResult{commandWith(.passed, .none, "All 4 tests passed.\n", "")};
+    var survivor = mutant(4, .survived, "src/x.zig", false);
+    survivor.result.commands = &pass_cmds;
+
+    const ms = [_]report.Mutant{ timed_out, crashed, uncompilable, survivor };
+    const xml = try report_junit.render(a, completedReport(&ms), true);
+
+    try expect(contains(xml, "<system-out>step 3 of 9\n</system-out>"));
+    try expect(contains(xml, "<system-err>thread &lt;tid&gt; panic: compiler bug\n</system-err>"));
+    try expect(contains(xml, "<system-err>src/x.zig:3:9: error: expected type &apos;bool&apos;\n</system-err>"));
+    // Every command of a survivor passed: there is no deciding failure to show.
+    try expect(!contains(xml, "All 4 tests passed."));
+    try expectEqual(@as(usize, 1), std.mem.count(u8, xml, "<system-out>"));
+    try expectEqual(@as(usize, 2), std.mem.count(u8, xml, "<system-err>"));
+}
+
+test "regression: junit shows why the baseline failed, not only that it did" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var passed = baselineCommand(.passed);
+    passed.command.original = "zig fmt --check src";
+    passed.evidence.stdout_excerpt = "formatted\n";
+    var failed = baselineCommand(.failed);
+    failed.exit_code = 1;
+    failed.timed_out = false;
+    failed.failure_kind = .test_failure;
+    failed.evidence = .{ .stdout_excerpt = "running 3 tests\n", .stderr_excerpt = "error: 'calc.test.add' failed", .failure_summary = "ZNTL_RUNNER_COMMAND_FAILED" };
+    const cmds = [_]report.CommandResult{ passed, failed };
+    const rep: report.Report = .{
+        .run = run(.baseline_failed),
+        .baseline = .{ .status = .failed, .commands = &cmds },
+        .summary = .{},
+        .mutants = &.{},
+    };
+    const xml = try report_junit.render(a, rep, false);
+
+    try expect(contains(xml, "<system-out>running 3 tests\n</system-out>"));
+    try expect(contains(xml, "<system-err>failed zig build test\nerror: &apos;calc.test.add&apos; failed\n</system-err>"));
+    try expect(!contains(xml, "formatted"));
+    try expect(!contains(xml, "zig fmt"));
+}

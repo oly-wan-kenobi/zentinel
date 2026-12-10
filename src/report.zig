@@ -535,6 +535,13 @@ pub fn normalizeExcerpt(arena: std.mem.Allocator, text: []const u8) std.mem.Allo
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {
+        // Panic header `thread <id> panic:`: the id is an OS thread id, a
+        // different number on every run.
+        if (panicThreadIdLen(text, i)) |digits| {
+            try out.appendSlice(arena, "thread <tid>");
+            i += "thread ".len + digits;
+            continue;
+        }
         // Hex pointer address: `0x`/`0X` followed by one or more hex digits.
         if (text[i] == '0' and i + 2 < text.len and (text[i + 1] == 'x' or text[i + 1] == 'X') and isHexDigit(text[i + 2])) {
             try out.appendSlice(arena, "0x<addr>");
@@ -627,6 +634,22 @@ fn sanitizeUtf8(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
         i += len;
     }
     return out.toOwnedSlice(arena);
+}
+
+/// If `text[i..]` is the `thread <digits> panic:` header Zig prints for a panic,
+/// the number of digits; null otherwise. `thread` must start a word and the id
+/// must be followed by exactly ` panic:`, so ordinary program output that
+/// mentions a thread number is left alone.
+fn panicThreadIdLen(text: []const u8, i: usize) ?usize {
+    const lead = "thread ";
+    if (!std.mem.startsWith(u8, text[i..], lead)) return null;
+    if (i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '_')) return null;
+    var end = i + lead.len;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    const digits = end - (i + lead.len);
+    if (digits == 0) return null;
+    if (!std.mem.startsWith(u8, text[end..], " panic:")) return null;
+    return digits;
 }
 
 fn isHexDigit(c: u8) bool {

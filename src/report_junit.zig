@@ -103,8 +103,24 @@ fn emitMutant(arena: std.mem.Allocator, out: *std.ArrayList(u8), m: report.Mutan
         .skipped => try out.appendSlice(arena, "    <skipped message=\"deterministically skipped\"></skipped>\n"),
     }
 
-    try emitEvidence(arena, out, m.result.evidence);
+    try emitEvidence(arena, out, decidingEvidence(m.result));
     try out.appendSlice(arena, "  </testcase>\n");
+}
+
+/// The output a mutant's testcase shows. A result that carries output of its own
+/// shows that. Otherwise the output is on the command results, and the one that
+/// matters is the command that DECIDED the result: the first executed command
+/// that did not pass (the failing test run of a killed mutant, the compile error,
+/// the timeout, the crash). A mutant whose every command passed -- a survivor --
+/// has no deciding failure, and the output of passing tests is not evidence of
+/// anything.
+fn decidingEvidence(result: report.Result) report.Evidence {
+    if (result.evidence.stdout_excerpt.len > 0 or result.evidence.stderr_excerpt.len > 0) return result.evidence;
+    for (result.commands) |c| {
+        if (c.status == .passed or c.status == .skipped) continue;
+        return c.evidence;
+    }
+    return result.evidence;
 }
 
 fn emitEvidence(arena: std.mem.Allocator, out: *std.ArrayList(u8), evidence: report.Evidence) std.mem.Allocator.Error!void {
@@ -117,18 +133,32 @@ fn emitEvidence(arena: std.mem.Allocator, out: *std.ArrayList(u8), evidence: rep
 }
 
 fn emitBaselineEvidence(arena: std.mem.Allocator, out: *std.ArrayList(u8), rep: report.Report) std.mem.Allocator.Error!void {
-    var buf: std.ArrayList(u8) = .empty;
-    // Only non-passed baseline commands belong in <system-err>: a multi-command
-    // baseline where some passed and some failed would otherwise list the passed
-    // commands in the error stream, misleading CI consumers. Matches the text
-    // renderer's `if (c.status != .passed)` filter.
+    var stdout_buf: std.ArrayList(u8) = .empty;
+    var stderr_buf: std.ArrayList(u8) = .empty;
+    // Only non-passed baseline commands belong here: a multi-command baseline
+    // where some passed and some failed would otherwise list the passed commands
+    // in the error stream, misleading CI consumers. Matches the text renderer's
+    // `if (c.status != .passed)` filter. Each is named with its status, followed
+    // by what it printed, so the testcase says why the baseline failed.
     for (rep.baseline.commands) |c| {
         if (c.status == .passed) continue;
-        try buf.print(arena, "{s} {s}\n", .{ @tagName(c.status), c.command.original });
+        try stderr_buf.print(arena, "{s} {s}\n", .{ @tagName(c.status), c.command.original });
+        try appendLines(arena, &stderr_buf, c.evidence.stderr_excerpt);
+        try appendLines(arena, &stdout_buf, c.evidence.stdout_excerpt);
     }
-    if (buf.items.len > 0) {
-        try out.print(arena, "    <system-err>{s}</system-err>\n", .{try escapeText(arena, buf.items)});
+    if (stdout_buf.items.len > 0) {
+        try out.print(arena, "    <system-out>{s}</system-out>\n", .{try escapeText(arena, stdout_buf.items)});
     }
+    if (stderr_buf.items.len > 0) {
+        try out.print(arena, "    <system-err>{s}</system-err>\n", .{try escapeText(arena, stderr_buf.items)});
+    }
+}
+
+/// Append `text`, terminating its last line if it is not already terminated.
+fn appendLines(arena: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {
+    if (text.len == 0) return;
+    try buf.appendSlice(arena, text);
+    if (text[text.len - 1] != '\n') try buf.append(arena, '\n');
 }
 
 fn joinArgv(arena: std.mem.Allocator, argv: []const []const u8) std.mem.Allocator.Error![]const u8 {

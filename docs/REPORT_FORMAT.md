@@ -299,7 +299,7 @@ The default JUnit mode is diagnostic:
 - set each testcase `name` to `<display_id> <operator> <file>:<line_start>`
 - set the `classname` of run-level testcases (`baseline`, `internal_error`) to `zentinel.run`
 - add testcase `<properties>` for `mutant_id`, `backend`, `backend_stability`, `operator`, `operator_stability`, `status`, `expected_compile`, `phase`, command count, and each command's original text, argv, cwd, environment policy, shell flag, command status, command phase, and skip reason
-- write bounded deterministic evidence to `<system-out>` or `<system-err>` with normalized durations in snapshots
+- write bounded deterministic evidence to `<system-out>` or `<system-err>` with normalized durations in snapshots: for a mutant, the stdout and stderr excerpts of the command that decided its result, i.e. the first executed command that did not pass (a survivor, whose commands all passed, has none); for a failed baseline, each non-passed command's status and original text followed by its stderr excerpt in `<system-err>`, and its stdout excerpt in `<system-out>`
 
 Status mapping in diagnostic mode:
 
@@ -352,8 +352,9 @@ No other deterministic result, candidate, ordering, schema, or evidence field ma
 
 ### Evidence excerpt normalization
 
-Captured `stdout_excerpt` and `stderr_excerpt` values are normalized **at capture**, before they enter the report, so two real runs over the same project — including runs where a mutant is killed via a panic or assertion stack trace — produce byte-identical excerpts. The comparison therefore treats excerpts as stable deterministic fields rather than ignoring them. The normalization replaces exactly two classes of run- and machine-specific content with fixed placeholders:
+Captured `stdout_excerpt` and `stderr_excerpt` values are normalized **at capture**, before they enter the report, so two real runs over the same project — including runs where a mutant is killed via a panic or assertion stack trace — produce byte-identical excerpts. The comparison therefore treats excerpts as stable deterministic fields rather than ignoring them. The normalization replaces exactly three classes of run- and machine-specific content with fixed placeholders:
 
+- the OS thread id in a panic header (`thread 10558 panic: ...`) becomes `thread <tid> panic: ...`
 - hex pointer addresses (`0x` followed by hex digits, e.g. ASLR stack-trace addresses) become `0x<addr>`
 - absolute path tokens (a `/`-rooted run at the start of the excerpt or after whitespace, e.g. a stack-trace `…/file.zig:line:col` entry) become `<path>`
 
