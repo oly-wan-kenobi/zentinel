@@ -15,20 +15,19 @@ This is a long-term feature. Normal doctest execution must be stable before muta
 ## Command
 
 ```bash
-zentinel doctest --mutate
+zentinel doctest --mutate --file docs/MUTATOR_SPEC.md
 ```
 
-Planned options:
+`--mutate` works on one document, so `--file <path>` is required. The command prints the JSON report (`zentinel.doctest.report.v1`) and also writes it to `zig-out/zentinel/doctest/report.json`. `--input-report <path>` is used by advisory commands that read an existing deterministic report.
+
+Planned options, not implemented yet (today each is rejected with `ZNTL_CLI_INVALID_OPTION`):
 
 ```text
 --operator <name>
 --case <case-ref>
---file <path>
 --format <text|json>
 --fail-on-survivors
 ```
-
-`--format` intentionally matches normal `zentinel doctest` output selection. `--input-report <path>` is used by advisory commands that read an existing deterministic report.
 
 ## Mutation-Aware Documentation
 
@@ -109,7 +108,7 @@ no_behavioral_assertion
 
 ## Survivor Reporting
 
-Doctest mutation survivor example:
+What a documentation survivor means, sketched in the style of a source survivor. This is an illustration, not command output: `doctest --mutate` prints the JSON report shown below it.
 
 ```text
 survived doctest docs/MUTATOR_SPEC.md:120 comparison_boundary

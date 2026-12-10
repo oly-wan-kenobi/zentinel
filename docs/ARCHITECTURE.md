@@ -261,7 +261,7 @@ Error messages must be compiler-like: direct, scoped, and actionable.
 | experimental | Available only behind explicit opt-in. Output may change between releases. |
 | internal | Not exposed in config, CLI, or report contracts. |
 
-The AST backend is stable by default. The ZIR backend is experimental: it re-tags the stable AST candidate set with `backend = zir` (binary-operator sites are recognized from real `std.zig.AstGen` ZIR lowering; see `docs/ZIR_BACKEND.md`). It is reachable only through `list-mutants --backend <zir>`; the `run` command always uses the stable AST backend and rejects `--backend` with a clear usage error. Real IR-level analysis is future work, not current behavior.
+The AST backend is stable by default. The ZIR backend is experimental: it recognizes binary-operator sites from real `std.zig.AstGen` ZIR lowering and emits them with `backend = zir`, in differential parity with the AST recognizers; it emits no other operator (`docs/ZIR_BACKEND.md`). It is reachable only through `list-mutants` (`--backend zir`, or `backend.default = "zir"`); the `run` command always uses the stable AST backend and rejects `--backend` with a clear usage error. Type-aware (post-`Sema`) analysis is future work, not current behavior.
 
 ## Architecture Invariants
 
