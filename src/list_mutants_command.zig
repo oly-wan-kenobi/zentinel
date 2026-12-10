@@ -23,30 +23,42 @@ pub const FileSource = run_command.FileSource;
 
 pub const Format = enum { text, json };
 
+/// Candidate backend selected with `--backend`. `ast` is the stable default;
+/// `zir` is experimental and opt-in (docs/ZIR_BACKEND.md).
+pub const Backend = enum { ast, zir };
+
 pub const Options = struct {
     operator_filter: ?[]const u8 = null,
     format: Format = .text,
+    /// Explicit `--backend`; null selects the configured `backend.default`.
+    backend: ?Backend = null,
+    /// `--config <path>` / `--root <path>` written after `list-mutants`
+    /// (docs/CLI_SPEC.md); the adapter folds them into the leading globals.
+    local_config: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
-pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, InvalidFormat, DuplicateOption };
+pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidFormat, InvalidBackend, DuplicateOption };
 pub const GenerateError = error{ BackendParseError, InvalidCandidate } || std.mem.Allocator.Error;
 
-/// Pure parser for the documented `list-mutants` options.
+/// Pure parser for the documented `list-mutants` options. Every value-taking
+/// option may appear at most once: a repeat is `DuplicateOption`, never a silent
+/// last-one-wins.
 pub fn parseArgs(args: []const []const u8) ParseError!Options {
     var opts: Options = .{};
-    var seen_operator = false;
     var seen_format = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--operator")) {
-            if (seen_operator) return error.DuplicateOption;
-            seen_operator = true;
+            if (opts.operator_filter != null) return error.DuplicateOption;
             i += 1;
             if (i >= args.len) return error.MissingValue;
             // Reject an unknown operator up front so a mistyped name is a usage
-            // error, not a silent 0-mutant preview with exit 0.
+            // error, not a silent 0-mutant preview with exit 0. A preview operator
+            // has no collector and could only ever list 0 mutants.
             if (!config.isKnownOperator(args[i])) return error.UnknownOperator;
+            if (!config.isStableOperator(args[i])) return error.PreviewOperator;
             opts.operator_filter = args[i];
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (seen_format) return error.DuplicateOption;
@@ -60,6 +72,21 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
             } else {
                 return error.InvalidFormat;
             }
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            if (opts.backend != null) return error.DuplicateOption;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.backend = std.meta.stringToEnum(Backend, args[i]) orelse return error.InvalidBackend;
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            if (opts.local_config != null) return error.DuplicateOption;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.local_config = args[i];
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            if (opts.local_root != null) return error.DuplicateOption;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.local_root = args[i];
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             // Accepted for CLI uniformity (root.zig, doctest, and run accept it
             // too); a pure no-op here because list-mutants renderers never emit
@@ -120,18 +147,45 @@ pub fn generate(
     return mutant.sortAndDedupe(arena, kept.items);
 }
 
-/// Compact, deterministic text listing: one line per candidate plus a count.
+/// `text` with every control byte written as an escape (`\n`, `\r`, `\t`,
+/// `\xNN`), so it occupies exactly one line. Text without control bytes is
+/// returned unchanged.
+fn oneLine(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var needs_escape = false;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) needs_escape = true;
+    }
+    if (!needs_escape) return text;
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |c| {
+        switch (c) {
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            else => if (c < 0x20 or c == 0x7f) {
+                try out.print(arena, "\\x{x:0>2}", .{c});
+            } else {
+                try out.append(arena, c);
+            },
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Compact, deterministic text listing: exactly one line per candidate plus a
+/// count line. A multi-line `original` (an `errdefer { ... }` block) is shown
+/// with its line breaks escaped; the JSON listing carries the exact text.
 pub fn renderText(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     for (candidates) |m| {
         try out.print(arena, "{s} {s} {s}:{d}:{d} {s} -> {s}\n", .{
             m.id,
             m.operator,
-            m.file,
+            try oneLine(arena, m.file),
             m.span.line_start,
             m.span.column_start,
-            m.original,
-            m.replacement,
+            try oneLine(arena, m.original),
+            try oneLine(arena, m.replacement),
         });
     }
     try out.print(arena, "{d} mutants\n", .{candidates.len});

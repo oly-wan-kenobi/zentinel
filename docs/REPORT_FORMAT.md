@@ -11,6 +11,8 @@ zentinel reports are deterministic artifacts. They must support human diagnosis,
 | jsonl | Streaming or large-run processing. |
 | junit | CI test-report integration for killed/survived summaries. |
 
+`zentinel run --report <type>` prints one of these to stdout. Independently, a run writes report files to `report.output_dir` (`docs/CONFIG_SPEC.md`, Report Section): the canonical `report.json` always, plus one file per format listed in `report.formats` — `report.txt`, `report.jsonl`, `report.junit.xml`. The file contents are the same renderings described below; the text file is the default (not `--verbose`, not `--quiet`) rendering.
+
 JSON is the canonical report format.
 
 ## JSON Envelope

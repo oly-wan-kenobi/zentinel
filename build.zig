@@ -66,7 +66,11 @@ pub fn build(b: *std.Build) void {
     // writing) is exercised by `zig build test`, not only the mock-executor unit
     // tests. It is wired explicitly (and excluded from the recursive discovery
     // above) so it can receive the built binary's path.
-    addIntegrationTest(b, test_step, zentinel_mod, exe, target, optimize);
+    addIntegrationTest(b, test_step, zentinel_mod, exe, target, optimize, "test/integration_run_test.zig");
+    // Real-binary CLI surface tests (option routing, config loading, project
+    // root resolution, init, list-mutants): the adapter in src/cli.zig is not
+    // importable by unit tests, so its behavior is pinned through the binary.
+    addIntegrationTest(b, test_step, zentinel_mod, exe, target, optimize, "test/integration_cli_test.zig");
 }
 
 // Wire the real-binary integration test: it imports a generated options module
@@ -80,6 +84,7 @@ fn addIntegrationTest(
     exe: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
+    root_source_file: []const u8,
 ) void {
     const opts = b.addOptions();
     opts.addOptionPath("zentinel_exe", exe.getEmittedBin());
@@ -93,7 +98,7 @@ fn addIntegrationTest(
 
     const integration_test = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/integration_run_test.zig"),
+            .root_source_file = b.path(root_source_file),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -161,9 +166,10 @@ fn addDiscoveredTests(
         }
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
-        // The real-binary integration test is wired explicitly (addIntegrationTest)
-        // so it can receive the built binary's path; keep it out of generic discovery.
+        // The real-binary integration tests are wired explicitly (addIntegrationTest)
+        // so they can receive the built binary's path; keep them out of generic discovery.
         if (std.mem.eql(u8, entry.basename, "integration_run_test.zig")) continue;
+        if (std.mem.eql(u8, entry.basename, "integration_cli_test.zig")) continue;
         if (count >= paths_buf.len) @panic("too many test/**/*_test.zig files");
         paths_buf[count] = b.dupe(entry.path);
         count += 1;

@@ -39,29 +39,10 @@ pub fn run(
             }
             return 0;
         },
-        .check => |globals| {
-            const resolved = (try configPathOrReject(gpa, io, dir, globals, stderr)) orelse return 2;
-            const config_source = readResolvedConfig(gpa, io, dir, resolved);
-            const result = try zentinel.check_command.run(gpa, .{
-                .config_source = config_source,
-                .config_path = resolved,
-                // Validate the compiler the baseline will actually run: discovered
-                // in the effective project root with the test environment.
-                .zig = discoverZigInProject(gpa, io, dir, globals.root, configProjectRoot(gpa, config_source), parent_env),
-            });
-            // Once the config itself checks out, every `project.workspace_siblings`
-            // entry must exist beside the effective project root (which the config
-            // names), or each mutant's workspace links to nothing.
-            if (result.exit_code == 0) {
-                if (try checkWorkspaceSiblings(gpa, io, dir, globals.root, readResolvedConfig(gpa, io, dir, resolved), stderr)) |code| return code;
-            }
-            if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
-            if (result.code.len > 0) {
-                try stderr.print("error[{s}]: {s}\n", .{ result.code, result.message });
-            } else if (result.message.len > 0) {
-                try stderr.print("{s}\n", .{result.message});
-            }
-            return result.exit_code;
+        .check => |globals| return runCheck(gpa, io, dir, globals, stdout, stderr, parent_env),
+        .usage_error => |usage| {
+            try printUsageError(stderr, usage);
+            return 2;
         },
         .run => |inv| return runRun(gpa, io, dir, inv, stdout, stderr, parent_env),
         .list_mutants => |inv| return runListMutants(gpa, io, dir, inv, stdout, stderr, parent_env),
@@ -76,6 +57,59 @@ pub fn run(
             return 0;
         },
     }
+}
+
+/// `error[ZNTL_CLI_INVALID_OPTION]: <detail>[: <reason>]`, the one shape every
+/// routing-level usage error is printed in.
+fn printUsageError(stderr: *std.Io.Writer, usage: zentinel.UsageError) !void {
+    if (usage.reason.len > 0) {
+        try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}: {s}\n", .{ usage.detail, usage.reason });
+    } else {
+        try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}\n", .{usage.detail});
+    }
+}
+
+/// `zentinel check`: validate the config and the environment it will run in.
+/// The pure checks live in `zentinel.check_command`; the adapter adds the ones
+/// that need the filesystem (the config file itself, the project root, the
+/// output and cache directories, workspace siblings).
+fn runCheck(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    globals: zentinel.Globals,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    parent_env: *const std.process.Environ.Map,
+) !u8 {
+    const resolved = (try configPathOrReject(gpa, io, dir, globals, stderr)) orelse return 2;
+    const config_source: ?[]const u8 = switch (readConfigFile(gpa, io, dir, resolved)) {
+        .bytes => |bytes| bytes,
+        .missing => null,
+        .unreadable => |why| {
+            try printConfigUnreadable(stderr, resolved, why);
+            return 2;
+        },
+    };
+    const result = try zentinel.check_command.run(gpa, .{
+        .config_source = config_source,
+        .config_path = resolved,
+        // Validate the compiler the baseline will actually run: discovered
+        // in the effective project root with the test environment.
+        .zig = discoverZigInProject(gpa, io, dir, globals.root, configProjectRoot(gpa, config_source), parent_env),
+    });
+    // Once the config itself checks out, validate what only the filesystem can
+    // answer, so `check` never passes a config `run` then refuses.
+    if (result.exit_code == 0) {
+        if (try checkProjectFilesystem(gpa, io, dir, globals.root, config_source, stderr)) |code| return code;
+    }
+    if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
+    if (result.code.len > 0) {
+        try stderr.print("error[{s}]: {s}\n", .{ result.code, result.message });
+    } else if (result.message.len > 0) {
+        try stderr.print("{s}\n", .{result.message});
+    }
+    return result.exit_code;
 }
 
 /// Phase 0 commands (help/version-policy/init/unknown/not-implemented) plus the
@@ -95,32 +129,73 @@ fn runPassthrough(
 
     const outcome = zentinel.dispatch(args, config_exists);
 
+    // `init` announces "created zentinel.toml" only after the file is actually
+    // written: a refused or failed write must not print the success line first.
+    if (outcome.write_config) {
+        if (try writeInitConfig(gpa, io, dir, outcome, stderr)) |code| return code;
+    }
+
     if (outcome.stdout.len > 0) try stdout.writeAll(outcome.stdout);
 
     if (outcome.error_code != .none) {
-        try stderr.print("error[{s}]: {s}\n", .{ outcome.error_code.token(), outcome.detail });
+        if (outcome.reason.len > 0) {
+            try stderr.print("error[{s}]: {s}: {s}\n", .{ outcome.error_code.token(), outcome.detail, outcome.reason });
+        } else {
+            try stderr.print("error[{s}]: {s}\n", .{ outcome.error_code.token(), outcome.detail });
+        }
     } else if (outcome.stderr.len > 0) {
         try stderr.writeAll(outcome.stderr);
     }
 
-    if (outcome.write_config) {
-        if (zentinel.config.pathEscapesRoot(io, dir, config_path)) {
-            try stderr.writeAll("error: zentinel.toml must stay within the project root\n");
-            return 2;
-        }
-        const name = inferProjectName(gpa, io, dir, outcome.init_name);
-        const text = try zentinel.initConfigText(gpa, outcome.init_test_command, name);
-        try dir.writeFile(io, .{ .sub_path = config_path, .data = text });
-    }
-
     return outcome.exit_code;
+}
+
+/// Render, validate and write the init config. Returns the exit code to stop
+/// with (after printing the diagnostic) when nothing was written, else null.
+fn writeInitConfig(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    outcome: zentinel.Outcome,
+    stderr: *std.Io.Writer,
+) !?u8 {
+    if (zentinel.config.pathEscapesRoot(io, dir, config_path)) {
+        try stderr.writeAll("error: zentinel.toml must stay within the project root\n");
+        return 2;
+    }
+    const name = inferProjectName(gpa, io, dir, outcome.init_name);
+    const text = try zentinel.initConfigText(gpa, outcome.init_test_command, name);
+    // Never leave behind a config the next command rejects: the rendered text
+    // must load and its test command must be valid shell-free argv.
+    if (!try zentinel.initConfigIsValid(gpa, text)) {
+        try stderr.writeAll("error[ZNTL_INTERNAL_INVARIANT]: init rendered a config that does not validate; nothing was written\n");
+        return 4;
+    }
+    dir.writeFile(io, .{ .sub_path = config_path, .data = text }) catch |err| {
+        try stderr.print("error[ZNTL_CONFIG_IO_FAILED]: could not write {s}: {s}\n", .{ config_path, @errorName(err) });
+        return 2;
+    };
+    return null;
+}
+
+/// Basename of the effective project root (`selected_root` joined with
+/// `project_root`), or null when it cannot be resolved. Best effort: the name is
+/// a label, never a reason to fail a command.
+fn projectRootBasename(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, selected_root: []const u8, project_root: []const u8) ?[]const u8 {
+    var selected = dir.openDir(io, selected_root, .{}) catch return null;
+    defer selected.close(io);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = selected.realPathFile(io, project_root, &buf) catch return null;
+    const base = std.Io.Dir.path.basename(buf[0..len]);
+    if (base.len == 0) return null;
+    return gpa.dupe(u8, base) catch null;
 }
 
 /// Resolve the `[project] name` for a freshly written init config: an explicit
 /// `--name` wins; otherwise the `.name` field of `build.zig.zon` in the project
 /// root; otherwise the project root directory's basename. Returns null -- which
 /// keeps the template's `"example"` -- when no candidate is embeddable in
-/// zentinel's escape-free TOML. Inference is best-effort: any read failure
+/// the generated TOML (`projectNameEmbeddable`). Inference is best-effort: any read failure
 /// falls through to the next source rather than failing `init`.
 fn inferProjectName(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, explicit: ?[]const u8) ?[]const u8 {
     if (explicit) |name| return name; // dispatchInit already validated embeddability
@@ -139,8 +214,16 @@ fn inferProjectName(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, explici
     return gpa.dupe(u8, base) catch null;
 }
 
-/// Resolve the config path, writing a clear error and returning null when an
-/// explicit `--config` escapes the project root (F-5). The caller exits 2 on null.
+/// Resolve the config path, writing a clear error and returning null when the
+/// selected root cannot be opened or an explicit `--config` escapes it (F-5).
+/// The caller exits 2 on null.
+///
+/// The selected root is the user's own choice and may be any directory: absolute,
+/// `..`-relative, or reached through a symlink. Containment applies to the config
+/// path INSIDE that root, so it is checked against the opened root directory
+/// whatever way the root was spelled -- checking the joined `root/config` string
+/// against the process cwd would reject every `--root ../other` and every
+/// symlinked root.
 fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globals: zentinel.Globals, stderr: *std.Io.Writer) !?[]const u8 {
     const resolved = zentinel.resolveConfigPathForRoot(gpa, globals) catch |e| switch (e) {
         error.ConfigOutsideRoot => {
@@ -149,37 +232,110 @@ fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globa
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (std.Io.Dir.path.isAbsolute(globals.root)) {
-        var root_dir = dir.openDir(io, globals.root, .{ .iterate = true }) catch return resolved;
-        defer root_dir.close(io);
-        if (zentinel.config.pathEscapesRoot(io, root_dir, globals.config_path)) {
-            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root\n");
-            return null;
-        }
-    } else {
-        if (zentinel.config.pathEscapesRoot(io, dir, resolved)) {
-            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root\n");
-            return null;
-        }
+    var root_dir = (try openSelectedRoot(io, dir, globals.root, stderr)) orelse return null;
+    defer root_dir.close(io);
+    if (zentinel.config.pathEscapesRoot(io, root_dir, globals.config_path)) {
+        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root\n");
+        return null;
     }
     return resolved;
 }
 
-/// Read the resolved config bytes, or null on any read failure.
+/// Open the selected root (`--root`, default `.`), or print a usage error and
+/// return null. Every project command funnels through this, so a root that does
+/// not exist is a coded exit-2 diagnostic everywhere instead of an unhandled
+/// error trace.
+fn openSelectedRoot(io: std.Io, dir: std.Io.Dir, selected_root: []const u8, stderr: *std.Io.Writer) !?std.Io.Dir {
+    if (selected_root.len == 0) {
+        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --root: must not be empty\n");
+        return null;
+    }
+    return dir.openDir(io, selected_root, .{ .iterate = true }) catch |err| {
+        try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --root: could not open {s}: {s}\n", .{ selected_root, @errorName(err) });
+        return null;
+    };
+}
+
+/// Largest config file zentinel loads. A config is a few hundred bytes; a
+/// larger file is refused with its own diagnostic rather than reported as
+/// missing. Deliberately separate from the source-file `read_limit`.
+const config_size_limit: usize = 1 << 20;
+
+/// Outcome of reading the resolved config path. `missing` is the only case
+/// reported as ZNTL_CONFIG_NOT_FOUND; a path that exists but is not a loadable
+/// file (a directory, unreadable, oversized) is `unreadable` with the reason.
+const ConfigRead = union(enum) {
+    bytes: []const u8,
+    missing,
+    unreadable: []const u8,
+};
+
+/// Read the resolved config path.
 ///
 /// Precondition: `path` MUST already have been validated by `configPathOrReject`
-/// (every caller resolves through it). That guard enforced root containment of
-/// the relative `--config` component against the selected root -- including the
-/// absolute-root case, where the relative config path was checked against the
-/// opened absolute root dir. An absolute `path` here is therefore an already-
-/// approved absolute-root read and is read directly: a `pathEscapesRoot` re-check
-/// is impossible (it rejects ALL absolute paths via `isOutsideRoot`, which would
-/// break legitimate absolute-root reads). A relative `path` keeps its defensive
-/// containment re-check against `dir`.
+/// (every caller resolves through it), which checked the config component against
+/// the opened selected root. `path` is that root joined with the component, so it
+/// is read as is: a second containment check against `dir` is impossible for an
+/// absolute or `..`-relative root (it would reject every such root).
+fn readConfigFile(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ConfigRead {
+    const bytes = dir.readFileAlloc(io, path, gpa, .limited(config_size_limit + 1)) catch |err| return switch (err) {
+        error.FileNotFound => .missing,
+        error.StreamTooLong => .{ .unreadable = "file is larger than the 1 MiB config limit" },
+        error.IsDir => .{ .unreadable = "path is a directory, not a file" },
+        else => .{ .unreadable = @errorName(err) },
+    };
+    if (bytes.len > config_size_limit) return .{ .unreadable = "file is larger than the 1 MiB config limit" };
+    return .{ .bytes = bytes };
+}
+
+fn printConfigUnreadable(stderr: *std.Io.Writer, path: []const u8, why: []const u8) !void {
+    try stderr.print("error[{s}]: could not read config {s}: {s}\n", .{ zentinel.config.Code.io_failed.token(), path, why });
+}
+
+/// Read the resolved config bytes, or null on any read failure. Same
+/// precondition as `readConfigFile`; kept for callers that treat every failure
+/// as "no config".
 fn readResolvedConfig(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ?[]const u8 {
-    if (std.Io.Dir.path.isAbsolute(path)) return dir.readFileAlloc(io, path, gpa, read_limit) catch null;
-    if (zentinel.config.pathEscapesRoot(io, dir, path)) return null;
-    return dir.readFileAlloc(io, path, gpa, read_limit) catch null;
+    return switch (readConfigFile(gpa, io, dir, path)) {
+        .bytes => |bytes| bytes,
+        .missing, .unreadable => null,
+    };
+}
+
+/// A project config resolved, read and validated for a command.
+const LoadedConfig = struct {
+    /// Display path: the selected root joined with the config path.
+    path: []const u8,
+    bytes: []const u8,
+    cfg: zentinel.config.Config,
+};
+
+/// Resolve, read and validate the project config for `run` / `list-mutants`.
+/// Prints the diagnostic and returns null (the caller exits 2) on any failure.
+/// Every config diagnostic goes through `config.formatDiagnostic`, so it names
+/// the config path, the key and the line whichever command reports it.
+fn loadProjectConfig(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globals: zentinel.Globals, stderr: *std.Io.Writer) !?LoadedConfig {
+    const path = (try configPathOrReject(gpa, io, dir, globals, stderr)) orelse return null;
+    const bytes = switch (readConfigFile(gpa, io, dir, path)) {
+        .bytes => |bytes| bytes,
+        .missing => {
+            try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{path});
+            return null;
+        },
+        .unreadable => |why| {
+            try printConfigUnreadable(stderr, path, why);
+            return null;
+        },
+    };
+    var diag: zentinel.config.Diagnostic = .{};
+    const cfg = zentinel.config.load(gpa, bytes, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), try zentinel.config.formatDiagnostic(gpa, path, diag) });
+            return null;
+        },
+    };
+    return .{ .path = path, .bytes = bytes, .cfg = cfg };
 }
 
 /// Run `zig version` and classify the result. Any failure to obtain a version
@@ -399,7 +555,13 @@ const workspaces_parent = ".zig-cache/zentinel/workspaces";
 /// an unreadable entry, or a failed delete must never affect the run -- a stale
 /// dir that survives is reclaimed on a later run. Only `run_*`-prefixed children
 /// are removed, so unrelated entries under the namespace are left intact.
+///
+/// Deleting is all the sweep does, so it never follows a symlink: when any
+/// component of the workspace parent is a symlink (a `.zig-cache` linked to a
+/// shared cache outside the project), nothing is swept -- the `run_*` entries
+/// there belong to whatever the link points at, not to this project.
 fn sweepStaleRunWorkspaces(io: std.Io, root_dir: std.Io.Dir, current_run_id: []const u8) void {
+    if (zentinel.config.pathEscapesRoot(io, root_dir, workspaces_parent)) return;
     var parent = root_dir.openDir(io, workspaces_parent, .{ .iterate = true }) catch return;
     defer parent.close(io);
     var it = parent.iterate();
@@ -619,6 +781,10 @@ const EffectiveProjectRoot = struct {
     }
 };
 
+/// Open the effective project root: the selected root (`--root`, default the
+/// current directory) joined with the config's `project.root`
+/// (docs/CONFIG_SPEC.md). Prints a coded diagnostic and returns null when either
+/// directory cannot be opened or `project.root` leaves the selected root.
 fn openEffectiveProjectRoot(
     io: std.Io,
     dir: std.Io.Dir,
@@ -626,15 +792,17 @@ fn openEffectiveProjectRoot(
     project_root: []const u8,
     stderr: *std.Io.Writer,
 ) !?EffectiveProjectRoot {
-    var selected = try dir.openDir(io, selected_root, .{ .iterate = true });
+    var selected = (try openSelectedRoot(io, dir, selected_root, stderr)) orelse return null;
     errdefer selected.close(io);
     if (std.mem.eql(u8, project_root, ".")) return .{ .selected = selected };
     if (zentinel.config.pathEscapesRoot(io, selected, project_root)) {
         try stderr.writeAll("error[ZNTL_CONFIG_INVALID_VALUE]: project.root must stay within the selected root\n");
+        selected.close(io);
         return null;
     }
     const nested = selected.openDir(io, project_root, .{ .iterate = true }) catch |err| {
         try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: could not open project.root {s}: {s}\n", .{ project_root, @errorName(err) });
+        selected.close(io);
         return null;
     };
     return .{ .selected = selected, .nested = nested };
@@ -653,11 +821,18 @@ const SiblingFsProbe = struct {
     }
 };
 
-/// `zentinel check`'s workspace-sibling probe: returns an exit code (after
-/// printing the diagnostic) when a configured `project.workspace_siblings` entry
-/// is missing beside the effective project root, else null. Runs only after the
-/// config passed every other check, so an unparsable config never reaches it.
-fn checkWorkspaceSiblings(
+/// The filesystem half of `zentinel check`: returns an exit code (after printing
+/// the diagnostic) when the config names something that is not usable on disk,
+/// else null. Runs only after the config passed every pure check, so an
+/// unparsable config never reaches it. Covers what `run` would otherwise refuse
+/// only later -- some of it after executing every mutant:
+///
+/// - `project.root` must open and stay inside the selected root;
+/// - `report.output_dir` must not be reached through a symlink (the report
+///   write refuses such a path, after the whole run). `cache.directory` is not
+///   checked here: `run` degrades to no result cache with a note instead;
+/// - every `project.workspace_siblings` entry must exist beside the root.
+fn checkProjectFilesystem(
     gpa: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
@@ -668,9 +843,13 @@ fn checkWorkspaceSiblings(
     const bytes = config_source orelse return null;
     var diag: zentinel.config.Diagnostic = .{};
     const cfg = zentinel.config.load(gpa, bytes, &diag) catch return null;
-    if (cfg.workspace_siblings.len == 0) return null;
     var roots = (try openEffectiveProjectRoot(io, dir, selected_root, cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
+    if (zentinel.config.pathEscapesRoot(io, roots.dir(), cfg.report_output_dir)) {
+        try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: report.output_dir must stay within the project root (a path component is a symlink): {s}\n", .{cfg.report_output_dir});
+        return 2;
+    }
+    if (cfg.workspace_siblings.len == 0) return null;
     var fs_probe: SiblingFsProbe = .{ .io = io, .root_dir = roots.dir() };
     const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &fs_probe, .existsFn = SiblingFsProbe.exists };
     if (try zentinel.check_command.missingSibling(gpa, cfg, probe)) |failure| {
@@ -707,7 +886,7 @@ fn doctestConfigOrDefault(
     return zentinel.config.load(arena, bytes, &diag) catch |err| switch (err) {
         error.Invalid => {
             if (globals.config_explicit) {
-                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
+                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), try zentinel.config.formatDiagnostic(arena, resolved, diag) });
                 return null;
             }
             return try defaultLoadedConfig(arena);
@@ -745,30 +924,27 @@ const ProgressSink = struct {
 };
 
 /// Split a comma-separated `--scope-files` value into trimmed, non-empty
-/// project-relative paths.
+/// project-relative paths in the canonical form discovery emits (`./src/a.zig`
+/// and `src//a.zig` both name `src/a.zig`), so an entry is never dropped for
+/// its spelling alone.
 fn splitScopeCsv(gpa: std.mem.Allocator, csv: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, csv, ',');
     while (it.next()) |raw| {
         const p = std.mem.trim(u8, raw, " \t\r\n");
         if (p.len == 0) continue;
-        try list.append(gpa, p);
+        try list.append(gpa, try zentinel.project_model.canonicalRelativePath(gpa, p));
     }
     return list.toOwnedSlice(gpa);
 }
 
-/// Changed project-relative files per git, newline-split. `base` is the comparison
-/// point: "HEAD" for tracked working-tree+index changes (`--changed-only`) or an
-/// explicit ref (`--diff <ref>`). `--relative` makes git emit paths relative to the
-/// project root so they match discovered source paths. Untracked new files are not
-/// reported by `git diff`; `--scope-files` covers that case.
-fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, base: []const u8) ![]const []const u8 {
+/// Run one git query in the project root and return its stdout. Every git
+/// invocation of the diff scope goes through here, so the handling of the
+/// process result lives in exactly one place: any failure to get a complete
+/// listing is an error, never a shorter listing.
+fn gitOutput(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, argv: []const []const u8) ![]const u8 {
     const result = exec.run(gpa, io, .{
-        // `--end-of-options` immediately before `base` stops git from
-        // interpreting a ref that begins with `-` as an option. A trailing `--`
-        // would NOT help: it only separates pathspecs that follow it, not the
-        // revision argument before it.
-        .argv = &.{ "git", "diff", "--name-only", "--relative", "--end-of-options", base },
+        .argv = argv,
         .cwd = .{ .dir = root_dir },
         .stdout_limit = run_output_limit,
         .stderr_limit = run_output_limit,
@@ -778,13 +954,30 @@ fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, bas
         .exited => |code| if (code != 0) return error.GitFailed,
         else => return error.GitFailed,
     }
+    return result.stdout;
+}
+
+/// Changed project-relative files per git. `base` is the comparison point:
+/// "HEAD" for working-tree+index changes (`--changed-only`) or an explicit ref
+/// (`--diff <ref>`). `--relative` makes git emit paths relative to the project
+/// root so they match discovered source paths.
+///
+/// Paths are read NUL-separated (`-z`) with `core.quotePath=false`: the default
+/// newline listing C-quotes any path holding a non-ASCII byte, a quote or a
+/// control character (`"src/caf\303\251.zig"`), which then matches no
+/// discovered file and silently drops it from the scope. Untracked files that
+/// are not ignored are part of the working tree's changes too, but `git diff`
+/// never lists them, so they are added from `git ls-files --others`.
+fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, base: []const u8) ![]const []const u8 {
+    // `--end-of-options` immediately before `base` stops git from interpreting
+    // a ref that begins with `-` as an option. A trailing `--` would NOT help:
+    // it only separates pathspecs that follow it, not the revision argument
+    // before it.
+    const tracked = try gitOutput(gpa, io, root_dir, &.{ "git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--relative", "--end-of-options", base });
+    const untracked = try gitOutput(gpa, io, root_dir, &.{ "git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z" });
     var list: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, result.stdout, '\n');
-    while (it.next()) |raw| {
-        const p = std.mem.trim(u8, raw, " \t\r\n");
-        if (p.len == 0) continue;
-        try list.append(gpa, try gpa.dupe(u8, p));
-    }
+    try list.appendSlice(gpa, try zentinel.project_model.splitNulPaths(gpa, tracked));
+    try list.appendSlice(gpa, try zentinel.project_model.splitNulPaths(gpa, untracked));
     return list.toOwnedSlice(gpa);
 }
 
@@ -817,7 +1010,17 @@ fn resolveScopeFiles(
 ) !?u8 {
     var scope: []const []const u8 = undefined;
     if (opts.scope_files_csv) |csv| {
-        scope = try intersectScope(gpa, try splitScopeCsv(gpa, csv), files);
+        const requested = try splitScopeCsv(gpa, csv);
+        scope = try intersectScope(gpa, requested, files);
+        // An explicit entry that names no eligible source file is most often a
+        // typo; say so instead of silently running a narrower scope.
+        for (requested) |entry| {
+            var found = false;
+            for (scope) |kept| {
+                if (std.mem.eql(u8, kept, entry)) found = true;
+            }
+            if (!found) try stderr.print("note: --scope-files entry matches no eligible source file: {s}\n", .{entry});
+        }
     } else if (opts.changed_only or opts.diff_base != null) {
         const base = opts.diff_base orelse "HEAD";
         const changed = gitChangedFiles(gpa, io, root_dir, base) catch |err| {
@@ -843,6 +1046,29 @@ fn resolveScopeFiles(
     return null;
 }
 
+/// Discover the eligible source files of the project, or print a coded
+/// diagnostic and return null (the caller exits 2) when a directory that may
+/// hold eligible files cannot be read. Directories the config excludes, or that
+/// no include pattern reaches, are never opened, so an unreadable tree outside
+/// the source set does not fail the command.
+fn discoverSources(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    cfg: zentinel.config.Config,
+    stderr: *std.Io.Writer,
+) !?[][]const u8 {
+    var failure: zentinel.project_model.WalkFailure = .{};
+    return zentinel.project_model.discoverDetailed(gpa, io, root_dir, cfg.include, cfg.exclude, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WalkFailed => {
+            const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else failure.path;
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read directory {s}: {s}\n", .{ where, @errorName(failure.cause) });
+            return null;
+        },
+    };
+}
+
 /// `zentinel run`: load config, validate Zig, discover eligible source files
 /// from config globs, run the deterministic Phase 1 flow over real executors,
 /// then write the JSON report and a concise survivor-focused summary.
@@ -860,8 +1086,9 @@ fn runRun(
             error.MissingValue => "missing option value",
             error.UnknownOption => "unknown run option",
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
+            error.PreviewOperator => "--operator names a preview operator that is not emitted yet; see docs/MUTATOR_SPEC.md for the stable operators",
             error.ConflictingOptions => "--verbose/--quiet are mutually exclusive, and --changed-only/--diff/--scope-files are mutually exclusive diff-scope inputs",
-            error.DuplicateOption => "a value-taking option was given more than once; specify each of --operator/--mutant/--report/--output/--jobs/--mode/--diff/--scope-files at most once",
+            error.DuplicateOption => "a value-taking option was given more than once; specify each of --config/--root/--operator/--mutant/--report/--output/--jobs/--mode/--diff/--scope-files at most once",
             error.InvalidReportFormat => "--report must be text, json, jsonl, or junit",
             error.InvalidJobs => "--jobs must be a positive integer",
             error.InvalidMode => "--mode must be Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall",
@@ -871,32 +1098,37 @@ fn runRun(
         return 2;
     };
 
-    const cfg_path = (try configPathOrReject(gpa, io, dir, inv.globals, stderr)) orelse return 2;
-    const cfg_bytes = readResolvedConfig(gpa, io, dir, cfg_path) orelse {
-        try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{cfg_path});
-        return 2;
-    };
-    var diag: zentinel.config.Diagnostic = .{};
-    const cfg = zentinel.config.load(gpa, cfg_bytes, &diag) catch {
-        try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
-        return 2;
+    // `--config`/`--root` may follow the subcommand (docs/CLI_SPEC.md); giving one
+    // on both sides of `run` is a duplicate.
+    const globals = switch (zentinel.mergeLocalGlobals(inv.globals, options.local_config, options.local_root)) {
+        .globals => |g| g,
+        .usage_error => |usage| {
+            try printUsageError(stderr, usage);
+            return 2;
+        },
     };
 
-    var selected_root_dir = try dir.openDir(io, inv.globals.root, .{ .iterate = true });
-    defer selected_root_dir.close(io);
-    var effective_root_dir: ?std.Io.Dir = null;
-    defer if (effective_root_dir) |*d| d.close(io);
-    if (!std.mem.eql(u8, cfg.project_root, ".")) {
-        if (zentinel.config.pathEscapesRoot(io, selected_root_dir, cfg.project_root)) {
-            try stderr.writeAll("error[ZNTL_CONFIG_INVALID_VALUE]: project.root must stay within the selected root\n");
+    const loaded = (try loadProjectConfig(gpa, io, dir, globals, stderr)) orelse return 2;
+    const cfg = loaded.cfg;
+    const cfg_bytes = loaded.bytes;
+
+    // A known operator the config does not enable can match no candidate; that
+    // is a mistake in the invocation, not a clean run with 0 mutants.
+    if (options.operator_filter) |operator| {
+        if (!zentinel.config.operatorEnabled(cfg, operator)) {
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --operator {s} is not enabled in [mutators] enabled ({s})\n", .{ operator, loaded.path });
             return 2;
         }
-        effective_root_dir = selected_root_dir.openDir(io, cfg.project_root, .{ .iterate = true }) catch |err| {
-            try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: could not open project.root {s}: {s}\n", .{ cfg.project_root, @errorName(err) });
-            return 2;
-        };
     }
-    const root_dir = effective_root_dir orelse selected_root_dir;
+    // `backend.default` selects the listing backend only; say so rather than
+    // let a configured `zir` look like it shaped the run.
+    if (!std.mem.eql(u8, cfg.backend_default, "ast")) {
+        try stderr.print("note: backend.default = \"{s}\" applies to list-mutants only; run always uses the stable AST backend\n", .{cfg.backend_default});
+    }
+
+    var roots = (try openEffectiveProjectRoot(io, dir, globals.root, cfg.project_root, stderr)) orelse return 2;
+    defer roots.close(io);
+    const root_dir = roots.dir();
 
     // Discover Zig exactly as the baseline will run it (cwd = the effective
     // project root, minimal command environment), so the version validated and
@@ -909,7 +1141,7 @@ fn runRun(
     }
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
-    const discovered = try zentinel.project_model.discover(gpa, io, root_dir, cfg.include, cfg.exclude);
+    const discovered = (try discoverSources(gpa, io, root_dir, cfg, stderr)) orelse return 2;
     var files: std.ArrayList(zentinel.run_command.FileSource) = .empty;
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
@@ -1095,6 +1327,9 @@ fn runRun(
         try stderr.print("error: could not write report to {s}: {s}\n", .{ out_path, @errorName(err) });
         return 2;
     };
+    // `report.formats`: every listed format is emitted as an artifact in
+    // `report.output_dir` (docs/CONFIG_SPEC.md, Report Section).
+    if (try writeFormatArtifacts(gpa, io, root_dir, cfg, outcome.report, options.fail_on_survivors, stderr)) |code| return code;
 
     // Emit deterministic cache metadata alongside the report (best-effort). The
     // cache write shares the symlink containment guard; an escape is skipped
@@ -1131,6 +1366,45 @@ fn runRun(
     return outcome.exit_code;
 }
 
+/// Emit the `report.formats` artifacts: for each listed format one file in
+/// `report.output_dir` (`report.txt`, `report.jsonl`, `report.junit.xml`). The
+/// canonical `report.json` is written by the caller whether or not `json` is
+/// listed, because `--input-report` consumers and `--output` depend on it.
+/// These files are independent of `--report`, which selects only the stdout
+/// rendering. Each path gets the same symlink-containment guard as the JSON
+/// report. Returns the exit code to stop with after printing a diagnostic, or
+/// null when every artifact was written.
+fn writeFormatArtifacts(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    cfg: zentinel.config.Config,
+    rep: zentinel.report.Report,
+    fail_on_survivors: bool,
+    stderr: *std.Io.Writer,
+) !?u8 {
+    for (cfg.report_formats) |format| {
+        const kind = zentinel.config.reportArtifact(format) orelse continue;
+        const rendered: []const u8 = switch (kind) {
+            .json => continue, // the canonical report, written by the caller
+            .text => try zentinel.report_text.render(gpa, rep, .normal),
+            .jsonl => try zentinel.report_jsonl.render(gpa, rep),
+            .junit => try zentinel.report_junit.render(gpa, rep, fail_on_survivors),
+        };
+        const path = try gpa.print("{s}/{s}", .{ cfg.report_output_dir, kind.fileName() });
+        if (zentinel.config.pathEscapesRoot(io, root_dir, path)) {
+            try stderr.print("error: report artifact must stay within the project root: {s}\n", .{path});
+            return 2;
+        }
+        root_dir.createDirPath(io, cfg.report_output_dir) catch {};
+        root_dir.writeFile(io, .{ .sub_path = path, .data = rendered }) catch |err| {
+            try stderr.print("error: could not write report artifact {s}: {s}\n", .{ path, @errorName(err) });
+            return 2;
+        };
+    }
+    return null;
+}
+
 // --- `zentinel list-mutants` (Phase 1) -------------------------------------
 
 /// `zentinel list-mutants`: load config, discover eligible files from config
@@ -1146,61 +1420,52 @@ fn runListMutants(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    // Extract the experimental `--backend <ast|zir>` opt-in here in the
-    // adapter: the frozen list-mutants parser owns only
-    // `--operator`/`--format` and stays unchanged. Default is the stable AST.
-    // (AIR was retired: AIR-level mutation mapping is infeasible without SEMA.)
-    var backend: []const u8 = "ast";
-    var filtered: std.ArrayList([]const u8) = .empty;
-    {
-        var i: usize = 0;
-        while (i < inv.args.len) : (i += 1) {
-            const a = inv.args[i];
-            if (std.mem.eql(u8, a, "--backend")) {
-                i += 1;
-                if (i >= inv.args.len) {
-                    try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --backend requires a value\n");
-                    return 2;
-                }
-                backend = inv.args[i];
-                if (!std.mem.eql(u8, backend, "ast") and !std.mem.eql(u8, backend, "zir")) {
-                    try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --backend must be 'ast' or 'zir'\n");
-                    return 2;
-                }
-            } else {
-                try filtered.append(gpa, a);
-            }
-        }
-    }
-
-    const options = zentinel.list_mutants_command.parseArgs(filtered.items) catch |err| {
+    const options = zentinel.list_mutants_command.parseArgs(inv.args) catch |err| {
         const detail = switch (err) {
             error.MissingValue => "missing option value",
             error.UnknownOption => "unknown list-mutants option",
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
-            error.DuplicateOption => "a value-taking option was given more than once; specify each of --operator/--format at most once",
+            error.PreviewOperator => "--operator names a preview operator that is not emitted yet; see docs/MUTATOR_SPEC.md for the stable operators",
+            error.DuplicateOption => "a value-taking option was given more than once; specify each of --config/--root/--operator/--format/--backend at most once",
             error.InvalidFormat => "--format must be 'text' or 'json'",
+            error.InvalidBackend => "--backend must be 'ast' or 'zir'",
         };
         try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}\n", .{detail});
         return 2;
     };
 
-    const cfg_path = (try configPathOrReject(gpa, io, dir, inv.globals, stderr)) orelse return 2;
-    const cfg_bytes = readResolvedConfig(gpa, io, dir, cfg_path) orelse {
-        try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{cfg_path});
-        return 2;
-    };
-    var diag: zentinel.config.Diagnostic = .{};
-    const cfg = zentinel.config.load(gpa, cfg_bytes, &diag) catch {
-        try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
-        return 2;
+    // `--config`/`--root` may follow the subcommand (docs/CLI_SPEC.md); giving one
+    // on both sides of `list-mutants` is a duplicate.
+    const globals = switch (zentinel.mergeLocalGlobals(inv.globals, options.local_config, options.local_root)) {
+        .globals => |g| g,
+        .usage_error => |usage| {
+            try printUsageError(stderr, usage);
+            return 2;
+        },
     };
 
-    var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
+    const loaded = (try loadProjectConfig(gpa, io, dir, globals, stderr)) orelse return 2;
+    const cfg = loaded.cfg;
+
+    // A known operator the config does not enable can match no candidate; that
+    // is a mistake in the invocation, not a clean listing of 0 mutants.
+    if (options.operator_filter) |operator| {
+        if (!zentinel.config.operatorEnabled(cfg, operator)) {
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --operator {s} is not enabled in [mutators] enabled ({s})\n", .{ operator, loaded.path });
+            return 2;
+        }
+    }
+
+    // `--backend` wins; without it the configured `backend.default` selects the
+    // listing backend (config validation already required `backend.experimental`
+    // to list a non-stable default).
+    const use_zir = if (options.backend) |selected| selected == .zir else std.mem.eql(u8, cfg.backend_default, "zir");
+
+    var roots = (try openEffectiveProjectRoot(io, dir, globals.root, cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
     const root_dir = roots.dir();
 
-    const discovered = try zentinel.project_model.discover(gpa, io, root_dir, cfg.include, cfg.exclude);
+    const discovered = (try discoverSources(gpa, io, root_dir, cfg, stderr)) orelse return 2;
     var files: std.ArrayList(zentinel.list_mutants_command.FileSource) = .empty;
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
@@ -1230,16 +1495,22 @@ fn runListMutants(
         error.OutOfMemory => return err,
     };
 
-    // Experimental backend opt-in (zir). The stable AST default is
-    // unchanged; experimental backends are gated by config and emit out-of-report
-    // diagnostics for operators with no exact source mapping.
-    if (std.mem.eql(u8, backend, "zir")) {
+    // Experimental backend (zir). The stable AST default is unchanged; the ZIR
+    // listing is opt-in and emits out-of-report diagnostics for operators with
+    // no exact source mapping.
+    if (use_zir) {
         // Real ZIR lowering: each source file is lowered to ZIR and its
-        // comparison mutation sites recognized from the cmp_* instructions; other
+        // binary-operator mutation sites recognized from the instructions; other
         // operators become out-of-report diagnostics. The stable AST default and the
-        // `run` path are unaffected.
+        // `run` path are unaffected. This is the one listing path that consults
+        // the external `zig`: the source mapping is coupled to the pinned
+        // toolchain, so it declines on any other (docs/ZIR_BACKEND.md).
+        const backend = "zir";
         const zig_disc = discoverZig(gpa, io, root_dir, parent_env);
-        const listing = zentinel.zir_backend.listFromTrees(gpa, cfg, zig_disc, files.items, candidates, backend) catch |err| switch (err) {
+        const listing = zentinel.zir_backend.listFromTreesWith(gpa, cfg, zig_disc, files.items, candidates, backend, .{
+            .cli_opt_in = options.backend != null,
+            .operator_filter = options.operator_filter,
+        }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.ExperimentalBackendNotEnabled => {
                 try stderr.print("error[ZNTL_CONFIG_EXPERIMENTAL_BACKEND]: backend '{s}' requires explicit opt-in via [backend] experimental\n", .{backend});
@@ -1250,17 +1521,20 @@ fn runListMutants(
                 return 2;
             },
             error.BackendParseError => {
-                try stderr.writeAll("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse one or more source files\n");
+                if (try zentinel.run_command.firstBackendParseError(gpa, files.items)) |path| {
+                    try stderr.print("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse source file {s}\n", .{path});
+                } else {
+                    try stderr.writeAll("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse one or more source files\n");
+                }
                 return 2;
             },
             error.UnsupportedZigVersion => {
                 // The ZIR path's src_node decoding is version-coupled (zir_backend.backend_version); a
                 // different toolchain would silently mis-resolve, so it declines.
-                const detected: []const u8 = switch (zig_disc) {
-                    .version => |v| v,
-                    .not_found => "not found",
-                };
-                try stderr.print("error[{s}]: --backend zir requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, detected });
+                switch (zig_disc) {
+                    .version => |detected| try stderr.print("error[{s}]: the zir backend requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, detected }),
+                    .not_found => try stderr.print("error[{s}]: the zir backend requires Zig {s} on PATH to confirm the toolchain its source mapping is coupled to; none was found (the stable ast backend needs no zig)\n", .{ zentinel.zig_version.Code.not_found.token(), zentinel.zig_version.supported_version }),
+                }
                 return 2;
             },
         };
@@ -1479,7 +1753,7 @@ fn aiSettings(
     const cfg = zentinel.config.load(arena, bytes, &diag) catch |err| switch (err) {
         error.Invalid => {
             if (globals.config_explicit) {
-                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
+                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), try zentinel.config.formatDiagnostic(arena, resolved, diag) });
                 return null;
             }
             return .{ .settings = settings, .project_root = "." };
@@ -1490,7 +1764,9 @@ fn aiSettings(
     settings.config_mode = zentinel.ai.provider.modeFromName(cfg.ai_provider) orelse .disabled;
     settings.remote_allowed = cfg.ai_remote_allowed;
     settings.redact_patterns = cfg.ai_redact_patterns;
-    settings.project_name = cfg.project_name;
+    // `project.name` defaults to the project root directory's name
+    // (docs/CONFIG_SPEC.md); only the adapter can see that directory.
+    settings.project_name = zentinel.config.effectiveProjectName(cfg, projectRootBasename(arena, io, dir, globals.root, cfg.project_root));
     // ai.source_context_lines is validated >= 0; clamp to u32 for the context
     // window so a huge configured value cannot overflow the cast.
     settings.source_context_lines = @intCast(@min(cfg.ai_source_context_lines, @as(i64, std.math.maxInt(u32))));
