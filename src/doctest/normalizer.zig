@@ -2,9 +2,9 @@
 //
 // Pure, idempotent normalization of volatile doctest output before snapshot
 // matching (docs/DOCTEST_ARCHITECTURE.md "Snapshot Strategy"). It rewrites
-// absolute project paths, OS temp directories, generated workspace hashes,
-// run ids, ISO timestamps, durations, ANSI color, and line endings to stable
-// placeholders, and strips trailing whitespace per line while preserving line
+// absolute project paths, OS temp directories, generated workspace paths,
+// run ids (`<run-id>`), ISO timestamps, durations, ANSI color, and line endings
+// to stable placeholders, and strips trailing whitespace per line while preserving line
 // order. Re-normalizing already-normalized text is a no-op.
 const std = @import("std");
 
@@ -91,7 +91,22 @@ fn isPathChar(c: u8) bool {
     };
 }
 
+/// True when `s[i]` starts a path rather than continuing one. A temp-directory
+/// prefix only counts at the START of an absolute path: `src/tmp/a.zig`,
+/// `<project>/tmp/a.zig` and `./tmp/a.zig` name project directories that merely
+/// contain a `tmp` component.
+fn atPathStart(s: []const u8, i: usize) bool {
+    if (i == 0) return true;
+    const prev = s[i - 1];
+    if (isAlnum(prev)) return false;
+    return switch (prev) {
+        '/', '.', '_', '-', '~', '>' => false,
+        else => true,
+    };
+}
+
 fn matchTempDir(s: []const u8, i: usize) ?Match {
+    if (s[i] != '/' or !atPathStart(s, i)) return null;
     const prefixes = [_][]const u8{ "/private/var/folders/", "/var/folders/", "/tmp/" };
     for (prefixes) |p| {
         if (std.mem.startsWith(u8, s[i..], p)) {
@@ -103,28 +118,78 @@ fn matchTempDir(s: []const u8, i: usize) ?Match {
     return null;
 }
 
-fn isBase32(c: u8) bool {
+fn isAlnum(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
 }
 
+fn isLowerHex(c: u8) bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+}
+
+fn isIdentChar(c: u8) bool {
+    return isAlnum(c) or c == '_';
+}
+
+/// A generated doctest workspace path. Workspaces live at
+/// `.zig-cache/zentinel/doctest/<run_id>/<name>`; the whole run-and-name tail
+/// is volatile and collapses to one `<workspace>` placeholder. A path with no
+/// run-id component (`.../doctest/<name>`) collapses the same way.
 fn matchWorkspace(s: []const u8, i: usize) ?Match {
     const prefix = ".zig-cache/zentinel/doctest/";
     if (!std.mem.startsWith(u8, s[i..], prefix)) return null;
-    var j = i + prefix.len;
-    const start = j;
-    while (j < s.len and isBase32(s[j])) j += 1;
+    const start = i + prefix.len;
+    var j = start;
+    while (j < s.len and isIdentChar(s[j])) j += 1;
     if (j == start) return null;
+    if (std.mem.startsWith(u8, s[start..j], doctest_run_prefix) and j + 1 < s.len and s[j] == '/' and isAlnum(s[j + 1])) {
+        j += 1;
+        while (j < s.len and isAlnum(s[j])) j += 1;
+    }
     return .{ .len = j - i, .repl = ".zig-cache/zentinel/doctest/<workspace>" };
 }
 
+const doctest_run_prefix = "doctest_run_";
+const mutation_run_prefix = "run_";
+const nonce_len = 16;
+
+/// Length of a `_<16 lowercase hex>` nonce suffix at `s[j..]` that ends at an
+/// identifier boundary, or 0.
+fn nonceSuffix(s: []const u8, j: usize) usize {
+    if (j + 1 + nonce_len > s.len or s[j] != '_') return 0;
+    for (s[j + 1 .. j + 1 + nonce_len]) |c| {
+        if (!isLowerHex(c)) return 0;
+    }
+    const end = j + 1 + nonce_len;
+    if (end < s.len and isIdentChar(s[end])) return 0;
+    return 1 + nonce_len;
+}
+
+/// Run ids are `<prefix>_<hex ms timestamp>_<16 hex nonce>` (root.zig
+/// `runIdWithNonce`): `doctest_run_...` for a doctest run, `run_...` for a
+/// mutation run. The whole id, nonce included, becomes `<run-id>`. A
+/// `doctest_run_` id is also accepted without a nonce (the form older reports
+/// and the spec examples use). The bare `run_` prefix is only an id in the full
+/// timestamp-plus-nonce shape, so identifiers such as `run_tests` are untouched.
 fn matchRunId(s: []const u8, i: usize) ?Match {
-    const prefix = "doctest_run_";
-    if (!std.mem.startsWith(u8, s[i..], prefix)) return null;
-    var j = i + prefix.len;
-    const start = j;
-    while (j < s.len and isBase32(s[j])) j += 1;
-    if (j == start) return null;
-    return .{ .len = j - i, .repl = "doctest_run_<id>" };
+    if (i > 0 and isIdentChar(s[i - 1])) return null;
+    if (std.mem.startsWith(u8, s[i..], doctest_run_prefix)) {
+        const start = i + doctest_run_prefix.len;
+        var j = start;
+        while (j < s.len and isAlnum(s[j])) j += 1;
+        if (j == start) return null;
+        j += nonceSuffix(s, j);
+        return .{ .len = j - i, .repl = "<run-id>" };
+    }
+    if (std.mem.startsWith(u8, s[i..], mutation_run_prefix)) {
+        const start = i + mutation_run_prefix.len;
+        var j = start;
+        while (j < s.len and isLowerHex(s[j])) j += 1;
+        if (j == start) return null;
+        const nonce = nonceSuffix(s, j);
+        if (nonce == 0) return null;
+        return .{ .len = j + nonce - i, .repl = "<run-id>" };
+    }
+    return null;
 }
 
 fn isDigit(c: u8) bool {
@@ -159,7 +224,7 @@ fn matchTimestamp(s: []const u8, i: usize) ?Match {
 fn matchDuration(s: []const u8, i: usize) ?Match {
     // A number (optionally fractional) immediately followed by a time unit, at a
     // non-alphanumeric left boundary and a non-letter right boundary.
-    if (i > 0 and (isBase32(s[i - 1]) or s[i - 1] == '_')) return null;
+    if (i > 0 and isIdentChar(s[i - 1])) return null;
     if (!isDigit(s[i])) return null;
     var j = i;
     while (j < s.len and isDigit(s[j])) j += 1;

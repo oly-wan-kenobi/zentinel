@@ -246,9 +246,9 @@ Snapshot match modes:
 | --- | --- |
 | exact | normalized output must match exactly |
 | contains | normalized output must contain expected lines in order |
-| regex | normalized text output must match the documented regular expression |
+| regex | normalized text output must match the documented regular expression (syntax and anchoring: DOCTEST_BLOCK_FORMATS.md `text output`) |
 | json | normalized JSON semantic comparison |
-| json_subset | normalized JSON must contain the expected object or array subset |
+| json_subset | the expected object may omit keys of the actual object; an expected array must match the leading elements of the actual array |
 | json_unordered | normalized JSON arrays or object entries may match without source-order significance where the block format permits it |
 | diagnostic | compiler diagnostic comparison with normalized paths/lines |
 

@@ -170,8 +170,8 @@ Execution:
 Matching:
 
 - exact semantic JSON by default
-- `subset` allows expected object to be a subset
-- arrays remain order-sensitive unless tagged `unordered`
+- `subset` allows an expected object to omit keys the actual object has
+- arrays remain order-sensitive unless tagged `unordered`; under `subset` an expected array must match the leading elements of the actual array, which may have more
 
 Normalization:
 
@@ -200,6 +200,15 @@ Matching modes:
 | `regex` | expected content is a regular expression |
 
 Default is exact.
+
+Regex rules:
+
+- the pattern is the block content without its final newline; a multi-line block is one pattern whose lines are joined by `\n`
+- the pattern is searched anywhere in the normalized output unless anchored
+- `^` at the start of the pattern anchors at the start of the output; `$` at the end of the pattern anchors at the end of the output, where the output's trailing newlines do not count. Neither is a per-line anchor.
+- supported syntax: literals, `.` (any byte but newline), `\d`, `\w`, `\s`, `\` before any other byte for a literal, classes `[a-z]` and `[^a-z]`, and the quantifiers `*`, `+`, `?` on a single atom. There are no groups or alternation.
+- a pattern with more than 256 quantifiers, or one that exhausts the matcher's step budget, does not match
+- an empty pattern matches only empty output
 
 Normalization:
 
@@ -333,7 +342,8 @@ All doctest matching applies:
 
 - forward slash `/` is the canonical path separator in normalized output; backslash path separators are NOT converted (content such as regex escapes may legitimately contain backslashes, and the temp-directory matchers are Unix-only)
 - project root replaced with `<project>`
-- temporary directories replaced with `<tmp>`
+- temporary directories replaced with `<tmp>`: an absolute path that starts with `/tmp/`, `/var/folders/` or `/private/var/folders/`. A relative or project path that merely contains a `tmp` component (`src/tmp/a.zig`, `<project>/tmp/a.zig`) is left alone.
 - duration values replaced with `<duration>`
-- run IDs replaced with `<run-id>`
+- run IDs replaced with `<run-id>`: a whole `doctest_run_...` id, and a mutation run id of the form `run_<hex>_<16 hex>`
+- generated doctest workspace paths replaced with `.zig-cache/zentinel/doctest/<workspace>`
 - ANSI color escape sequences are always stripped
