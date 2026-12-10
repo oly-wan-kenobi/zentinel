@@ -16,7 +16,8 @@ const exp_diag_snapshot = @embedFile("fixtures/doctest/config/experimental.diagn
 
 // Config doctests never spawn a process or materialize a workspace.
 const NoExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         _ = argv;
         return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "", .stderr = "" };

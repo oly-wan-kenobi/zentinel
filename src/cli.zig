@@ -1296,16 +1296,32 @@ const DoctestCtx = struct {
     root_dir: std.Io.Dir,
     timeout: std.Io.Timeout,
     env: *const std.process.Environ.Map,
+    /// Absolute path of the running zentinel binary. A CLI doctest executes
+    /// THIS binary, not whatever `zentinel` resolves to on PATH, so the docs
+    /// are checked against the build under test.
+    self_exe: []const u8,
 };
 
-/// Execute a doctest CLI command (already validated to begin with `zentinel`)
-/// via direct argv, no shell. The deterministic runner owns the verdict.
-fn doctestExecFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawOutcome {
+const doctest_crashed: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
+
+/// Execute one doctest command (`zig ...`, or `zentinel ...` already validated
+/// by the runner) via direct argv, no shell, inside the case's generated
+/// workspace. The deterministic runner owns the verdict.
+fn doctestExecFn(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) zentinel.runner.RawOutcome {
     const rt: *DoctestCtx = @ptrCast(@alignCast(ctx));
+    if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, inv.cwd)) return doctest_crashed;
+    var cwd_dir = rt.root_dir.openDir(rt.io, inv.cwd, .{}) catch return doctest_crashed;
+    defer cwd_dir.close(rt.io);
+    var argv = inv.argv;
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "zentinel")) {
+        const own = rt.gpa.dupe([]const u8, argv) catch return doctest_crashed;
+        own[0] = rt.self_exe;
+        argv = own;
+    }
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
     const result = exec.run(rt.gpa, rt.io, .{
         .argv = argv,
-        .cwd = .{ .dir = rt.root_dir },
+        .cwd = .{ .dir = cwd_dir },
         .stdout_limit = run_output_limit,
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
@@ -1326,12 +1342,22 @@ const DoctestWsCtx = struct { gpa: std.mem.Allocator, io: std.Io, root_dir: std.
 
 /// Materialize a doctest workspace under the zentinel-controlled cache location.
 /// Every planned path is confined under the workspace dir, so repository sources
-/// are never written.
+/// are never written. A CLI example's workspace is a copy of the project tree
+/// (the same copy a mutant workspace gets), so the command sees the project but
+/// writes only to the copy.
 fn doctestWsFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) zentinel.doctest.workspace.MaterializeError!void {
     const w: *DoctestWsCtx = @ptrCast(@alignCast(ctx));
     if (!zentinel.doctest.workspace.isConfined(plan)) return error.WorkspaceCreateFailed;
     if (zentinel.config.pathEscapesRoot(w.io, w.root_dir, plan.dir)) return error.WorkspaceCreateFailed;
     w.root_dir.createDirPath(w.io, plan.dir) catch return error.WorkspaceCreateFailed;
+    if (plan.copy_project) {
+        var dst = w.root_dir.openDir(w.io, plan.dir, .{}) catch return error.WorkspaceCreateFailed;
+        defer dst.close(w.io);
+        zentinel.worker_pool.copyProjectTree(w.io, w.gpa, w.root_dir, dst, zentinel.worker_pool.excludedCopyPath) catch {
+            doctestWsReleaseFn(ctx, plan);
+            return error.WorkspaceCreateFailed;
+        };
+    }
     for (plan.files) |f| {
         if (zentinel.config.pathEscapesRoot(w.io, w.root_dir, f.rel_path)) return error.WorkspaceCreateFailed;
         if (std.Io.Dir.path.dirname(f.rel_path)) |parent| {
@@ -1339,6 +1365,31 @@ fn doctestWsFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) zentinel.
         }
         w.root_dir.writeFile(w.io, .{ .sub_path = f.rel_path, .data = f.contents }) catch return error.WorkspaceCreateFailed;
     }
+}
+
+/// Reclaim one case's workspace as soon as the case is done with it. The path
+/// is re-checked for symlink escape first: `deleteTree` follows a symlinked
+/// parent component, so an unguarded delete could remove files outside the
+/// project root.
+fn doctestWsReleaseFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) void {
+    const w: *DoctestWsCtx = @ptrCast(@alignCast(ctx));
+    doctestDeleteGenerated(w.io, w.root_dir, plan.dir);
+}
+
+/// Best-effort removal of a directory a doctest run generated, refusing any
+/// path that leaves the project root lexically or through a symlink.
+fn doctestDeleteGenerated(io: std.Io, root_dir: std.Io.Dir, rel: []const u8) void {
+    if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) return;
+    root_dir.deleteTree(io, rel) catch {};
+}
+
+/// Absolute path of `dir`, or "" when it cannot be resolved (output is then
+/// simply not project-root-normalized).
+fn doctestRootPath(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) []const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Resolve "." relative to the handle (see inferProjectName).
+    const len = dir.realPathFile(io, ".", &buf) catch return "";
+    return gpa.dupe(u8, buf[0..len]) catch "";
 }
 
 /// `zentinel doctest`: read the target doc, execute its normal doctests through
@@ -1704,7 +1755,15 @@ fn runDoctest(
     // A recognized named AI subcommand in the first slot dispatches BEFORE the
     // experimental `--mutate` flag scan, so `doctest suggest --mutate` runs the
     // suggest flow instead of being hijacked by `--mutate`.
-    switch (zentinel.doctest_command.route(inv.args)) {
+    const route = zentinel.doctest_command.route(inv.args);
+    // Recursion guard: every process a doctest spawns carries
+    // `active_env_var`. A doctest whose command re-enters `zentinel doctest`
+    // would otherwise spawn itself without bound.
+    if (zentinel.doctest_command.nestedRunRejected(route, parent_env.get(zentinel.doctest_command.active_env_var) != null)) {
+        try stderr.writeAll("error[ZNTL_DOCTEST_COMMAND_REJECTED]: zentinel doctest cannot run from inside a doctest\n");
+        return 2;
+    }
+    switch (route) {
         .mutate => return runDoctestMutate(gpa, io, dir, inv, stdout, stderr, parent_env),
         .explain => return runDoctestAi(gpa, io, dir, inv, .explain_doctest_failure, stdout, stderr, parent_env),
         .suggest => return runDoctestAi(gpa, io, dir, inv, .suggest_doctest, stdout, stderr, parent_env),
@@ -1726,7 +1785,8 @@ fn runDoctest(
         return 2;
     };
 
-    const doc_file = options.file orelse default_doctest_file;
+    // One spelling per file: the path feeds every durable `dt_...` id.
+    const doc_file = try zentinel.doctest_command.normalizeDocPath(gpa, options.file orelse default_doctest_file);
     const cfg = (try doctestConfigOrDefault(gpa, io, dir, inv.globals, stderr)) orelse return 2;
 
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
@@ -1766,6 +1826,12 @@ fn runDoctest(
 
     var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
+    try minimal_env.put(zentinel.doctest_command.active_env_var, "1");
+
+    const self_exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+        try stderr.print("error: could not resolve the running zentinel executable: {s}\n", .{@errorName(err)});
+        return 4;
+    };
 
     var dctx = DoctestCtx{
         .gpa = gpa,
@@ -1773,11 +1839,12 @@ fn runDoctest(
         .root_dir = root_dir,
         .timeout = timeoutFromMs(cfg.test_timeout_ms),
         .env = &minimal_env,
+        .self_exe = self_exe,
     };
     var wctx = DoctestWsCtx{ .gpa = gpa, .io = io, .root_dir = root_dir };
     const deps = zentinel.doctest_command.Deps{
         .executor = .{ .ctx = &dctx, .runFn = doctestExecFn },
-        .provider = .{ .ctx = &wctx, .materializeFn = doctestWsFn },
+        .provider = .{ .ctx = &wctx, .materializeFn = doctestWsFn, .releaseFn = doctestWsReleaseFn },
     };
     const obs = zentinel.doctest_command.Observation{
         .run_id = run_id,
@@ -1786,7 +1853,17 @@ fn runDoctest(
         .zig_version = zig_label,
         .project_root = "<project>",
         .command = command,
+        .project_root_abs = doctestRootPath(gpa, io, root_dir),
     };
+
+    // Per-run cleanup: everything this run generates lives under its own
+    // `.zig-cache/zentinel/doctest/<run_id>` container (the Zig compiler also
+    // writes a `.zig-cache` inside each workspace). Remove exactly that
+    // container -- never the shared parent, which a concurrent run is using --
+    // and only when the path does not escape the project root through a
+    // symlink. Best-effort: a cleanup failure must not change the exit code.
+    const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
+    defer doctestDeleteGenerated(io, root_dir, run_dir);
 
     const out = zentinel.doctest_command.run(gpa, options, doc_file, source, obs, deps) catch |err| switch (err) {
         error.CaseNotFound => {
@@ -1798,14 +1875,6 @@ fn runDoctest(
         // Only OOM remains as a run-wide internal error.
         error.OutOfMemory => return err,
     };
-
-    // Per-run cleanup: each zig/zig_test/compile_fail case materializes a
-    // content-addressed workspace under .zig-cache/zentinel/doctest (and the Zig
-    // compiler writes its own .zig-cache inside). Nothing reclaimed them, so they
-    // accumulated unbounded across runs. Mirror the mutation run's base cleanup:
-    // remove the whole container (cases regenerate what they need next run).
-    // Best-effort -- a cleanup failure must not change the run's exit code.
-    root_dir.deleteTree(io, zentinel.doctest.workspace.root) catch {};
 
     const rendered = switch (options.format) {
         .text => try zentinel.doctest_command.renderText(gpa, out.report),

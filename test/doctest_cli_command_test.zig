@@ -13,7 +13,8 @@ const pass_report_snapshot = @embedFile("fixtures/doctest/cli/pass.report.json")
 
 // A routing mock executor: returns canned output keyed on the zentinel subcommand.
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -31,7 +32,8 @@ const MockExec = struct {
 // version block is checked against the product version. The synthetic MockExec
 // (and the frozen pass.report.json golden snapshot) stay at "0.0.0".
 const RealVersionExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {

@@ -27,7 +27,8 @@ const ai_doctest_suggest_json =
 ;
 
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -63,7 +64,8 @@ fn deps() dc.Deps {
 // block against the product version (and fails loudly if the doc drifts on a
 // version bump). Synthetic fixtures keep MockExec's frozen "0.0.0".
 const RealVersionExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {

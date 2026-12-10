@@ -44,7 +44,7 @@
           "zentinel",
           "version"
         ],
-        "cwd": ".",
+        "cwd": "<project>",
         "environment_policy": "minimal",
         "shell": false
       },

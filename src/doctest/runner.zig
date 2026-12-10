@@ -3,12 +3,14 @@
 // Normal doctest execution for Zig, CLI, and config cases (docs/DOCTEST_SPEC.md,
 // docs/DOCTEST_ARCHITECTURE.md "Execution Strategy"). No mutation support, no
 // snapshot matching, no cache. Status is determined only by deterministic
-// execution: Zig/CLI cases run their command through the shared injected
-// `Executor` (the real process spawner is wired by the CLI; tests inject a
-// mock), config cases validate through the in-tree config parser (no process).
-// CLI examples may only invoke `zentinel` and must parse as shell-free argv, or
-// they are rejected with ZNTL_DOCTEST_COMMAND_REJECTED. Workspaces are generated
-// through the injected workspace provider; repository files are never modified.
+// execution: Zig/CLI cases run their command through the injected `Executor`
+// (the real process spawner is wired by the CLI; tests inject a mock), config
+// cases validate through the in-tree config parser (no process). CLI examples
+// may only invoke `zentinel` and must be one shell-free command line, or they
+// are rejected with ZNTL_DOCTEST_COMMAND_REJECTED. Every command runs inside a
+// workspace generated through the injected workspace provider -- a Zig case in a
+// directory holding `src/doctest.zig`, a CLI case in a copy of the project --
+// so repository files are never modified.
 const std = @import("std");
 const case = @import("case.zig");
 const workspace = @import("workspace.zig");
@@ -60,11 +62,40 @@ pub const CaseResult = struct {
     /// Process exit code; null on timeout/abnormal termination or non-command cases.
     exit_code: ?i64,
     timed_out: bool,
+    /// Bounded excerpts for the report. Never match expectations against
+    /// these: an excerpt is cut at `proc.excerpt_limit`.
     stdout_excerpt: []const u8,
     stderr_excerpt: []const u8,
     /// Skip reason for skipped cases, else null.
     skip_reason: ?[]const u8,
     diagnostics: []const Diagnostic,
+    /// Full captured output (bounded only by the executor's capture limit).
+    /// Expectation blocks are matched against these.
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    /// Project-relative workspace the command ran in; "" when the case ran no
+    /// command.
+    workspace_dir: []const u8 = "",
+};
+
+/// One process to run for a doctest case.
+pub const Invocation = struct {
+    /// Shell-free argv; `argv[0]` is `zig` or `zentinel`.
+    argv: []const []const u8,
+    /// Project-relative working directory: the case's generated workspace.
+    cwd: []const u8,
+};
+
+/// Process execution abstraction for doctest commands. Unlike the shared
+/// mutation `proc.Executor`, every doctest command carries its own working
+/// directory (its generated workspace).
+pub const Executor = struct {
+    ctx: *anyopaque,
+    runFn: *const fn (ctx: *anyopaque, inv: Invocation) proc.RawOutcome,
+
+    pub fn run(self: Executor, inv: Invocation) proc.RawOutcome {
+        return self.runFn(self.ctx, inv);
+    }
 };
 
 pub const Context = struct {
@@ -72,8 +103,11 @@ pub const Context = struct {
     /// Project root / cwd label recorded in evidence.
     root: []const u8,
     zig_version: []const u8,
-    executor: proc.Executor,
+    executor: Executor,
     provider: workspace.Provider,
+    /// Doctest run id; names the per-run workspace container so concurrent
+    /// runs never share a workspace. Empty only in unit tests.
+    run_id: []const u8 = "",
 };
 
 /// runCase never propagates a workspace-creation failure: runZig isolates it as
@@ -117,30 +151,47 @@ fn runConfig(ctx: Context, c: case.Case, content: []const u8, expect_pass: bool)
     // case output so a `text output` expectation block can verify the documented
     // reason. A valid config has no diagnostic.
     const out: []const u8 = if (valid) "" else try ctx.arena.print("error[{s}]: {s}", .{ diag.code.token(), diag.message });
-    return base(c, status, null, null, null, false, out, "", null, &.{});
+    var r = base(c, status, null, null, null, false, try bounded(ctx.arena, out), "", null, &.{});
+    r.stdout = out;
+    return r;
+}
+
+fn workspaceFailed(ctx: Context, c: case.Case) RunError!CaseResult {
+    const diags = try ctx.arena.dupe(Diagnostic, &.{.{ .code = workspace_failed_code, .message = "could not create the doctest workspace for this case" }});
+    return base(c, .invalid, null, null, null, false, "", "", null, diags);
 }
 
 fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
     // A CLI doctest is a single command line; fenced block content carries a
     // trailing newline that is not an argv delimiter, so trim it first.
     const cmd_line = std.mem.trim(u8, content, " \t\r\n");
+    // More than one line is not one command: the argv parser only splits on
+    // spaces and tabs, so a newline would be embedded in an argument.
+    if (std.mem.findAny(u8, cmd_line, "\r\n") != null) {
+        return rejected(ctx, c, "doctest CLI block must contain exactly one command line");
+    }
     const parsed = try command.parse(ctx.arena, cmd_line);
     const argv = switch (parsed) {
         .ok => |a| a,
-        .invalid => return rejected(ctx, c, cmd_line, "doctest CLI command is not valid shell-free argv"),
+        .invalid => return rejected(ctx, c, "doctest CLI command is not valid shell-free argv"),
     };
     if (argv.len == 0 or !std.mem.eql(u8, argv[0], "zentinel")) {
-        // Record the trimmed `cmd_line`, matching the sibling rejection above; the
-        // raw `content` carries the fenced-block trailing newline, so using it here
-        // produced inconsistent recorded-command evidence between the two reject
-        // paths for what is the same user input.
-        return rejected(ctx, c, cmd_line, "doctest CLI command must invoke zentinel");
+        return rejected(ctx, c, "doctest CLI command must invoke zentinel");
     }
-    const raw = ctx.executor.run(argv);
-    const status = classifyCommand(raw);
-    return base(
+
+    // The command runs in a generated copy of the project, never in the
+    // repository itself (docs/DOCTEST_SPEC.md "CLI Example Tests").
+    const plan = try workspace.cliPlan(ctx.arena, ctx.run_id, c.id, cmd_line, ctx.zig_version);
+    ctx.provider.materialize(plan) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WorkspaceCreateFailed => return workspaceFailed(ctx, c),
+    };
+    const raw = ctx.executor.run(.{ .argv = argv, .cwd = plan.dir });
+    ctx.provider.release(plan);
+
+    var r = base(
         c,
-        status,
+        classifyCommand(raw),
         cmd_line,
         argv,
         if (raw.timed_out or raw.crashed) null else raw.exit_code,
@@ -150,12 +201,23 @@ fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
         null,
         &.{},
     );
+    r.stdout = raw.stdout;
+    r.stderr = raw.stderr;
+    r.workspace_dir = plan.dir;
+    return r;
 }
 
 const ZigMode = enum { compile_pass, zig_test, compile_fail };
 
 fn runZig(ctx: Context, c: case.Case, content: []const u8, mode: ZigMode) RunError!CaseResult {
-    const plan = try workspace.zigPlan(ctx.arena, c.id, content, ctx.zig_version);
+    // Compile-pass and compile-fail snippets get a generated block that forces
+    // semantic analysis of every top-level declaration; `zig test` snippets are
+    // written as-is (their tests reference what they exercise).
+    const source = switch (mode) {
+        .zig_test => content,
+        .compile_pass, .compile_fail => try workspace.analyzedSource(ctx.arena, content),
+    };
+    const plan = try workspace.zigPlanWithSource(ctx.arena, ctx.run_id, c.id, content, source, ctx.zig_version);
     // A per-case workspace-creation failure isolates to THIS case as `.invalid`
     // (symmetric with the mutation path, where mutant_runner folds a workspace
     // create_failed into an `invalid` mutant), never aborting the whole run --
@@ -163,20 +225,25 @@ fn runZig(ctx: Context, c: case.Case, content: []const u8, mode: ZigMode) RunErr
     // OutOfMemory is a genuine run-wide error and still propagates.
     ctx.provider.materialize(plan) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.WorkspaceCreateFailed => {
-            const diags = try ctx.arena.dupe(Diagnostic, &.{.{ .code = workspace_failed_code, .message = "could not create the doctest workspace for this case" }});
-            return base(c, .invalid, null, null, null, false, "", "", null, diags);
-        },
+        error.WorkspaceCreateFailed => return workspaceFailed(ctx, c),
     };
 
-    const src = plan.files[0].rel_path;
-    const argv = try ctx.arena.dupe([]const u8, &.{ "zig", "test", src });
-    const raw = ctx.executor.run(argv);
-    const status = classifyZig(raw, mode);
-    return base(
+    // The command runs with the workspace as its working directory, so the
+    // recorded argv and every compiler diagnostic use the stable relative path
+    // `src/doctest.zig` regardless of the run id in the workspace path. A
+    // compile-fail snippet is compiled but never executed (`--test-no-exec`): a
+    // runtime test failure can then never be mistaken for a compiler error.
+    const argv = try ctx.arena.dupe([]const u8, switch (mode) {
+        .compile_fail => &.{ "zig", "test", "--test-no-exec", workspace.zig_source_path },
+        .compile_pass, .zig_test => &.{ "zig", "test", workspace.zig_source_path },
+    });
+    const raw = ctx.executor.run(.{ .argv = argv, .cwd = plan.dir });
+    ctx.provider.release(plan);
+
+    var r = base(
         c,
-        status,
-        null,
+        classifyZig(raw, mode),
+        try std.mem.join(ctx.arena, " ", argv),
         argv,
         if (raw.timed_out or raw.crashed) null else raw.exit_code,
         raw.timed_out,
@@ -185,6 +252,10 @@ fn runZig(ctx: Context, c: case.Case, content: []const u8, mode: ZigMode) RunErr
         null,
         &.{},
     );
+    r.stdout = raw.stdout;
+    r.stderr = raw.stderr;
+    r.workspace_dir = plan.dir;
+    return r;
 }
 
 fn classifyCommand(raw: proc.RawOutcome) Status {
@@ -194,18 +265,53 @@ fn classifyCommand(raw: proc.RawOutcome) Status {
     return .failed;
 }
 
+/// True when `stderr` carries a source-located Zig compiler diagnostic
+/// (`<path>:<line>:<column>: error: ...`). This is what separates "the snippet
+/// did not compile" from every other non-zero `zig test` exit (a failing test,
+/// a crashed test binary). A missing root source file is reported by Zig in the
+/// same shape (`unable to load ...`) but says nothing about the snippet's code,
+/// so it does not count.
+pub fn hasCompilerError(stderr: []const u8) bool {
+    const marker = ": error: ";
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.find(u8, line, marker) orelse continue;
+        if (std.mem.startsWith(u8, line[at + marker.len ..], "unable to load ")) continue;
+        // Require `:<digits>:<digits>` immediately before the marker.
+        var i = at;
+        var groups: usize = 0;
+        while (groups < 2) : (groups += 1) {
+            const digits_end = i;
+            while (i > 0 and line[i - 1] >= '0' and line[i - 1] <= '9') i -= 1;
+            if (i == digits_end or i == 0 or line[i - 1] != ':') break;
+            i -= 1;
+        }
+        if (groups == 2) return true;
+    }
+    return false;
+}
+
 fn classifyZig(raw: proc.RawOutcome, mode: ZigMode) Status {
     if (raw.timed_out) return .timeout;
+    const compiler_error = hasCompilerError(raw.stderr);
     switch (mode) {
         .compile_fail => {
+            // The snippet must be rejected by the compiler. A crashed compiler
+            // is not an expected diagnostic, and a non-zero exit without a
+            // compiler diagnostic (environment failure, missing file) is not a
+            // compile error of the documented code.
             if (raw.crashed) return .compile_error;
-            if (raw.exit_code) |code| return if (code != 0) .expected_compile_error else .failed;
-            return .compile_error;
+            const code = raw.exit_code orelse return .compile_error;
+            if (code == 0) return .failed;
+            return if (compiler_error) .expected_compile_error else .failed;
         },
         .compile_pass => {
             if (raw.crashed) return .compile_error;
-            if (raw.exit_code) |code| return if (code == 0) .passed else .compile_error;
-            return .compile_error;
+            const code = raw.exit_code orelse return .compile_error;
+            if (code == 0) return .passed;
+            // Tests inside a plain `zig` block still run; a failing one is a
+            // failed example, not a compile error.
+            return if (compiler_error) .compile_error else .failed;
         },
         .zig_test => {
             // A crash during a `zig test` invocation is a test failure, not a
@@ -213,19 +319,21 @@ fn classifyZig(raw: proc.RawOutcome, mode: ZigMode) Status {
             // crash (compiler crash during compilation OR test-binary crash at
             // runtime) means the snippet's tests did not pass, so `.failed` is
             // the accurate verdict. This matches `classifyCommand`, which also
-            // maps a crash to `.failed`, and avoids conflating an abnormal
-            // termination with a normal `.compile_error` (a snippet that did not
-            // compile). The Status enum has no `compiler_crash` variant.
+            // maps a crash to `.failed`. The Status enum has no
+            // `compiler_crash` variant.
             if (raw.crashed) return .failed;
-            if (raw.exit_code) |code| return if (code == 0) .passed else .failed;
-            return .failed;
+            const code = raw.exit_code orelse return .failed;
+            if (code == 0) return .passed;
+            return if (compiler_error) .compile_error else .failed;
         },
     }
 }
 
-fn rejected(ctx: Context, c: case.Case, content: []const u8, message: []const u8) RunError!CaseResult {
+/// A rejected CLI example never executes, so it records no command evidence
+/// (`case.command` is null); the diagnostic carries the reason.
+fn rejected(ctx: Context, c: case.Case, message: []const u8) RunError!CaseResult {
     const diags = try ctx.arena.dupe(Diagnostic, &.{.{ .code = command_rejected_code, .message = message }});
-    return base(c, .invalid, content, null, null, false, "", "", null, diags);
+    return base(c, .invalid, null, null, null, false, "", "", null, diags);
 }
 
 fn skipped(ctx: Context, c: case.Case, reason: []const u8) RunError!CaseResult {

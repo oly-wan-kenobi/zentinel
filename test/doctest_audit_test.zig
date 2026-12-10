@@ -72,7 +72,8 @@ test "mutator_doctest.lineOfRef delegates to the shared helper (same results)" {
 // this file does not depend on another test file's private helpers.
 
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {

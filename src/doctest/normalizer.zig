@@ -11,6 +11,13 @@ const std = @import("std");
 pub const Options = struct {
     /// Absolute project root replaced with `<project>`; ignored when empty.
     project_root: []const u8 = "",
+    /// Absolute path of the case's generated workspace, replaced with
+    /// `workspace_placeholder` BEFORE the project root (the workspace lives
+    /// under it); ignored when empty.
+    workspace_root: []const u8 = "",
+    /// `<workspace>` for a Zig case; `<project>` for a CLI case, whose
+    /// workspace is the copy of the project the command runs in.
+    workspace_placeholder: []const u8 = "<workspace>",
 };
 
 const Match = struct { len: usize, repl: []const u8 };
@@ -34,6 +41,7 @@ fn transform(arena: std.mem.Allocator, s: []const u8, matchFn: *const fn (s: []c
 pub fn normalize(arena: std.mem.Allocator, input: []const u8, opts: Options) std.mem.Allocator.Error![]const u8 {
     var s = try transform(arena, input, matchLineEnding);
     s = try transform(arena, s, matchAnsi);
+    if (opts.workspace_root.len > 0) s = try replaceAll(arena, s, opts.workspace_root, opts.workspace_placeholder);
     if (opts.project_root.len > 0) s = try replaceAll(arena, s, opts.project_root, "<project>");
     s = try transform(arena, s, matchTempDir);
     s = try transform(arena, s, matchWorkspace);

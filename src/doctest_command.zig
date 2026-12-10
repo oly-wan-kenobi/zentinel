@@ -109,12 +109,17 @@ pub const Observation = struct {
     started_at: []const u8,
     zentinel_version: []const u8,
     zig_version: []const u8,
+    /// Value recorded as `run.project_root` (the CLI records `<project>`).
     project_root: []const u8,
     command: []const u8,
+    /// Absolute path of the project root, used only to normalize output (it is
+    /// replaced with `<project>` before matching) and never written to the
+    /// report. Empty disables the replacement.
+    project_root_abs: []const u8 = "",
 };
 
 pub const Deps = struct {
-    executor: proc.Executor,
+    executor: runner.Executor,
     provider: workspace.Provider,
 };
 
@@ -128,7 +133,47 @@ pub const Output = struct {
 // run are an unresolved `--case` selector and OOM.
 pub const RunError = error{CaseNotFound} || std.mem.Allocator.Error;
 
-/// Execute normal doctests over `doc_source` and assemble the report.
+/// Lexically normalize a `--file` documentation path so one file has one
+/// spelling: `./docs/x.md`, `docs//x.md`, and `docs/./x.md` all become
+/// `docs/x.md`. The path is an input to every durable `dt_...` id and to the
+/// report's `file`/`source_ref` fields, so without this the same doc produced
+/// different ids depending on how it was typed. `..` segments are left alone
+/// (the CLI rejects paths that leave the project root).
+pub fn normalizeDocPath(arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (std.mem.startsWith(u8, path, "/")) try out.append(arena, '/');
+    var first = true;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |segment| {
+        if (std.mem.eql(u8, segment, ".")) continue;
+        if (!first) try out.append(arena, '/');
+        first = false;
+        try out.appendSlice(arena, segment);
+    }
+    if (out.items.len == 0) return arena.dupe(u8, path);
+    return out.toOwnedSlice(arena);
+}
+
+/// Environment variable the CLI sets for every process a doctest spawns. A
+/// nested `zentinel doctest` run sees it and refuses to start, so a document
+/// that (directly or indirectly) doctests itself cannot recurse without bound.
+pub const active_env_var = "ZENTINEL_DOCTEST_ACTIVE";
+
+/// Whether a doctest invocation must be refused because it is itself running
+/// inside a doctest (`active` is whether `active_env_var` is set). Only the
+/// routes that execute documentation examples are refused; the advisory AI
+/// subcommands read existing reports and stay available.
+pub fn nestedRunRejected(r: Route, active: bool) bool {
+    if (!active) return false;
+    return switch (r) {
+        .parse, .mutate => true,
+        .explain, .suggest, .review_snapshot, .suggest_missing, .explain_survivor => false,
+    };
+}
+
+/// Execute normal doctests over `doc_source` and assemble the report. Malformed
+/// blocks and invalid groupings are part of the result: each becomes a
+/// `status = "invalid"` case, which makes the run exit non-zero.
 pub fn run(
     arena: std.mem.Allocator,
     options: Options,
@@ -141,18 +186,27 @@ pub fn run(
     const extracted = try extractor.extract(arena, doc_file, parsed.blocks, parsed.diagnostics);
 
     var selected: []const case_mod.Case = extracted.cases;
+    var invalid: []const extractor.InvalidCase = extracted.invalid;
     if (options.case_ref) |ref| {
-        selected = try selectByRef(arena, extracted.cases, doc_file, ref);
+        const picked = try selectByRef(extracted, ref);
+        selected = if (picked.valid) |c| try arena.dupe(case_mod.Case, &.{c}) else &.{};
+        invalid = if (picked.invalid) |ic| try arena.dupe(extractor.InvalidCase, &.{ic}) else &.{};
     }
 
-    const norm_opts = normalizer.Options{
-        .project_root = if (std.mem.eql(u8, obs.project_root, ".")) "" else obs.project_root,
-    };
+    // `run.project_root` is a label (`<project>` from the CLI); only an absolute
+    // path can be normalized out of command output.
+    const project_root_abs = if (obs.project_root_abs.len > 0)
+        obs.project_root_abs
+    else if (std.mem.startsWith(u8, obs.project_root, "/"))
+        obs.project_root
+    else
+        "";
 
     var cases: std.ArrayList(doc_report.Case) = .empty;
     for (selected) |c| {
-        try cases.append(arena, try runCase(arena, c, parsed.blocks, deps, norm_opts, obs.zig_version));
+        try cases.append(arena, try runCase(arena, c, parsed.blocks, deps, project_root_abs, obs));
     }
+    for (invalid) |ic| try cases.append(arena, try invalidCase(arena, ic));
     const case_slice = try cases.toOwnedSlice(arena);
     doc_report.sortCases(case_slice);
 
@@ -174,13 +228,41 @@ pub fn run(
     return .{ .report = report, .exit_code = doc_report.exitCode(report) };
 }
 
+/// Report entry for a doctest that could not be planned: never executed, no
+/// command or result evidence, one diagnostic with the ZNTL_DOCTEST_* code.
+fn invalidCase(arena: std.mem.Allocator, ic: extractor.InvalidCase) std.mem.Allocator.Error!doc_report.Case {
+    const diags = try arena.dupe(doc_report.Diagnostic, &.{.{ .code = ic.code, .message = ic.message }});
+    return .{
+        .id = ic.case.id,
+        .file = ic.case.file,
+        .line_start = ic.case.line_start,
+        .line_end = ic.case.line_end,
+        .source_ref = ic.case.source_ref,
+        .block_refs = ic.case.block_refs,
+        .kind = ic.case.kind,
+        .status = .invalid,
+        .expectation = null,
+        .command = null,
+        .result = null,
+        .diagnostics = diags,
+        .advisory = .{},
+    };
+}
+
+/// The block a grouped ref points at. Resolved through the case's recorded
+/// block lines; the ref text is only a fallback for hand-built cases.
+fn blockOfRef(blocks: []const block.Block, c: case_mod.Case, index: usize) ?block.Block {
+    const line = if (index < c.block_lines.len) c.block_lines[index] else case_mod.lineOfRef(c.block_refs[index]);
+    return block.findByLine(blocks, line);
+}
+
 fn runCase(
     arena: std.mem.Allocator,
     c: case_mod.Case,
     blocks: []const block.Block,
     deps: Deps,
-    norm_opts: normalizer.Options,
-    zig_version: []const u8,
+    project_root_abs: []const u8,
+    obs: Observation,
 ) RunError!doc_report.Case {
     const producer = block.findByLine(blocks, c.anchor_line) orelse blocks[0];
     const ctx = runner.Context{
@@ -188,14 +270,22 @@ fn runCase(
         .root = ".",
         // The workspace path identity incorporates the Zig version
         // (workspace.workspaceName hashes it), so it MUST agree with the version
-        // recorded in the report (run.zig_version). Previously this was hardcoded
-        // to "0.16.0", which keyed workspaces to the wrong version after a Zig
-        // bump even though the report recorded a different version.
-        .zig_version = zig_version,
+        // recorded in the report (run.zig_version).
+        .zig_version = obs.zig_version,
         .executor = deps.executor,
         .provider = deps.provider,
+        .run_id = obs.run_id,
     };
     const cr = try runner.runCase(ctx, c, producer.content);
+
+    // Output is normalized per case: the absolute path of the case's workspace
+    // is replaced before the project root that contains it. A CLI example runs
+    // in a copy of the project, so its workspace IS its project root.
+    var norm_opts = normalizer.Options{ .project_root = project_root_abs };
+    if (project_root_abs.len > 0 and cr.workspace_dir.len > 0) {
+        norm_opts.workspace_root = try arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, project_root_abs, "/"), cr.workspace_dir });
+        norm_opts.workspace_placeholder = if (c.kind == .cli) "<project>" else "<workspace>";
+    }
 
     var status = cr.status;
     var snapshot: ?doc_report.Snapshot = null;
@@ -204,13 +294,20 @@ fn runCase(
     // Match EVERY following expectation block (a case may carry more than one,
     // e.g. `text output` plus `diagnostic expected`). All must match; the first
     // mismatch -- or, if all match, the first expectation -- is recorded as the
-    // snapshot evidence. Each block is matched against the stream appropriate for
-    // the case kind / mode (see actualOutputFor): matching the wrong stream is a
-    // false-pass.
+    // snapshot evidence. Each block is matched against the FULL captured stream
+    // appropriate for the case kind / mode (see actualOutputFor); only the
+    // evidence stored in the report is bounded. Matching a bounded excerpt
+    // false-passes an exact expectation that equals the excerpt and false-fails
+    // every expectation about output past the limit.
     if (c.block_refs.len > 1 and status != .invalid and status != .skipped) {
         var all_matched = true;
-        for (c.block_refs[1..]) |ref| {
-            const exp = block.findByLine(blocks, case_mod.lineOfRef(ref)) orelse continue;
+        for (c.block_refs[1..], 1..) |ref, ref_index| {
+            const exp = blockOfRef(blocks, c, ref_index) orelse {
+                // An expectation that cannot be resolved must never be skipped
+                // silently: that would pass the case without checking it.
+                all_matched = false;
+                continue;
+            };
             const mode = matchModeFor(exp);
             const actual = actualOutputFor(c.kind, mode, cr);
             const sr = try snap.compare(arena, c.id, c.file, c.anchor_line, mode, exp.content, actual.text, norm_opts);
@@ -219,10 +316,10 @@ fn runCase(
             if (snapshot == null or (all_matched and !sr.matched)) {
                 expectation = .{ .mode = mode, .block_ref = ref };
                 snapshot = .{
-                    .expected_excerpt = sr.expected_excerpt,
-                    .actual_excerpt = sr.actual_excerpt,
-                    .normalized_expected_excerpt = sr.normalized_expected,
-                    .normalized_actual_excerpt = sr.normalized_actual,
+                    .expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.expected_excerpt),
+                    .actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.actual_excerpt),
+                    .normalized_expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_expected),
+                    .normalized_actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_actual),
                     .match_mode = mode,
                     .expected_block_ref = ref,
                     .actual_ref = actual.ref,
@@ -246,23 +343,32 @@ fn runCase(
     const diags = try arena.alloc(doc_report.Diagnostic, cr.diagnostics.len);
     for (cr.diagnostics, 0..) |d, i| diags[i] = .{ .code = d.code, .message = d.message };
 
+    // Command evidence exists only when a command was executed (a rejected CLI
+    // example never ran). Zig commands run inside the case workspace; a CLI
+    // example runs at the root of its project copy.
     var command: ?doc_report.Command = null;
     if (cr.command) |orig| {
-        command = .{
-            .original = orig,
-            .argv = cr.argv orelse &.{},
-            .cwd = ".",
-        };
+        if (cr.argv) |argv| {
+            const safe_argv = try arena.alloc([]const u8, argv.len);
+            for (argv, 0..) |arg, i| safe_argv[i] = try doc_report.sanitizeUtf8(arena, arg);
+            command = .{
+                .original = try doc_report.sanitizeUtf8(arena, orig),
+                .argv = safe_argv,
+                .cwd = if (c.kind == .cli) "<project>" else "<workspace>",
+            };
+        }
     }
 
-    const result: ?doc_report.Result = if (cr.command != null or producesResult(c.kind)) .{
+    // Snapshot evidence lives in `result`, so a case with an expectation always
+    // has one -- including config cases, which run no process.
+    const result: ?doc_report.Result = if (cr.command != null or producesResult(c.kind) or snapshot != null) .{
         .exit_code = cr.exit_code,
         .timed_out = cr.timed_out,
         .duration_ms = 0,
-        .stdout_excerpt = cr.stdout_excerpt,
-        .stderr_excerpt = cr.stderr_excerpt,
-        .normalized_stdout_excerpt = try normalizer.normalize(arena, cr.stdout_excerpt, norm_opts),
-        .normalized_stderr_excerpt = try normalizer.normalize(arena, cr.stderr_excerpt, norm_opts),
+        .stdout_excerpt = try doc_report.sanitizeUtf8(arena, cr.stdout_excerpt),
+        .stderr_excerpt = try doc_report.sanitizeUtf8(arena, cr.stderr_excerpt),
+        .normalized_stdout_excerpt = try doc_report.sanitizeUtf8(arena, try normalizer.normalize(arena, cr.stdout_excerpt, norm_opts)),
+        .normalized_stderr_excerpt = try doc_report.sanitizeUtf8(arena, try normalizer.normalize(arena, cr.stderr_excerpt, norm_opts)),
         .snapshot = snapshot,
         .failure_summary = failureSummary(status),
     } else null;
@@ -325,31 +431,40 @@ pub fn matchModeFor(b: block.Block) matcher.Mode {
 const ActualOutput = struct { text: []const u8, ref: doc_report.ActualRef };
 
 /// Choose which captured stream an expectation block is matched against, plus the
-/// `actual_ref` recorded in the report. Compiler diagnostics from a
-/// `zig compile_fail` case, and any `diagnostic`-mode expectation, live on stderr;
-/// config validation diagnostics are routed to the stdout slot by the runner;
-/// everything else matches stdout (the program's primary output). Matching the
-/// wrong stream is a false-pass: a compile-fail diagnostic compared against the
-/// (empty) stdout would vacuously satisfy a `contains` expectation.
+/// `actual_ref` recorded in the report (docs/DOCTEST_BLOCK_FORMATS.md "Matched
+/// stream"). Always the FULL stream, never the bounded excerpt.
+///
+/// - `diagnostic expected`: the config validation diagnostic for config cases,
+///   stderr (compiler / runtime diagnostics) otherwise.
+/// - Zig cases: the compiler and the `zig test` runner both write to stderr, and
+///   so does `std.debug.print`, so text expectations match stderr. A JSON
+///   expectation matches stdout, the only stream a snippet can keep free of
+///   runner chatter.
+/// - CLI and config cases: stdout (the runner places the config validation
+///   diagnostic in the stdout slot).
+///
+/// Matching the wrong stream is a false-pass or an unsatisfiable expectation: a
+/// compile-fail diagnostic compared against the (empty) stdout would vacuously
+/// satisfy an empty expectation and could never satisfy a real one.
 fn actualOutputFor(kind: case_mod.CaseKind, mode: matcher.Mode, cr: runner.CaseResult) ActualOutput {
+    const is_config = kind == .config or kind == .config_fail;
     if (mode == .diagnostic) {
-        // The runner places a config validation diagnostic on the stdout slot;
-        // compiler/runtime diagnostics are on stderr.
-        if (kind == .config or kind == .config_fail) return .{ .text = cr.stdout_excerpt, .ref = .diagnostic };
-        return .{ .text = cr.stderr_excerpt, .ref = .diagnostic };
+        return .{ .text = if (is_config) cr.stdout else cr.stderr, .ref = .diagnostic };
     }
+    const is_json = mode == .json or mode == .json_subset or mode == .json_unordered;
     return switch (kind) {
-        .zig_compile_fail => .{ .text = cr.stderr_excerpt, .ref = .stderr },
-        // runConfig formats the validation diagnostic into the stdout slot.
-        .config, .config_fail => .{ .text = cr.stdout_excerpt, .ref = .stdout },
-        else => .{ .text = cr.stdout_excerpt, .ref = .stdout },
+        .zig_compile_pass, .zig_test, .zig_compile_fail => if (is_json)
+            .{ .text = cr.stdout, .ref = .stdout }
+        else
+            .{ .text = cr.stderr, .ref = .stderr },
+        .cli, .config, .config_fail, .mutation => .{ .text = cr.stdout, .ref = .stdout },
     };
 }
 
-// `file:line[:label]` refs are parsed via the shared, checked helpers in
-// src/doctest/case.zig (case.lineOfRef / case.labelOfRef) -- previously each copy
-// hand-rolled an `n = n*10 + d` accumulator that could overflow on an overlong
-// numeric ref.
+const Selected = struct {
+    valid: ?case_mod.Case = null,
+    invalid: ?extractor.InvalidCase = null,
+};
 
 /// Resolve a `--case` selector: a durable `dt_...` id or an anchor-line
 /// `file:line[:label]` source ref. Source refs resolve against a case anchor
@@ -357,34 +472,37 @@ fn actualOutputFor(kind: case_mod.CaseKind, mode: matcher.Mode, cr: runner.CaseR
 /// any case and yields CaseNotFound. When the selector carries a `:label`
 /// suffix, the label must also equal the case's label; a mismatched label is
 /// rejected (CaseNotFound) rather than silently ignored, so `file:line:other`
-/// cannot resolve to the case labeled differently at that line.
-fn selectByRef(arena: std.mem.Allocator, cases: []const case_mod.Case, doc_file: []const u8, ref: []const u8) RunError![]const case_mod.Case {
-    var match: ?case_mod.Case = null;
+/// cannot resolve to the case labeled differently at that line. An invalid
+/// doctest is selectable the same way, so a focused run still reports it.
+fn selectByRef(extracted: extractor.Extracted, ref: []const u8) RunError!Selected {
     if (std.mem.startsWith(u8, ref, "dt_")) {
-        for (cases) |c| {
-            if (std.mem.eql(u8, c.id, ref)) match = c;
+        for (extracted.cases) |c| {
+            if (std.mem.eql(u8, c.id, ref)) return .{ .valid = c };
         }
-    } else {
-        const file_end = std.mem.findScalar(u8, ref, ':') orelse return error.CaseNotFound;
-        const ref_file = ref[0..file_end];
-        const line = case_mod.lineOfRef(ref);
-        const want_label = case_mod.labelOfRef(ref);
-        for (cases) |c| {
-            if (!std.mem.eql(u8, c.file, ref_file) or c.anchor_line != line) continue;
-            // A `:label` suffix must match the case's label exactly. The selector
-            // labeling a case that has none (or a different one) does not resolve.
-            if (want_label) |wl| {
-                const cl = c.label orelse continue;
-                if (!std.mem.eql(u8, cl, wl)) continue;
-            }
-            match = c;
+        for (extracted.invalid) |ic| {
+            if (std.mem.eql(u8, ic.case.id, ref)) return .{ .invalid = ic };
         }
-        _ = doc_file;
+        return error.CaseNotFound;
     }
-    const m = match orelse return error.CaseNotFound;
-    const out = try arena.alloc(case_mod.Case, 1);
-    out[0] = m;
-    return out;
+    const want = case_mod.parseRef(ref) orelse return error.CaseNotFound;
+    for (extracted.cases) |c| {
+        if (refSelects(want, c)) return .{ .valid = c };
+    }
+    for (extracted.invalid) |ic| {
+        if (refSelects(want, ic.case)) return .{ .invalid = ic };
+    }
+    return error.CaseNotFound;
+}
+
+fn refSelects(want: case_mod.Ref, c: case_mod.Case) bool {
+    if (!std.mem.eql(u8, c.file, want.file) or c.anchor_line != want.line) return false;
+    // A `:label` suffix must match the case's label exactly. The selector
+    // labeling a case that has none (or a different one) does not resolve.
+    if (want.label) |wl| {
+        const cl = c.label orelse return false;
+        if (!std.mem.eql(u8, cl, wl)) return false;
+    }
+    return true;
 }
 
 // --- Text rendering --------------------------------------------------------
