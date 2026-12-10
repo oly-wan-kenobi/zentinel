@@ -222,6 +222,30 @@ test "the doctest context gate rejects a status outside the enum" {
 
 // --- Finding 8: redact_patterns are validated when config loads -------------
 
+test "config load rejects a redact pattern the redactor cannot compile" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const unsupported = [_][]const u8{ "(?i)pass(word)?", "secret.*key", "tok[e3]n", "", "(?i)", "api[_-]?", "client secret", "to.ken" };
+    for (unsupported) |pattern| {
+        const toml = try std.fmt.allocPrint(a, "[project]\nname = \"p\"\n\n[ai]\nredact_patterns = [\"{s}\"]\n", .{pattern});
+        var diag: zentinel.config.Diagnostic = .{};
+        try expectError(error.Invalid, zentinel.config.load(a, toml, &diag));
+        try expectEqualStrings("ZNTL_CONFIG_INVALID_VALUE", diag.code.token());
+        try expect(std.mem.find(u8, diag.message, "redaction pattern") != null);
+    }
+
+    const supported = [_][]const u8{ "(?i)api[_-]?key", "(?i)token", "password", "(?i)client[_-]?secret", "X-Auth", "(?i)aws[_-]?secret[_-]?access[_-]?key" };
+    for (supported) |pattern| {
+        const toml = try std.fmt.allocPrint(a, "[project]\nname = \"p\"\n\n[ai]\nredact_patterns = [\"{s}\"]\n", .{pattern});
+        var diag: zentinel.config.Diagnostic = .{};
+        const cfg = try zentinel.config.load(a, toml, &diag);
+        try expectEqual(@as(usize, 1), cfg.ai_redact_patterns.len);
+        _ = try redaction.compilePattern(a, pattern);
+    }
+}
+
 test "a pattern that slips past config still fails closed as a context error, not a provider error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

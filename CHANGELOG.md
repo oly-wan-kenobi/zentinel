@@ -108,6 +108,12 @@ change between minor versions; breaking changes are called out here.
   `--config`, an invalid or unreadable `zentinel.toml` was silently ignored,
   so the command ran with the project's `redact_patterns` dropped. It now
   fails like `check` and `run` do.
+- **`zentinel check` rejects `ai.redact_patterns` the AI commands cannot
+  apply.** An unsupported pattern passed `check` and then failed every AI
+  command with a provider error. Config validation now compiles each pattern
+  and reports `ZNTL_CONFIG_INVALID_VALUE`, for every command that loads the
+  config. CONFIG_SPEC documents the supported syntax instead of promising
+  general regex.
 - **`--ai-provider local` and `remote` no longer answer with stub output.**
   No adapter exists for them yet, and the stub answered silently in their
   place. They now fail with `ZNTL_AI_PROVIDER_UNAVAILABLE`, and every

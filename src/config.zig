@@ -7,6 +7,7 @@
 const std = @import("std");
 const toml = @import("config_toml.zig");
 const zig_policy = @import("zig_version.zig");
+const redaction = @import("ai/redaction.zig");
 
 pub const Code = enum {
     parse_error,
@@ -478,6 +479,18 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     }
     const ai_context_lines = try look.getInt("ai", "source_context_lines", 4, diag);
     if (ai_context_lines < 0) return fail(diag, .invalid_value, "ai", "source_context_lines", "context lines must not be negative");
+    // Compile every redaction pattern now, with the matcher the AI commands use
+    // (ai/redaction.zig is the single definition of the supported syntax). A
+    // pattern the matcher cannot use would otherwise pass `zentinel check` and
+    // only surface later as a failed AI command; rejecting it here keeps the
+    // privacy control fail-closed and names the offending key.
+    const ai_redact_patterns = try look.getArray("ai", "redact_patterns", &default_redact, diag);
+    for (ai_redact_patterns) |pattern| {
+        _ = redaction.compilePattern(arena, pattern) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.RedactionFailed => return fail(diag, .invalid_value, "ai", "redact_patterns", "unsupported redaction pattern: use an optional (?i) prefix, then letters, digits, _ or -, with [_-]? as the only operator"),
+        };
+    }
 
     const project_root = try normalizePath(arena, try look.getString("project", "root", ".", diag));
     if (outsideRoot(project_root)) {
@@ -522,6 +535,6 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
         .ai_provider = ai_provider,
         .ai_remote_allowed = ai_remote_allowed,
         .ai_source_context_lines = ai_context_lines,
-        .ai_redact_patterns = try look.getArray("ai", "redact_patterns", &default_redact, diag),
+        .ai_redact_patterns = ai_redact_patterns,
     };
 }

@@ -768,6 +768,35 @@ test "without any zentinel.toml AI stays disabled and says how to enable it" {
     );
 }
 
+test "check rejects a redact pattern the AI commands cannot apply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = ai_stub_config ++ "redact_patterns = [\"(?i)pass(word)?\"]\n" });
+
+    // `check` and the AI command report the same config error; the pattern is
+    // never discovered only when a prompt is being built.
+    for ([_][]const []const u8{ &.{"check"}, &.{ "explain", "1" } }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
+        try expectEqual(@as(u8, 2), run.code);
+        try expect(std.mem.find(u8, run.stderr, "error[ZNTL_CONFIG_INVALID_VALUE]") != null);
+        try expect(std.mem.find(u8, run.stderr, "redact") != null);
+        try expect(std.mem.find(u8, run.stderr, "ZNTL_AI_") == null);
+    }
+
+    // A supported pattern is usable by the AI command.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = ai_stub_config ++ "redact_patterns = [\"(?i)pass[_-]?word\"]\n" });
+    const explain = try runInProject(a, tmp, &.{ "explain", "1" });
+    try expectEqual(@as(u8, 0), explain.code);
+}
+
 test "a provider mode with no adapter fails instead of answering as the stub" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
