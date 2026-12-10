@@ -92,6 +92,15 @@ change between minor versions; breaking changes are called out here.
   a Debug build panicked and a release build reported
   `ZNTL_ZIG_NOT_FOUND` with Zig installed. The same happened to any command
   whose `--root` could not be opened.
+- **`zentinel doctest` no longer ignores a broken `zentinel.toml`.** Without
+  `--config`, an invalid or unreadable config was silently replaced by the
+  defaults, so the documentation ran under a timeout and a Zig pin the project
+  never chose. It now fails like `check` does. A project with no config still
+  runs with the defaults.
+- **Documentation files larger than 1 MiB can be validated.** `doctest` read
+  them under the config-sized bound and reported every read failure as
+  "documentation file not found". The bound is now the 64 MiB source limit,
+  and an unreadable or oversized file says so.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

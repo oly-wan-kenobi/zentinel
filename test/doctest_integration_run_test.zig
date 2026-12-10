@@ -575,6 +575,86 @@ fn runInRepository(a: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     return std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
 }
 
+// `doctest` needs no config, so a missing one means the defaults. A config that
+// is there but invalid or unreadable used to mean the defaults too: the docs
+// then ran under a timeout and a Zig pin the project never chose, silently.
+test "regression: doctest stops on a zentinel.toml it cannot use instead of running with defaults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const doc =
+        \\# Doc
+        \\
+        \\```zig test
+        \\test "holds" {}
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "a.md", doc, a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data = "[project\nname = \"x\"\n" });
+    for ([_][]const []const u8{
+        &.{ "--file", "docs/a.md" },
+        &.{ "--mutate", "--file", "docs/a.md" },
+    }) |args| {
+        const result = try runDoctest(a, io, proj, &env, args);
+        try expectExit(result, 2);
+        try expect(std.mem.find(u8, result.stderr, "error[ZNTL_CONFIG_PARSE_ERROR]: zentinel.toml:1") != null);
+        try expectEqualStrings("", result.stdout);
+    }
+
+    // A config path that is a directory is unreadable, not absent.
+    try proj.deleteFile(io, "zentinel.toml");
+    try proj.createDirPath(io, "zentinel.toml");
+    const unreadable = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/a.md" });
+    try expectExit(unreadable, 2);
+    try expect(std.mem.find(u8, unreadable.stderr, "ZNTL_CONFIG_IO_FAILED") != null);
+
+    // No config at all is still fine.
+    try proj.deleteDir(io, "zentinel.toml");
+    const defaults = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/a.md", "--format", "json" });
+    try expectExit(defaults, 0);
+    try expectEqual(@as(usize, 1), (try reportCases(a, defaults)).len);
+}
+
+// Documentation was read with the 1 MiB bound meant for configs, and any read
+// failure was reported as "documentation file not found".
+test "regression: a documentation file larger than 1 MiB is validated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "# Big\n\n");
+    while (doc.items.len < (1 << 20) + 4096) try doc.appendSlice(a, "A long reference table row that carries no executable example.\n");
+    try doc.appendSlice(a, "\n```zig test\ntest \"holds\" {}\n```\n");
+    var proj = try writeProject(io, tmp, "big.md", doc.items, a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/big.md", "--format", "json" });
+    try expectExit(result, 0);
+    const cases = try reportCases(a, result);
+    try expectEqual(@as(usize, 1), cases.len);
+    try expectEqualStrings("passed", status(cases[0]));
+
+    // A path that is there but is not a readable file says so.
+    try proj.createDirPath(io, "docs/dir.md");
+    const not_a_file = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/dir.md" });
+    try expectExit(not_a_file, 2);
+    try expect(std.mem.find(u8, not_a_file.stderr, "could not read documentation file docs/dir.md") != null);
+    try expect(std.mem.find(u8, not_a_file.stderr, "not found") == null);
+}
+
 test "the repository's own documentation passes with the real runner" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

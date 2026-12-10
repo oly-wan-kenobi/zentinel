@@ -20,6 +20,10 @@ zentinel doctest explain-survivor ds_01hr7p6h0v2fj3drdzt9k2a0xe
 
 `zentinel doctest` validates documentation examples. `--file <path>` selects one document. Without `--file` the command validates the default documentation set, the "Required Docs" of `docs/DOCTEST_POLICY.md`, in a single report: every one of those documents that exists in the project is read, a missing one is skipped, and the command exits `2` when none exists. `--case` resolves against the selected documents, so a source ref into a default document needs no `--file`.
 
+A documentation file is read whole and may be at most 64 MiB, like a source file. A `--file` path that does not exist, one that exists but cannot be read (a directory, a permission error), and one over that bound are three different diagnostics; each exits `2`.
+
+`zentinel doctest` needs no `zentinel.toml`: when there is none at the default path it runs with the config defaults. A config that is there is the project's config whether or not `--config` named it, so one that is invalid or cannot be read stops the command with the same `ZNTL_CONFIG_*` diagnostic and exit code `2` as `zentinel check`, instead of running the documentation under defaults the project did not choose.
+
 `zentinel doctest --mutate` first validates examples normally, then uses mutation testing to check whether the examples are behaviorally strong enough to detect documented mutations. The normal pass is the same one `zentinel doctest` runs: its cases are in the report, and a failing or invalid case makes the command exit `1`. Only `zig test` cases that passed it are mutated. `--mutate` works on one document and requires `--file`.
 
 `zentinel doctest` refuses to start from inside a doctest. Every process a doctest spawns carries `ZENTINEL_DOCTEST_ACTIVE` in its environment; when `zentinel doctest` or `zentinel doctest --mutate` sees it, it prints `ZNTL_DOCTEST_COMMAND_REJECTED` and exits `2`. A document therefore cannot doctest itself, directly or through another document. The advisory doctest AI subcommands are not affected.

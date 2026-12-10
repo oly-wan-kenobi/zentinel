@@ -51,6 +51,34 @@ fn readSourceFile(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, rel:
     };
 }
 
+/// A documentation file read for `zentinel doctest`.
+const DocRead = union(enum) {
+    source: []u8,
+    /// No file at the path; the caller decides whether that is an error.
+    missing,
+    /// Unreadable or over the bound; the diagnostic has been printed.
+    failed,
+};
+
+/// Read one documentation file under the same bound as a source file. A file
+/// that is there but cannot be read, or is over the bound, is reported as such
+/// rather than as "not found".
+fn readDocFile(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, doc_file: []const u8, stderr: *std.Io.Writer) !DocRead {
+    const source = root_dir.readFileAlloc(io, doc_file, gpa, source_read_limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .missing,
+        error.StreamTooLong => {
+            try stderr.print("error: documentation file {s} is larger than the {d} MiB limit\n", .{ try zentinel.redactCliDiagnosticPath(gpa, doc_file), source_read_limit_bytes >> 20 });
+            return .failed;
+        },
+        else => {
+            try stderr.print("error: could not read documentation file {s}: {s}\n", .{ try zentinel.redactCliDiagnosticPath(gpa, doc_file), @errorName(err) });
+            return .failed;
+        },
+    };
+    return .{ .source = source };
+}
+
 /// Thin presentation adapter. Pure decision logic lives in the zentinel core:
 /// `zentinel.route` decides how to handle argv, `zentinel.dispatch` owns the
 /// frozen Phase 0 commands, and `zentinel.check_command`/`zentinel.zig_version`
@@ -993,21 +1021,31 @@ fn doctestConfigOrDefault(
     stderr: *std.Io.Writer,
 ) !?zentinel.config.Config {
     const resolved = (try configPathOrReject(arena, io, dir, globals, stderr)) orelse return null;
-    const bytes = readResolvedConfig(arena, io, dir, resolved) orelse {
-        if (globals.config_explicit) {
-            try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{resolved});
+    const bytes = switch (readConfigFile(arena, io, dir, resolved)) {
+        .bytes => |bytes| bytes,
+        .missing => {
+            if (globals.config_explicit) {
+                try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{resolved});
+                return null;
+            }
+            // `doctest` needs no config: without one at the default path it
+            // runs with the defaults.
+            return try defaultLoadedConfig(arena);
+        },
+        // A config that is there is the project's config, whether or not
+        // `--config` named it. Falling back to the defaults for one that is
+        // unreadable or invalid would run the documentation under a timeout
+        // and a Zig pin the project never chose, without saying so.
+        .unreadable => |why| {
+            try printConfigUnreadable(stderr, resolved, why);
             return null;
-        }
-        return try defaultLoadedConfig(arena);
+        },
     };
     var diag: zentinel.config.Diagnostic = .{};
     return zentinel.config.load(arena, bytes, &diag) catch |err| switch (err) {
         error.Invalid => {
-            if (globals.config_explicit) {
-                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), try zentinel.config.formatDiagnostic(arena, resolved, diag) });
-                return null;
-            }
-            return try defaultLoadedConfig(arena);
+            try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), try zentinel.config.formatDiagnostic(arena, resolved, diag) });
+            return null;
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -2283,9 +2321,13 @@ fn runDoctest(
             try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
             return 2;
         }
-        const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch {
-            try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
-            return 2;
+        const source = switch (try readDocFile(gpa, io, root_dir, doc_file, stderr)) {
+            .source => |source| source,
+            .missing => {
+                try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
+                return 2;
+            },
+            .failed => return 2,
         };
         try docs.append(gpa, .{ .file = doc_file, .source = source });
     } else {
@@ -2298,13 +2340,10 @@ fn runDoctest(
                 try stderr.print("error: documentation file {s} must stay within the project root\n", .{doc_file});
                 return 2;
             }
-            const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    try stderr.print("error: could not read documentation file {s}: {s}\n", .{ doc_file, @errorName(err) });
-                    return 2;
-                },
+            const source = switch (try readDocFile(gpa, io, root_dir, doc_file, stderr)) {
+                .source => |source| source,
+                .missing => continue,
+                .failed => return 2,
             };
             try docs.append(gpa, .{ .file = doc_file, .source = source });
         }
@@ -2501,9 +2540,13 @@ fn runDoctestMutate(
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
         return 2;
     }
-    const source = root_dir.readFileAlloc(io, doc, gpa, read_limit) catch {
-        try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc)});
-        return 2;
+    const source = switch (try readDocFile(gpa, io, root_dir, doc, stderr)) {
+        .source => |source| source,
+        .missing => {
+            try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc)});
+            return 2;
+        },
+        .failed => return 2,
     };
 
     const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
