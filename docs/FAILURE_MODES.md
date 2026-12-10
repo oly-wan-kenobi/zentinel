@@ -62,10 +62,10 @@ Each failure mode has:
 
 **F-007. Backend parse error**
 - *Phase.* Backend.
-- *Expected outcome.* Backend reports parse failure with file context and emits no mutants for that file.
+- *Expected outcome.* Backend reports parse failure with file context and emits no mutants for that file. The diagnostic carries the file, the 1-based line and column of the offending token, and a stable label (a `std.zig.Ast` error tag such as `expected_expr`). A file whose `(`, `[` or `{` nest deeper than 256 levels is refused the same way with the label `nesting_too_deep` and the position of the first bracket past the limit, before it reaches Zig's recursive parser, which would overflow the stack on it. `run` and `list-mutants` stop with exit code `2`; such a file can be listed under `project.exclude`.
 - *Code/status.* `ZNTL_BACKEND_PARSE_ERROR`.
 - *Invariants stressed.* I-001, I-014.
-- *Required test surface.* AST backend fixture.
+- *Required test surface.* AST backend fixture; real-binary test of the located message and of a file past the nesting limit.
 
 **F-008. Source mapping failed**
 - *Phase.* Backend.

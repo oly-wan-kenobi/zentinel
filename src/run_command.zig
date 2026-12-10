@@ -946,10 +946,30 @@ fn buildSourceHashIndex(arena: std.mem.Allocator, files: []const FileSource) std
 /// Adapters use this after `BackendParseError` to report a concrete file while
 /// the core error set remains compact and deterministic.
 pub fn firstBackendParseError(arena: std.mem.Allocator, files: []const FileSource) std.mem.Allocator.Error!?[]const u8 {
+    const failure = (try firstBackendParseFailure(arena, files)) orelse return null;
+    return failure.path;
+}
+
+/// Where and why the first unparseable source file failed.
+pub const ParseFailure = struct {
+    path: []const u8,
+    line: u32,
+    column: u32,
+    /// Stable diagnostic label: a `std.zig.Ast` error tag name, or
+    /// `nesting_too_deep` (ast_backend.max_nesting_depth).
+    message: []const u8,
+};
+
+/// Like `firstBackendParseError`, with the location and label of the file's
+/// first diagnostic, so the adapter can say why a file the user may be able to
+/// compile was refused.
+pub fn firstBackendParseFailure(arena: std.mem.Allocator, files: []const FileSource) std.mem.Allocator.Error!?ParseFailure {
     for (files) |f| {
         var parsed = try ast_backend.parse(arena, f.path, f.source);
         defer parsed.deinit();
-        if (!parsed.ok()) return f.path;
+        const diags = parsed.diagnostics();
+        if (diags.len == 0) continue;
+        return .{ .path = f.path, .line = diags[0].line, .column = diags[0].column, .message = try arena.dupe(u8, diags[0].message) };
     }
     return null;
 }

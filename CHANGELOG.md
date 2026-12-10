@@ -74,6 +74,17 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **A deeply nested source file no longer crashes zentinel.** Zig's parser
+  recurses once per nesting level, so a file with a few thousand nested
+  parentheses, brackets or braces (generated tables, fuzz corpora) ended
+  `run` and `list-mutants` with a segmentation fault. A file nested deeper
+  than 256 levels is now refused with `ZNTL_BACKEND_PARSE_ERROR`
+  (`nesting_too_deep`, exit `2`); list it under `project.exclude` to mutate
+  the rest of the project.
+- **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
+  `could not parse source file <path>:<line>:<column>: <label>`. The backend's
+  parse diagnostics also carried line 1, column 1 for every error; they now
+  point at the offending token.
 - **The result cache no longer serves stale verdicts after a test changes.**
   The cache key covered only the mutated sources (`project.include`), so after
   strengthening a test to kill a surviving mutant, a re-run still reported

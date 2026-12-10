@@ -11,7 +11,9 @@
 //     (0.17 replaced the bare `Mode` argument with `ParseOptions{ recover, mode }`;
 //     `recover` keeps its default `true` so diagnostics match 0.16 behavior)
 //   - Ast.deinit(gpa); Ast.source: [:0]const u8; Ast.errors: []const Ast.Error
-//   - Ast.errorOffset(Error) u32; Ast.Error.tag (@tagName for a stable label)
+//   - Ast.errorOffset(Error) u32 (offset within the error's token; add
+//     Ast.tokenStart(Error.token) for a file offset); Ast.Error.tag (@tagName
+//     for a stable label)
 //   - Ast.nodes: MultiArrayList(Node).Slice; nodes.items(.tag) -> []Node.Tag
 const std = @import("std");
 const source_map = @import("source_map.zig");
@@ -70,13 +72,58 @@ pub const Parsed = struct {
     }
 };
 
+/// Deepest `(` / `[` / `{` nesting a source file may have. `std.zig.Ast.parse`
+/// (and AstGen after it) recurse once per nesting level, so a file with a few
+/// thousand nested brackets overflows the stack: a segmentation fault instead
+/// of a diagnostic. Real Zig nests a few dozen levels; 256 leaves a wide margin
+/// on both sides (a debug build of zentinel parses and lowers 1,000 levels on
+/// an 8 MiB stack).
+pub const max_nesting_depth = 256;
+
+/// Byte offset of the first opening bracket nested deeper than
+/// `max_nesting_depth`, or null. Token-based, so brackets inside string
+/// literals and comments do not count. Iterative: safe on any input.
+fn nestingTooDeepAt(source: [:0]const u8) ?u32 {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var depth: usize = 0;
+    while (true) {
+        const token = tokenizer.next();
+        switch (token.tag) {
+            .eof => return null,
+            .l_paren, .l_bracket, .l_brace => {
+                depth += 1;
+                if (depth > max_nesting_depth) return @intCast(token.loc.start);
+            },
+            .r_paren, .r_bracket, .r_brace => depth -|= 1,
+            else => {},
+        }
+    }
+}
+
 /// Parse Zig `source` for project-relative `file`. The adapter owns a
 /// null-terminated copy of the source that the returned tree references.
+/// A file nested deeper than `max_nesting_depth` is not handed to the parser:
+/// the result has the single diagnostic `nesting_too_deep` and an empty tree.
 pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Parsed {
     const owned_source = try gpa.dupeSentinel(u8, source, 0);
     errdefer gpa.free(owned_source);
     const file_owned = try gpa.dupe(u8, file);
     errdefer gpa.free(file_owned);
+
+    if (nestingTooDeepAt(owned_source)) |offset| {
+        var empty_tree = try std.zig.Ast.parse(gpa, "", .{ .mode = .zig });
+        errdefer empty_tree.deinit(gpa);
+        const pos = source_map.locate(owned_source, offset) orelse source_map.Position{ .line = 1, .column = 1 };
+        const diags = try gpa.alloc(Diagnostic, 1);
+        diags[0] = .{
+            .file = file_owned,
+            .byte_offset = offset,
+            .line = pos.line,
+            .column = pos.column,
+            .message = "nesting_too_deep",
+        };
+        return .{ .tree = empty_tree, .owned_source = owned_source, .file = file_owned, .diags = diags, .gpa = gpa };
+    }
 
     var tree = try std.zig.Ast.parse(gpa, owned_source, .{ .mode = .zig });
     errdefer tree.deinit(gpa);
@@ -85,7 +132,10 @@ pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Pars
     errdefer diags.deinit(gpa);
     for (tree.errors) |parse_error| {
         if (parse_error.is_note) continue; // primary errors carry the location
-        const offset = tree.errorOffset(parse_error);
+        // `errorOffset` is relative to the error's token (non-zero only when
+        // the error sits just after the previous token), so the file offset is
+        // the token's start plus it.
+        const offset = tree.tokenStart(parse_error.token) + tree.errorOffset(parse_error);
         const pos = source_map.locate(owned_source, offset) orelse source_map.Position{ .line = 1, .column = 1 };
         try diags.append(gpa, .{
             .file = file_owned,

@@ -49,12 +49,12 @@ Recorded surface (verified against an installed Zig `0.17.1`):
 | Entry point | Use |
 | --- | --- |
 | `std.zig.Ast.parse(gpa, source: [:0]const u8, .{ .mode = .zig })` | Parse. Zig 0.17 replaced the bare `Mode` argument with `ParseOptions{ .recover = true, .mode }`; zentinel keeps the default `recover = true`, which matches 0.16 diagnostics. |
-| `Ast.deinit`, `Ast.source`, `Ast.errors`, `Ast.errorOffset`, `@tagName(Error.tag)` | Diagnostics and ownership. |
+| `Ast.deinit`, `Ast.source`, `Ast.errors`, `Ast.errorOffset`, `@tagName(Error.tag)` | Diagnostics and ownership. `errorOffset` is an offset within the error's token, so a diagnostic's file offset is `tokenStart(Error.token) + errorOffset(Error)`. |
 | `Ast.nodes.items(.tag)`, `nodeMainToken`, `nodeData` | Node traversal. A loop counter becomes a `Node.Index` through `@fromBackingInt` (0.17's replacement for `@enumFromInt`). |
 | `Ast.tokens.items(.tag)`, `tokenStart`, `tokenSlice`, `firstToken`, `lastToken` | Token and span extraction. |
 | `fullContainerField`, `grouped_expression` `node_and_token` data | Operator-specific recognizers (tuple-field types, null-operand unwrapping). |
 | `std.zig.AstGen.generate(gpa, tree)`, `Zir.loweringFailed`, `Zir.hasCompileErrors` | Uncompilable-candidate filter: lowers a mutated file in memory to learn whether the compiler front end still accepts it. Requires an error-free tree. |
-| `std.zig.Tokenizer`, `std.zig.primitives.isPrimitive` | Same filter: decides whether the replaced text names anything that could be orphaned, so text such as `return null` needs no lowering. |
+| `std.zig.Tokenizer`, `std.zig.primitives.isPrimitive` | Same filter: decides whether the replaced text names anything that could be orphaned, so text such as `return null` needs no lowering. The tokenizer also backs the nesting guard below. |
 
 ## Source Mapping Strategy
 
@@ -96,6 +96,7 @@ emits:
 | Precedence changes | Renderer tests for each operator. |
 | Same-file tests mutated accidentally | AST traversal excludes `test` bodies by default. |
 | Formatting churn | Minimal token replacement only. |
+| Pathologically nested source | `std.zig.Ast.parse` recurses once per nesting level and overflows the stack on a file with a few thousand nested brackets (so does `zig ast-check` at larger depths). The adapter counts `(`, `[` and `{` nesting on the token stream first (`max_nesting_depth = 256`; brackets in strings and comments do not count) and refuses a deeper file with the parse diagnostic `nesting_too_deep` instead of parsing it. |
 | Context-free invalid mutants | Classify compile errors; add semantic filters only with tests. One such filter exists: candidates of `optional_orelse_unreachable`, `error_catch_unreachable`, and `errdefer_remove` whose mutated file no longer passes `std.zig.AstGen` are dropped (`src/astgen_filter.zig`, `docs/MUTATOR_SPEC.md` "Uncompilable candidates"). |
 
 ## Testing Requirements
@@ -105,6 +106,7 @@ AST backend tests must cover:
 - every stable operator in `docs/MUTATOR_SPEC.md`
 - source span accuracy
 - line/column accuracy
+- parse diagnostics located at the offending token, and the nesting guard on input the parser cannot survive
 - same-file test exclusion
 - deterministic candidate ordering
 - compile-error classification for `may_fail` operators

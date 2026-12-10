@@ -60,6 +60,26 @@ test "backend parse error helper identifies the offending project-relative file"
     try expectEqualStrings("src/broken.zig", failed);
 }
 
+test "regression: the backend parse failure carries the first diagnostic's line, column and label" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const files = [_]rc.FileSource{
+        .{ .path = "src/ok.zig", .source = "pub fn ok() bool { return true; }\n" },
+        .{ .path = "src/broken.zig", .source = "pub fn f() void {\n    const x = ;\n}\n" },
+        .{ .path = "src/later.zig", .source = "pub fn broken( {\n" },
+    };
+    const found = (try rc.firstBackendParseFailure(a, &files)) orelse return error.TestUnexpectedResult;
+    try expectEqualStrings("src/broken.zig", found.path);
+    try expectEqual(@as(u32, 2), found.line);
+    try expectEqual(@as(u32, 15), found.column);
+    try expectEqualStrings("expected_expr", found.message);
+
+    const fine = [_]rc.FileSource{files[0]};
+    try expect((try rc.firstBackendParseFailure(a, &fine)) == null);
+}
+
 fn pass() runner.RawOutcome {
     return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "", .stderr = "" };
 }

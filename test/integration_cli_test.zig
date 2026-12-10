@@ -856,3 +856,76 @@ test "a stdout write failure ends with one diagnostic line and the internal-erro
     try expectContains(out.stderr, "could not write to stdout");
     try expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "\n"));
 }
+
+// --- Source files the backend refuses ---------------------------------------------
+
+test "regression: a source file that does not parse is reported with its real line and column" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    // The `;` where an expression is expected is at line 2, column 15. Every
+    // parse diagnostic used to be reported at 1:1.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/broken.zig", .data = "pub fn f() void {\n    const x = ;\n}\n" });
+
+    for ([_][]const []const u8{
+        &.{"list-mutants"},
+        &.{"run"},
+        &.{ "list-mutants", "--backend", "zir" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_BACKEND_PARSE_ERROR");
+        try expectContains(out.stderr, "could not parse source file src/broken.zig:2:15: expected_expr\n");
+    }
+}
+
+test "regression: a source file nested past the backend's limit is refused, not a crash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    // 20,000 nested parentheses overflowed the parser's stack: the binary died
+    // on a signal instead of reporting anything.
+    const depth = 20_000;
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "pub fn f() u32 {\n    return ");
+    try src.appendNTimes(a, '(', depth);
+    try src.append(a, '1');
+    try src.appendNTimes(a, ')', depth);
+    try src.appendSlice(a, ";\n}\n");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/deep.zig", .data = src.items });
+
+    for ([_][]const []const u8{
+        &.{"list-mutants"},
+        &.{"run"},
+        &.{ "list-mutants", "--backend", "zir" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_BACKEND_PARSE_ERROR");
+        // The function body's `{` is level 1 and `    return ` is 11 columns,
+        // so the first bracket past 256 levels is the 256th `(`: column 267.
+        try expectContains(out.stderr, "could not parse source file src/deep.zig:2:267: nesting_too_deep (brackets nested deeper than 256 levels;");
+        try expectContains(out.stderr, "project.exclude");
+    }
+
+    // Excluding the file, as the message says, lets the rest of the project run.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "cli"
+        \\exclude = ["src/deep.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["true"]
+        \\
+    });
+    const ok = try zentinel(a, tmp.dir, &.{"list-mutants"});
+    try expectOk(ok);
+    try expectContains(ok.stdout, "1 mutants");
+}

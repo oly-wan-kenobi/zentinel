@@ -194,7 +194,7 @@ Discovery rules that do not depend on the patterns:
 - a directory that `exclude` covers, or that no `include` pattern can reach, is not opened at all, so an unreadable directory outside the source set cannot fail a command.
 - a directory that may hold eligible sources and cannot be read fails the command with `ZNTL_SOURCE_READ_FAILED`.
 
-Each eligible source file is read whole. One file may be at most 64 MiB; `run` and `list-mutants` reject a larger one with `ZNTL_SOURCE_READ_FAILED` and exit `2`. Large generated sources below that bound are mutated like any other file; list a file under `exclude` to keep it out.
+Each eligible source file is read whole. One file may be at most 64 MiB; `run` and `list-mutants` reject a larger one with `ZNTL_SOURCE_READ_FAILED` and exit `2`. Large generated sources below that bound are mutated like any other file; list a file under `exclude` to keep it out. A file that does not parse, or that nests brackets deeper than 256 levels, stops both commands with `ZNTL_BACKEND_PARSE_ERROR` and exit `2`, naming the file, line and column (`docs/FAILURE_MODES.md` F-007).
 
 The default exclude list is exact for v1. Agents must not silently add or remove defaults such as `.git/**` without an explicit task or ADR, because exclude expansion changes candidate discovery and cache keys.
 
