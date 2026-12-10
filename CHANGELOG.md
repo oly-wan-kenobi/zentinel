@@ -44,6 +44,33 @@ change between minor versions; breaking changes are called out here.
   `ZNTL_CLI_INVALID_OPTION`.
 - An error no command handles exits `4` with a single `error[...]` line
   instead of exit `1` with a Zig error trace.
+- **The baseline now runs in an unmutated workspace copy, not in your working
+  tree.** A mutant is judged in a copy of the project, so the passing baseline
+  it is compared against now comes from a copy too. Test commands no longer
+  leave side effects in the project root. A suite that only passes outside a
+  copy (it reads `.git`, an absolute symlink, a FIFO, ...) now ends
+  `baseline_failed` (exit `3`) with a stderr note that the command passes in
+  the project root and a list of what the copy left out; before, such a run
+  reported every mutant `killed`.
+- **A run with `invalid` mutants exits `4`**, as the exit-code table always
+  said, with or without `--fail-on-survivors`, and says so on stderr. It used
+  to exit `0`. `--fail-on-survivors` is decided by `survived` mutants only;
+  the spec now states that `timeout`, `compile_error`, `compiler_crash` and
+  `skipped` never change the exit code.
+- **`diff` holds one line per element.** A mutation spanning several lines (a
+  multi-line `errdefer` block) used to put the whole original into one element
+  with only its first line prefixed. Every line is now its own `- ` or `+ `
+  element, so `diff` can have more than two entries.
+- **Some control-flow mutants are no longer generated.**
+  `optional_orelse_unreachable`, `error_catch_unreachable` and
+  `errdefer_remove` skip a site when the mutated file could not pass Zig's
+  AstGen (the replaced text was the only use of a parameter, capture, label or
+  local). Those mutants could only ever be `compile_error`; about 3% of these
+  operators' candidates on the Zig standard library. Mutant counts and display
+  ids shift accordingly; durable `m_` ids of the remaining mutants do not.
+- The result-cache key now also covers symlinks and empty directories in the
+  workspace copy. Existing cache entries are re-keyed automatically and miss
+  once.
 
 ### Fixed
 
@@ -144,6 +171,45 @@ change between minor versions; breaking changes are called out here.
   release; every version failure now says how to fix it.
 - The `list-mutants` text listing stays one line per mutant when an original
   spans several lines. A top-level `-h` prints help.
+- **In-project symlinks and empty directories no longer make every mutant
+  "killed".** Workspace copies left out symlinks and directories without
+  files, so a test that read through `testdata/current -> v2` or wrote into an
+  empty `out/` failed in every workspace, and a failing test reads as a kill.
+  Relative symlinks that stay inside the project and empty directories are now
+  part of the copy; absolute and escaping links are still left out.
+- **`timeout_ms` is enforced for a command that closes its output**, and the
+  command's own exit status is used when a descendant keeps the pipes open.
+  A test command that redirected its output and kept running was awaited
+  without limit and then recorded as passed; one whose child held the pipes
+  was recorded as a timeout although it had exited.
+- **A command that prints more than 1 MiB is judged by its exit status.** It
+  used to be recorded as a compiler crash, so a passing but noisy suite failed
+  the baseline and noisy mutants were misclassified. Output beyond the limit
+  is dropped from the middle (head and tail are kept, with a marker line).
+- **Timed-out commands keep the output they produced**, in the report and in
+  JUnit.
+- **Compile failures are recognized from whole output lines.** Test output
+  that merely contained compiler-looking text could turn a test failure into
+  `compile_error`; a real compile error could be reported as `killed`.
+- **`errdefer_remove` produces valid Zig** (`errdefer {}`) for every errdefer
+  form.
+- **Reports are reproducible when a test panics.** The OS thread id in
+  `thread 12345 panic:` is normalized to `thread <tid>` in evidence excerpts.
+- **JUnit output explains its verdicts.** Killed, timed-out, crashed and
+  compile-error testcases carry the deciding command's output, and a failed
+  baseline shows which command failed and why. Both were empty.
+- **The text summary adds up.** It named only `killed` and `survived`
+  (`18 mutants: 8 killed, 7 survived`); every status that decided a mutant is
+  now listed (`..., 3 compile_error`).
+- **`run.duration_ms` is measured.** It was always `0`.
+- **Source files larger than 1 MiB** aborted `run` and `list-mutants` with
+  `ZNTL_SOURCE_READ_FAILED ... StreamTooLong`. Sources now have their own
+  64 MiB bound.
+- The README and REPORT_FORMAT examples show the `equivalent risk:` label the
+  text report prints (they said `likely focus:`).
+- **A `.zig-cache` that is a symlink out of the project stops the run** (exit
+  `4`, `ZNTL_SANDBOX_CREATE_FAILED`, naming the link) before any command runs.
+  The run used to continue, classify every mutant `invalid`, and exit `0`.
 
 ### Added
 
