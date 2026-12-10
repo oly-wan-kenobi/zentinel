@@ -32,7 +32,7 @@ Every command listed in `--help` is implemented. The frozen Phase 0 `dispatch` s
 
 ## External Zig binary requirement
 
-zentinel embeds the `std.zig.Ast` parser, so mutant *generation* never shells out to `zig`. The external `zig` binary is only needed to compile and run code. Each command falls into exactly one of three groups; a new command MUST be placed in one of them explicitly (this is the authoritative list — `FAILURE_MODES.md` F-001 references it):
+zentinel embeds the `std.zig.Ast` parser and the `std.zig.AstGen` lowering pass, so mutant *generation* never shells out to `zig`. The external `zig` binary is only needed to compile and run code. Each command falls into exactly one of three groups; a new command MUST be placed in one of them explicitly (this is the authoritative list — `FAILURE_MODES.md` F-001 references it):
 
 - **Require the external `zig` binary** — the command aborts before project analysis when `zig` is absent or its version is outside the pinned `0.17.1` policy:
   - `check` — exits `2` with `ZNTL_ZIG_NOT_FOUND` before analysis; reporting the discovered Zig's compatibility is the command's whole job.
@@ -42,7 +42,7 @@ zentinel embeds the `std.zig.Ast` parser, so mutant *generation* never shells ou
   - `version` — prints the discovered-Zig status as non-fatal environment info on stderr and still exits `0`.
   - the advisory AI commands `explain`, `suggest`, `review-tests`, and the doctest AI subcommands (`doctest explain` / `suggest` / `review-snapshot` / `suggest-missing` / `explain-survivor`) — use the discovered Zig only as a `supported`/`unknown` label.
 - **Do not use the external `zig` binary at all**:
-  - `list-mutants` — generates candidates with the embedded `std.zig.Ast` parser only; it never invokes `zig`, so it runs even when no `zig` is on `PATH`.
+  - `list-mutants` — generates candidates with the embedded `std.zig.Ast` parser and filters uncompilable ones with the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates"); it never invokes `zig`, so it runs even when no `zig` is on `PATH`.
   - `init` — writes `zentinel.toml`; no Zig is involved.
 
 ## Global Options

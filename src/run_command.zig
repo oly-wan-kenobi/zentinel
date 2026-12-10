@@ -22,6 +22,7 @@ const loop_boundary = @import("mutators/loop_boundary.zig");
 const runner = @import("runner.zig");
 const mutant_runner = @import("mutant_runner.zig");
 const semantic_filter = @import("semantic_filter.zig");
+const astgen_filter = @import("astgen_filter.zig");
 const report = @import("report.zig");
 const command = @import("command.zig");
 const test_selection = @import("test_selection.zig");
@@ -1263,7 +1264,11 @@ fn generateCandidates(arena: std.mem.Allocator, cfg: config.Config, files: []con
         }
         try kept.append(arena, c);
     }
-    const mutants = try mutant.sortAndDedupe(arena, kept.items);
+    // Last, and only over what the filters kept: drop candidates whose mutated
+    // file cannot pass AstGen (a guaranteed `compile_error`). Kept in lockstep
+    // with `list_mutants_command.generate`.
+    const compilable = try astgen_filter.dropUncompilable(arena, kept.items, files);
+    const mutants = try mutant.sortAndDedupe(arena, compilable);
     return .{ .mutants = mutants, .same_file_tests = same_file_tests };
 }
 

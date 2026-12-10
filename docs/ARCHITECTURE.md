@@ -162,7 +162,7 @@ The display ID is stable only within one report after canonical sorting. It is u
 5. Discover tests and baseline commands.
 6. Run baseline tests in an unmutated workspace copy of the project, the same copy every mutant workspace starts from, never in the developer's tree: a mutant is judged in a copy, so the passing baseline it is compared against has to come from a copy as well. Report v1 does not support baseline skipping; `baseline_required = false` is reserved until a future cache-proof contract exists.
 7. Generate mutants through the selected backend.
-8. Filter by include/exclude rules, operator settings, and safety constraints.
+8. Filter by include/exclude rules, operator settings, and safety constraints, then drop the control-flow candidates whose mutated file can no longer pass the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates").
 9. Select tests for each mutant.
 10. Run unmutated preflight for selected commands that were generated after baseline discovery, in the same unmutated workspace copy as the baseline.
 11. Apply one mutant in an isolated worktree or patch sandbox.

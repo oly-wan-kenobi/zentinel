@@ -211,7 +211,7 @@ fn flag() bool {
 | Allowed contexts | `orelse` expressions where replacement type-checks or failure is meaningful. |
 | Forbidden contexts | Existing `orelse unreachable`; test declarations by default. |
 | Equivalent risks | Tests never pass null; fallback is already unreachable through invariants. |
-| Compile expectation | `compiles` when `unreachable` coerces; otherwise `may_fail`. |
+| Compile expectation | `compiles` when `unreachable` coerces; otherwise `may_fail`. A fallback that is the only use of a name is not mutated (see "Uncompilable candidates"). |
 | Fixture requirements | Include null-covered and null-missing tests. |
 
 ### `optional_orelse_default`
@@ -247,7 +247,7 @@ fn flag() bool {
 | Allowed contexts | Error union catch expressions. |
 | Forbidden contexts | Existing `catch unreachable`; catch handlers whose side effects are the only intended mutation target for another operator. |
 | Equivalent risks | Error path never exercised; handler already terminates. |
-| Compile expectation | `may_fail`. Removing the catch handler can leave a captured resource (used only by that handler) unused, which Zig rejects, so a `compile_error` result is an expected outcome here, not a tool defect (M1). |
+| Compile expectation | `may_fail`. Removing the catch handler can leave a name used only by that handler (a parameter, capture, local, or label) unused, which Zig rejects; such a candidate is not generated (see "Uncompilable candidates"). A handler whose removal fails only in semantic analysis still yields a `compile_error` result, which is an expected outcome here, not a tool defect (M1). |
 | Fixture requirements | Include caught error path, success path, and handler side-effect example. |
 
 ### `error_catch_return`
@@ -295,7 +295,7 @@ fn flag() bool {
 | Allowed contexts | Error cleanup paths. |
 | Forbidden contexts | Tests by default; declaration-only bodies. |
 | Equivalent risks | Error path untested; cleanup not observable. |
-| Compile expectation | `may_fail` for scope-sensitive statements. |
+| Compile expectation | `may_fail` for scope-sensitive statements. An `errdefer` that is the only use of a local is not mutated (see "Uncompilable candidates"). |
 | Fixture requirements | Include allocator cleanup on error and success-only path. |
 
 ### `allocator_failure_path`
@@ -405,6 +405,24 @@ Compile errors are valid deterministic outcomes. A compile-error mutant is:
 Expected compile behavior in this document controls reporting language, not whether the candidate exists.
 
 When AST syntax alone cannot prove an optional/null, error-path, errdefer, integer-boundary, or loop-boundary rewrite preserves Zig grammar, the mutator must filter the candidate before execution rather than emitting a `compile_error` result. `compile_error` is reserved for a syntactically well-formed candidate patch that Zig rejects during the normal mutant run.
+
+### Uncompilable candidates
+
+`optional_orelse_unreachable`, `error_catch_unreachable`, and `errdefer_remove` replace an expression or a block with `unreachable` or `{}`. The replaced text is sometimes the only use of a function parameter, a capture, a block label, or a local (or the only mutation of a `var`), and Zig rejects that in AstGen, before semantic analysis:
+
+```zig
+pub fn pick(a: ?u8, fallback: u8) u8 {
+    return a orelse fallback; // `a orelse unreachable` -> error: unused function parameter
+}
+```
+
+Such a mutant can only ever be a `compile_error`, so it is not generated. For each candidate of these three operators whose replaced text names something, zentinel applies the candidate in memory and lowers the mutated file with the embedded `std.zig.AstGen` of the pinned Zig (the check `zig ast-check` performs); a candidate whose file no longer lowers is dropped. The rule is deterministic, uses no `zig` process, and is identical for `run` and `list-mutants`.
+
+- Only these three operators are checked. The other stable operators exchange one operator or literal for another and cannot orphan a name.
+- A file that does not lower even unmutated keeps all its candidates: the failure is then not evidence about the mutation.
+- Only AstGen-level rejections are filtered. A mutant that fails later, in semantic analysis (a type error, for example), is still generated and reported as `compile_error`.
+
+This does not make `expected_compile` decide existence: the label stays a reporting hint, and the filter acts only on the compiler front end's actual verdict for the mutated file.
 
 ## Equivalent Mutants
 

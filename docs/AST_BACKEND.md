@@ -53,6 +53,8 @@ Recorded surface (verified against an installed Zig `0.17.1`):
 | `Ast.nodes.items(.tag)`, `nodeMainToken`, `nodeData` | Node traversal. A loop counter becomes a `Node.Index` through `@fromBackingInt` (0.17's replacement for `@enumFromInt`). |
 | `Ast.tokens.items(.tag)`, `tokenStart`, `tokenSlice`, `firstToken`, `lastToken` | Token and span extraction. |
 | `fullContainerField`, `grouped_expression` `node_and_token` data | Operator-specific recognizers (tuple-field types, null-operand unwrapping). |
+| `std.zig.AstGen.generate(gpa, tree)`, `Zir.loweringFailed`, `Zir.hasCompileErrors` | Uncompilable-candidate filter: lowers a mutated file in memory to learn whether the compiler front end still accepts it. Requires an error-free tree. |
+| `std.zig.Tokenizer`, `std.zig.primitives.isPrimitive` | Same filter: decides whether the replaced text names anything that could be orphaned, so text such as `return null` needs no lowering. |
 
 ## Source Mapping Strategy
 
@@ -94,7 +96,7 @@ emits:
 | Precedence changes | Renderer tests for each operator. |
 | Same-file tests mutated accidentally | AST traversal excludes `test` bodies by default. |
 | Formatting churn | Minimal token replacement only. |
-| Context-free invalid mutants | Classify compile errors; add semantic filters only with tests. |
+| Context-free invalid mutants | Classify compile errors; add semantic filters only with tests. One such filter exists: candidates of `optional_orelse_unreachable`, `error_catch_unreachable`, and `errdefer_remove` whose mutated file no longer passes `std.zig.AstGen` are dropped (`src/astgen_filter.zig`, `docs/MUTATOR_SPEC.md` "Uncompilable candidates"). |
 
 ## Testing Requirements
 

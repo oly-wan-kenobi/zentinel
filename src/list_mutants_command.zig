@@ -17,6 +17,7 @@ const error_path = @import("mutators/error_path.zig");
 const integer_boundary = @import("mutators/integer_boundary.zig");
 const loop_boundary = @import("mutators/loop_boundary.zig");
 const run_command = @import("run_command.zig");
+const astgen_filter = @import("astgen_filter.zig");
 
 /// One eligible source file and its bytes (shared with the run command).
 pub const FileSource = run_command.FileSource;
@@ -117,7 +118,11 @@ pub fn generate(
         }
         try kept.append(arena, c);
     }
-    return mutant.sortAndDedupe(arena, kept.items);
+    // Same final step as the run command's generator, so the listing previews
+    // exactly the mutants a run executes: candidates whose mutated file cannot
+    // pass AstGen are dropped.
+    const compilable = try astgen_filter.dropUncompilable(arena, kept.items, files);
+    return mutant.sortAndDedupe(arena, compilable);
 }
 
 /// The text listing is one line per mutant. A span (or replacement) that

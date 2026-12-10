@@ -109,6 +109,11 @@ pub const test_selection = @import("test_selection.zig");
 /// compiled it). SEM-1b's TCE equivalence half was descoped (0 measured payoff).
 pub const semantic_filter = @import("semantic_filter.zig");
 
+/// AstGen pre-filter (deterministic core): drops candidates of the control-flow
+/// operators whose mutated file can no longer pass Zig's AstGen, so `run` and
+/// `list-mutants` never emit a guaranteed `compile_error`.
+pub const astgen_filter = @import("astgen_filter.zig");
+
 /// Shared error-code tokens (deterministic core).
 pub const error_codes = @import("error_codes.zig");
 
