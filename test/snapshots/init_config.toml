@@ -83,5 +83,5 @@ provider = "disabled"
 remote_allowed = false
 # Lines of source context before/after a mutant for prompts.
 source_context_lines = 4
-# Regex patterns redacted from prompt payloads.
+# Key-name patterns; the values assigned to matching keys are redacted from prompt payloads.
 redact_patterns = ["(?i)api[_-]?key", "(?i)token"]
