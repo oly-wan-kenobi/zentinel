@@ -117,9 +117,10 @@ test "config-aware init accepts --test-command" {
 }
 
 test "config-aware init rejects a --test-command that would inject TOML structure" {
-    // zentinel's TOML reader has no string escapes, so a `"` in --test-command
-    // would close the string and inject a SECOND array element (silently adding a
-    // command). The value is rejected with exit 2 and NO config is written.
+    // An unbalanced `"` in --test-command is not a valid command, and written
+    // raw it would close the TOML string and inject a SECOND array element
+    // (silently adding a command). The value is rejected with exit 2 and NO
+    // config is written.
     const out = dispatch(&[_][]const u8{ "init", "--force", "--test-command", "zig test\", \"evil" }, false);
     try std.testing.expectEqual(@as(u8, 2), out.exit_code);
     try std.testing.expect(out.error_code == .cli_invalid_option);
@@ -130,11 +131,14 @@ test "config-aware init rejects a --test-command that would inject TOML structur
     try std.testing.expectEqual(@as(u8, 2), nl.exit_code);
     try std.testing.expect(!nl.write_config);
 
-    // The embeddability predicate: ordinary commands (including backslashes, which
-    // the escape-free reader treats literally) are accepted; quotes and control
-    // bytes are rejected.
+    // The embeddability predicate is the shared command grammar: a value is
+    // accepted exactly when `check` would accept the written command. A bare
+    // backslash is not valid there (it must be quoted and escaped), so the old
+    // expectation that `C:\zig\zig.exe test` is embeddable described a config
+    // `check` then rejected.
     try std.testing.expect(zentinel.testCommandEmbeddable("zig build test -Dfoo=bar"));
-    try std.testing.expect(zentinel.testCommandEmbeddable("C:\\zig\\zig.exe test"));
+    try std.testing.expect(!zentinel.testCommandEmbeddable("C:\\zig\\zig.exe test"));
+    try std.testing.expect(zentinel.testCommandEmbeddable("'C:\\\\zig\\\\zig.exe' test"));
     try std.testing.expect(!zentinel.testCommandEmbeddable("a\" b"));
     try std.testing.expect(!zentinel.testCommandEmbeddable("a\tb"));
 }

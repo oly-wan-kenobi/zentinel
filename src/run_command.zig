@@ -121,6 +121,11 @@ pub const Options = struct {
     /// Adapter-injected per-mutant progress sink (stderr in the binary). Never
     /// set by `parseArgs`; the adapter leaves it null under `--quiet`.
     progress: ?Progress = null,
+    /// `--config <path>` / `--root <path>` written after `run` (docs/CLI_SPEC.md,
+    /// docs/CONFIG_SPEC.md). The adapter folds them into the leading globals with
+    /// `mergeLocalGlobals`; the deterministic run never reads them.
+    local_config: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
 /// Observation metadata supplied by the caller. Normalized in snapshots/tests.
@@ -355,7 +360,7 @@ pub const RunError = error{
     SourceFileMissing,
 } || std.mem.Allocator.Error;
 
-pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, InvalidReportFormat, InvalidJobs, InvalidMode, BackendNotInRun, ConflictingOptions, DuplicateOption };
+pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidReportFormat, InvalidJobs, InvalidMode, BackendNotInRun, ConflictingOptions, DuplicateOption };
 
 /// Tracks value-taking options seen during a single `parseArgs` pass so a
 /// repeated scalar flag (`--jobs 2 --jobs 4`, `--config a --config b`) is
@@ -373,6 +378,8 @@ const SeenScalars = struct {
     mode: bool = false,
     diff: bool = false,
     scope_files: bool = false,
+    config: bool = false,
+    root: bool = false,
 };
 
 /// Pure parser for Phase 1 `run` options (the argv following the `run` command).
@@ -401,7 +408,22 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
             // candidate and the run reports 0 mutants with a clean exit 0, masking a
             // mistyped name in CI.
             if (!config.isKnownOperator(args[i])) return error.UnknownOperator;
+            // A preview operator has no collector, so filtering by it can only
+            // ever report 0 mutants; that is a usage error too.
+            if (!config.isStableOperator(args[i])) return error.PreviewOperator;
             opts.operator_filter = args[i];
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            if (seen.config) return error.DuplicateOption;
+            seen.config = true;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.local_config = args[i];
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            if (seen.root) return error.DuplicateOption;
+            seen.root = true;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.local_root = args[i];
         } else if (std.mem.eql(u8, arg, "--mutant")) {
             if (seen.mutant) return error.DuplicateOption;
             seen.mutant = true;

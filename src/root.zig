@@ -160,26 +160,28 @@ pub const report_text = @import("report_text.zig");
 pub const report_jsonl = @import("report_jsonl.zig");
 pub const report_junit = @import("report_junit.zig");
 
-/// Whether a `--test-command` value can be safely embedded as a TOML basic-string
-/// array element in zentinel.toml. zentinel's TOML reader (src/config_toml.zig)
-/// has NO string escapes, so a value containing `"` would close the string early
-/// and inject extra array elements (e.g. `zig test", "evil` -> two commands), and
-/// a control byte (newline/tab/...) would malform the file. Such a value is
-/// unrepresentable; `dispatchInit` rejects it rather than write an injected or
-/// broken config. Backslash is read literally by the reader, so it is safe.
+/// Whether a `--test-command` value may be written to `[test] commands` by
+/// `init`: no control byte (tab included; docs/CLI_SPEC.md), and a command
+/// `zentinel check` accepts, i.e. valid in the shared shell-free grammar
+/// (`command.validate`, which also excludes the empty string). `"` and `\` are
+/// legal there and are escaped by `initConfigText`, so the written TOML decodes
+/// back to exactly this value.
 pub fn testCommandEmbeddable(value: []const u8) bool {
     for (value) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return command.validate(value) == null;
+}
+
+/// Whether a project name can be written as the `[project] name` value:
+/// non-empty, no `"`, and no control bytes (docs/CLI_SPEC.md). A backslash is
+/// allowed; `initConfigText` escapes it.
+pub fn projectNameEmbeddable(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
         if (c == '"' or c < 0x20 or c == 0x7f) return false;
     }
     return true;
-}
-
-/// Whether a project name can be embedded as the `[project] name` value in
-/// zentinel's escape-free TOML. Same byte constraint as `testCommandEmbeddable`
-/// (no `"`, no control bytes), plus non-empty: an empty inferred name would
-/// write a useless `name = ""`.
-pub fn projectNameEmbeddable(name: []const u8) bool {
-    return name.len > 0 and testCommandEmbeddable(name);
 }
 
 fn isZonNameChar(c: u8) bool {
@@ -208,16 +210,62 @@ fn zonQuotedValue(zon: []const u8, start: usize) ?[]const u8 {
     return value;
 }
 
-/// Best-effort extraction of the `.name` field value from `build.zig.zon`
-/// bytes, used by `init` to infer the generated `[project] name`. Recognizes
-/// the forms Zig writes: `.name = .foo`, `.name = .@"foo"`, and the legacy
-/// `.name = "foo"`. Purely lexical by design -- inference is a default, never a
-/// dependency on zon validity -- and returns a slice into `zon` or null.
+/// Index just past the zon string literal whose opening quote precedes `start`.
+fn skipZonString(zon: []const u8, start: usize) usize {
+    var j = start;
+    while (j < zon.len) : (j += 1) {
+        if (zon[j] == '\\') {
+            j += 1;
+        } else if (zon[j] == '"' or zon[j] == '\n') {
+            return j + 1;
+        }
+    }
+    return zon.len;
+}
+
+fn skipZonLine(zon: []const u8, start: usize) usize {
+    const nl = std.mem.findScalarPos(u8, zon, start, '\n') orelse return zon.len;
+    return nl + 1;
+}
+
+/// Best-effort extraction of the package `.name` field value from
+/// `build.zig.zon` bytes, used by `init` to infer the generated `[project]
+/// name`. Recognizes the forms Zig writes: `.name = .foo`, `.name = .@"foo"`,
+/// and the legacy `.name = "foo"`. Lexical by design -- inference is a default,
+/// never a dependency on zon validity -- but it only reads the package's own
+/// field: a `.name` inside a `//` comment, inside a string, or nested deeper
+/// than the top-level struct (a dependency's `.name`) is not the package name.
+/// Returns a slice into `zon` or null.
 pub fn projectNameFromZon(zon: []const u8) ?[]const u8 {
-    var search: usize = 0;
-    while (std.mem.findPos(u8, zon, search, ".name")) |idx| {
-        search = idx + ".name".len;
-        var j = search;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < zon.len) {
+        const c = zon[i];
+        if (i + 1 < zon.len and ((c == '/' and zon[i + 1] == '/') or (c == '\\' and zon[i + 1] == '\\'))) {
+            // A `//` comment or a `\\` multiline-string line runs to the newline.
+            i = skipZonLine(zon, i);
+            continue;
+        }
+        if (c == '"') {
+            i = skipZonString(zon, i + 1);
+            continue;
+        }
+        if (c == '{') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            depth -|= 1;
+            i += 1;
+            continue;
+        }
+        if (depth != 1 or c != '.' or !std.mem.startsWith(u8, zon[i..], ".name")) {
+            i += 1;
+            continue;
+        }
+        var j = i + ".name".len;
+        i = j;
         // `.names`/`.name_x` are different fields, not a match.
         if (j < zon.len and isZonNameChar(zon[j])) continue;
         j = skipZonWhitespace(zon, j);
@@ -243,25 +291,54 @@ fn replaceAlloc(arena: std.mem.Allocator, haystack: []const u8, needle: []const 
     return out;
 }
 
+/// Encode `value` as the contents of a TOML basic string: `\` and `"` are the
+/// only bytes the callers' gates let through that the reader would otherwise
+/// interpret (src/config_toml.zig decodes `\\` and `\"`).
+fn tomlEscape(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (value) |c| {
+        if (c == '\\' or c == '"') try out.append(arena, '\\');
+        try out.append(arena, c);
+    }
+    return out.toOwnedSlice(arena);
+}
+
 /// Render the deterministic default `zentinel.toml`, optionally substituting the
 /// baseline test command for config-aware `init --test-command` and the
-/// `[project] name` for `init --name` / adapter-side inference. Precondition:
-/// `dispatchInit` (or the adapter's `projectNameEmbeddable` gate) has rejected
-/// any value the escape-free TOML reader cannot embed, so the raw substitutions
-/// stay single quoted values and are injection-safe.
+/// `[project] name` for `init --name` / adapter-side inference. Both values are
+/// TOML-escaped, so the file decodes back to exactly the given strings. The
+/// gates (`testCommandEmbeddable`, `projectNameEmbeddable`) reject what cannot
+/// be represented; `initConfigIsValid` re-checks the rendered text before the
+/// adapter writes it.
 pub fn initConfigText(arena: std.mem.Allocator, test_command: ?[]const u8, name_override: ?[]const u8) ![]const u8 {
     var text: []const u8 = default_config;
     if (name_override) |name| {
         if (!std.mem.eql(u8, name, "example")) {
-            const replacement = try arena.print("name = \"{s}\"", .{name});
+            const replacement = try arena.print("name = \"{s}\"", .{try tomlEscape(arena, name)});
             text = try replaceAlloc(arena, text, "name = \"example\"", replacement);
         }
     }
     if (test_command) |cmd| {
-        const replacement = try arena.print("commands = [\"{s}\"]", .{cmd});
+        const replacement = try arena.print("commands = [\"{s}\"]", .{try tomlEscape(arena, cmd)});
         text = try replaceAlloc(arena, text, "commands = [\"zig build test\"]", replacement);
     }
     return text;
+}
+
+/// Whether a rendered init config is one `zentinel check` accepts: it loads
+/// (`config.load`) and every `[test] commands` entry is valid shell-free argv
+/// (`command.validate`). `init` refuses to write a config that fails this, so
+/// it can never leave behind a file the next command rejects.
+pub fn initConfigIsValid(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!bool {
+    var diag: config.Diagnostic = .{};
+    const cfg = config.load(arena, text, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return false,
+    };
+    for (cfg.test_commands) |c| {
+        if (command.validate(c) != null) return false;
+    }
+    return true;
 }
 
 /// Deterministic, snapshot-tested `--help` output. Mirrors test/snapshots/cli_help.txt.
@@ -323,6 +400,17 @@ const global_options_help =
     \\
 ;
 
+/// Trailing block for `check`, `run` and `list-mutants`, which also accept
+/// `--config`/`--root` after the command (docs/CLI_SPEC.md). Same leading empty
+/// line as global_options_help.
+const relocatable_global_options_help =
+    \\
+    \\
+    \\Global options: --config <path>, --root <path>, --no-color
+    \\(before the command, or after it; giving --config or --root twice is an error)
+    \\
+;
+
 /// Shared options block for the advisory AI commands (ai.command.SharedOptions).
 /// Leading empty line for the same concatenation reason as global_options_help.
 const ai_shared_options_help =
@@ -346,8 +434,10 @@ pub const run_help_text =
     \\  --mode <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
     \\                         override configured zig.modes for this invocation
     \\  --jobs <n>             worker count for parallel mutant execution
-    \\  --changed-only         mutate only files changed in the working tree (vs HEAD)
-    \\  --diff <ref>           mutate only files changed vs <ref> (e.g. main)
+    \\  --changed-only         mutate only files changed in the working tree (vs HEAD),
+    \\                         including untracked files git does not ignore
+    \\  --diff <ref>           mutate only files changed vs <ref> (e.g. main),
+    \\                         including untracked files git does not ignore
     \\  --scope-files <a,b>    mutate only this explicit comma-separated file list
     \\  --fail-on-survivors    exit 1 when survivors are present
     \\  --report <text|json|jsonl|junit>
@@ -356,7 +446,7 @@ pub const run_help_text =
     \\  --no-cache             disable zentinel result-cache reads and writes
     \\  --verbose              list every mutant in the text report
     \\  --quiet                print only the compact summary and suppress progress
-++ global_options_help;
+++ relocatable_global_options_help;
 
 pub const init_help_text =
     \\zentinel init - create zentinel.toml in the project root
@@ -369,6 +459,7 @@ pub const init_help_text =
     \\  --name <name>             project name (default: inferred from build.zig.zon or the directory name)
     \\  --test-command <command>  baseline test command written to [test] commands
     \\  --backend <ast>           mutation backend (init writes only the stable ast backend)
+    \\  --no-color                accepted for CLI uniformity; init output has no color
     \\
 ;
 
@@ -376,11 +467,11 @@ pub const check_help_text =
     \\zentinel check - validate config and environment
     \\
     \\Usage:
-    \\  zentinel [global options] check
+    \\  zentinel [global options] check [global options]
     \\
     \\Options:
-    \\  (none; check uses only the global options)
-++ global_options_help;
+    \\  (none; check takes only the global options and no positional argument)
+++ relocatable_global_options_help;
 
 pub const list_mutants_help_text =
     \\zentinel list-mutants - list generated mutants without running tests
@@ -391,8 +482,8 @@ pub const list_mutants_help_text =
     \\Options:
     \\  --operator <name>     list only one documented operator's candidates
     \\  --format <text|json>  select the listing rendering
-    \\  --backend <ast|zir>   candidate backend (zir is experimental and opt-in)
-++ global_options_help;
+    \\  --backend <ast|zir>   candidate backend (zir is experimental; default: backend.default)
+++ relocatable_global_options_help;
 
 pub const doctest_help_text =
     \\zentinel doctest - validate executable documentation
@@ -441,7 +532,7 @@ pub const version_help_text =
     \\  zentinel version
     \\
     \\Options:
-    \\  (none)
+    \\  --no-color   accepted for CLI uniformity; version output has no color
     \\
 ;
 
@@ -472,9 +563,9 @@ pub const default_config =
     \\
     \\# Project source set and identity.
     \\[project]
-    \\# Human-readable project name.
+    \\# Human-readable project name (default: the project root directory name).
     \\name = "example"
-    \\# Project root, relative to this config file.
+    \\# Project root, relative to the directory zentinel runs in (or --root).
     \\root = "."
     \\# Glob patterns for source files eligible for mutation.
     \\include = ["src/**/*.zig"]
@@ -495,7 +586,7 @@ pub const default_config =
     \\
     \\# Mutation backend selection.
     \\[backend]
-    \\# Primary backend (ast is the stable default).
+    \\# Backend `list-mutants` uses by default (`run` always uses ast).
     \\default = "ast"
     \\# Additional experimental backends to opt into (e.g. zir).
     \\experimental = []
@@ -540,7 +631,7 @@ pub const default_config =
     \\
     \\# Report output.
     \\[report]
-    \\# Report formats to emit: text, json, jsonl, junit.
+    \\# Report files written to output_dir: text, json, jsonl, junit.
     \\formats = ["text", "json"]
     \\# Report artifact directory.
     \\output_dir = "zig-out/zentinel"
@@ -587,6 +678,9 @@ pub const Outcome = struct {
     error_code: ErrorCode = .none,
     /// Offending command or option name for coded errors; slices into `args`.
     detail: []const u8 = "",
+    /// Static explanation printed after `detail` (`<detail>: <reason>`); empty
+    /// for a plain unknown command or option.
+    reason: []const u8 = "",
     /// When true, the adapter writes the init config to zentinel.toml.
     write_config: bool = false,
     /// Baseline test command for config-aware `init --test-command`; null uses the default template.
@@ -600,26 +694,47 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// An argv token that is an option rather than a command or a value: it starts
+/// with `-` and is longer than the bare `-`. Short forms count (`-h`, `-x`), so a
+/// leading `-h` is help and a leading `-x` is an unknown option, not an unknown
+/// command named `-x`.
 fn isOption(s: []const u8) bool {
-    return std.mem.startsWith(u8, s, "--");
+    return s.len > 1 and s[0] == '-';
+}
+
+fn isHelpOption(s: []const u8) bool {
+    return eq(s, "--help") or eq(s, "-h");
 }
 
 /// Pure CLI dispatch. `args` excludes the program name. `config_exists` reflects
 /// whether zentinel.toml already exists in the project root.
 pub fn dispatch(args: []const []const u8, config_exists: bool) Outcome {
     var i: usize = 0;
+    // The first leading `--config`/`--root`: syntactically a global option, but
+    // not one `version`/`init` own, so it is rejected once the command is known.
+    var unowned: ?[]const u8 = null;
 
     // Leading global options parse before command dispatch.
     while (i < args.len and isOption(args[i])) : (i += 1) {
         const opt = args[i];
-        if (eq(opt, "--help") or eq(opt, "-h")) {
+        if (isHelpOption(opt)) {
             return .{ .stdout = help_text };
         }
         if (eq(opt, "--no-color")) {
             // Accepted globally; non-colored output is unchanged.
             continue;
         }
-        // Unknown options (including not-yet-owned global ones) are usage errors.
+        if (eq(opt, "--config") or eq(opt, "--root")) {
+            // A missing value (or a following option) is a usage error naming the
+            // option; with a value it is skipped so a later `--help` still wins.
+            if (i + 1 >= args.len or isOption(args[i + 1])) {
+                return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = opt };
+            }
+            if (unowned == null) unowned = opt;
+            i += 1;
+            continue;
+        }
+        // Unknown options are usage errors.
         return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = opt };
     }
 
@@ -631,7 +746,16 @@ pub fn dispatch(args: []const []const u8, config_exists: bool) Outcome {
     const cmd = args[i];
     i += 1;
 
+    // No command this shell dispatches owns --config/--root; never silently
+    // ignore them.
+    if (unowned) |opt| return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = opt };
     if (eq(cmd, "version")) {
+        for (args[i..]) |arg| {
+            if (eq(arg, "--no-color")) continue;
+            // `version` takes no arguments; a stray one is a usage error rather
+            // than a silently ignored token (docs/CLI_SPEC.md).
+            return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = arg };
+        }
         return .{ .stdout = version_text };
     }
     if (eq(cmd, "init")) {
@@ -644,36 +768,53 @@ pub fn dispatch(args: []const []const u8, config_exists: bool) Outcome {
     return .{ .exit_code = 2, .error_code = .cli_unknown_command, .detail = cmd };
 }
 
+/// Reason text for a value-taking option that appears twice (docs/ERROR_CODES.md:
+/// `ZNTL_CLI_INVALID_OPTION` covers duplicated options). Letting the last value
+/// win would silently discard the first.
+pub const duplicate_option_reason = "option given more than once";
+/// Reason text for an option that needs a value but has none.
+pub const missing_value_reason = "missing option value";
+
+fn initUsage(detail: []const u8, reason: []const u8) Outcome {
+    return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = detail, .reason = reason };
+}
+
 fn dispatchInit(rest: []const []const u8, config_exists: bool) Outcome {
     var force = false;
     var test_command: ?[]const u8 = null;
     var name: ?[]const u8 = null;
+    var seen_backend = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const arg = rest[i];
         if (eq(arg, "--force")) {
             force = true;
+        } else if (eq(arg, "--no-color")) {
+            // Accepted for CLI uniformity; init output has no color.
         } else if (eq(arg, "--name")) {
+            if (name != null) return initUsage(arg, duplicate_option_reason);
             i += 1;
-            if (i >= rest.len) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = "--name" };
-            // Same escape-free-TOML embeddability gate as --test-command: a `"`
-            // or control byte would inject structure or malform the file.
-            if (!projectNameEmbeddable(rest[i])) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = "--name" };
+            if (i >= rest.len) return initUsage("--name", missing_value_reason);
+            // A name the TOML writer cannot represent (empty, or carrying a
+            // control byte) is rejected; `"` and `\` are escaped on write.
+            if (!projectNameEmbeddable(rest[i])) return initUsage("--name", "must be non-empty and free of control characters");
             name = rest[i];
         } else if (eq(arg, "--test-command")) {
+            if (test_command != null) return initUsage(arg, duplicate_option_reason);
             i += 1;
-            if (i >= rest.len) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = "--test-command" };
-            // Reject values that cannot be embedded in zentinel's escape-free TOML:
-            // a `"` would inject extra commands, a control byte would malform the
-            // file. Caught here so no "created zentinel.toml" is printed.
-            if (!testCommandEmbeddable(rest[i])) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = "--test-command" };
+            if (i >= rest.len) return initUsage("--test-command", missing_value_reason);
+            // The command must be one `check` and `run` will accept: a config
+            // that fails its own validation is never written.
+            if (!testCommandEmbeddable(rest[i])) return initUsage("--test-command", "must be a shell-free command without control characters (docs/CONFIG_SPEC.md, Test Section)");
             test_command = rest[i];
         } else if (eq(arg, "--backend")) {
+            if (seen_backend) return initUsage(arg, duplicate_option_reason);
+            seen_backend = true;
             i += 1;
-            if (i >= rest.len) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = "--backend" };
+            if (i >= rest.len) return initUsage("--backend", missing_value_reason);
             const value = rest[i];
             // init only writes the stable AST backend; it never enables experimental backends.
-            if (!eq(value, "ast")) return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = value };
+            if (!eq(value, "ast")) return initUsage(value, "init writes only the stable ast backend");
         } else {
             return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = arg };
         }
@@ -698,7 +839,71 @@ pub const Globals = struct {
     config_path: []const u8 = config_default_path,
     config_explicit: bool = false,
     root: []const u8 = ".",
+    root_explicit: bool = false,
 };
+
+/// A usage error the routing layer names precisely. The adapter prints
+/// `error[ZNTL_CLI_INVALID_OPTION]: <detail>[: <reason>]` and exits 2.
+pub const UsageError = struct {
+    /// Offending option or argument; slices into argv or a static string.
+    detail: []const u8,
+    /// Static explanation; empty for a plain unknown option.
+    reason: []const u8 = "",
+};
+
+pub const MergedGlobals = union(enum) {
+    globals: Globals,
+    usage_error: UsageError,
+};
+
+/// Reason text for `--config`/`--root` given both before and after the command.
+pub const global_local_conflict_reason = "given both before and after the command; pass it once";
+
+/// Fold a command-local `--config`/`--root` (written after the subcommand, as
+/// docs/CLI_SPEC.md and docs/CONFIG_SPEC.md document for `check`, `run` and
+/// `list-mutants`) into the leading globals. The same option on both sides of
+/// the command is a duplicate, never a silent last-one-wins.
+pub fn mergeLocalGlobals(globals: Globals, local_config: ?[]const u8, local_root: ?[]const u8) MergedGlobals {
+    var merged = globals;
+    if (local_config) |path| {
+        if (globals.config_explicit) return .{ .usage_error = .{ .detail = "--config", .reason = global_local_conflict_reason } };
+        merged.config_path = path;
+        merged.config_explicit = true;
+    }
+    if (local_root) |root| {
+        if (globals.root_explicit) return .{ .usage_error = .{ .detail = "--root", .reason = global_local_conflict_reason } };
+        merged.root = root;
+        merged.root_explicit = true;
+    }
+    return .{ .globals = merged };
+}
+
+/// Parse the argv tail of `check`, whose whole option surface is the shared
+/// `--config`/`--root`/`--no-color`. Anything else -- an unknown option or a
+/// positional argument -- is a usage error rather than a silently ignored token.
+fn routeCheck(globals: Globals, rest: []const []const u8) Route {
+    var local_config: ?[]const u8 = null;
+    var local_root: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const arg = rest[i];
+        if (eq(arg, "--no-color")) continue;
+        if (eq(arg, "--config") or eq(arg, "--root")) {
+            const slot = if (eq(arg, "--config")) &local_config else &local_root;
+            if (slot.* != null) return .{ .usage_error = .{ .detail = arg, .reason = duplicate_option_reason } };
+            if (i + 1 >= rest.len or isOption(rest[i + 1])) return .{ .usage_error = .{ .detail = arg, .reason = missing_value_reason } };
+            i += 1;
+            slot.* = rest[i];
+            continue;
+        }
+        const reason: []const u8 = if (isOption(arg)) "unknown check option" else "check takes no positional arguments";
+        return .{ .usage_error = .{ .detail = arg, .reason = reason } };
+    }
+    return switch (mergeLocalGlobals(globals, local_config, local_root)) {
+        .globals => |g| .{ .check = g },
+        .usage_error => |e| .{ .usage_error = e },
+    };
+}
 
 pub const ConfigPathError = error{ConfigOutsideRoot} || std.mem.Allocator.Error;
 
@@ -787,6 +992,9 @@ pub const Route = union(enum) {
     /// `<command> --help|-h`: the adapter prints `commandHelpText(topic)` to
     /// stdout and exits 0 without parsing the command's other options.
     command_help: HelpTopic,
+    /// A usage error found while routing (a duplicated global option, a stray
+    /// `check` argument): exit 2 with `ZNTL_CLI_INVALID_OPTION`.
+    usage_error: UsageError,
 };
 
 /// Map a command token to its per-command help topic; null for commands that
@@ -810,7 +1018,7 @@ fn helpTopicForCommand(cmd: []const u8) ?HelpTopic {
 /// `zentinel run --report json --help` prints help instead of running.
 fn containsHelpOption(rest: []const []const u8) bool {
     for (rest) |arg| {
-        if (eq(arg, "--help") or eq(arg, "-h")) return true;
+        if (isHelpOption(arg)) return true;
     }
     return false;
 }
@@ -825,25 +1033,29 @@ pub fn route(args: []const []const u8) Route {
     var i: usize = 0;
     while (i < args.len and isOption(args[i])) {
         const opt = args[i];
-        if (eq(opt, "--help") or eq(opt, "-h")) return .passthrough;
+        if (isHelpOption(opt)) return .passthrough;
         if (eq(opt, "--no-color")) {
             i += 1;
             continue;
         }
-        if (eq(opt, "--config")) {
+        if (eq(opt, "--config") or eq(opt, "--root")) {
             // A missing value, OR a following option (e.g. `--config --help`), falls
             // through to the frozen dispatch so its clear cli_invalid_option usage
-            // error wins instead of capturing the option as the config path.
+            // error wins instead of capturing the option as the value.
             if (i + 1 >= args.len or isOption(args[i + 1])) return .passthrough;
-            globals.config_path = args[i + 1];
-            globals.config_explicit = true;
-            i += 2;
-            continue;
-        }
-        if (eq(opt, "--root")) {
-            // Same guard as --config: never absorb a following option as the root value.
-            if (i + 1 >= args.len or isOption(args[i + 1])) return .passthrough;
-            globals.root = args[i + 1];
+            const is_config = eq(opt, "--config");
+            // A repeated global option is a usage error, never last-one-wins
+            // (docs/ERROR_CODES.md: ZNTL_CLI_INVALID_OPTION covers duplicates).
+            if (if (is_config) globals.config_explicit else globals.root_explicit) {
+                return .{ .usage_error = .{ .detail = opt, .reason = duplicate_option_reason } };
+            }
+            if (is_config) {
+                globals.config_path = args[i + 1];
+                globals.config_explicit = true;
+            } else {
+                globals.root = args[i + 1];
+                globals.root_explicit = true;
+            }
             i += 2;
             continue;
         }
@@ -859,7 +1071,7 @@ pub fn route(args: []const []const u8) Route {
     if (helpTopicForCommand(cmd)) |topic| {
         if (containsHelpOption(args[i + 1 ..])) return .{ .command_help = topic };
     }
-    if (eq(cmd, "check")) return .{ .check = globals };
+    if (eq(cmd, "check")) return routeCheck(globals, args[i + 1 ..]);
     if (eq(cmd, "run")) return .{ .run = .{ .globals = globals, .args = args[i + 1 ..] } };
     if (eq(cmd, "list-mutants")) return .{ .list_mutants = .{ .globals = globals, .args = args[i + 1 ..] } };
     if (eq(cmd, "doctest")) return .{ .doctest = .{ .globals = globals, .args = args[i + 1 ..] } };
@@ -867,8 +1079,12 @@ pub fn route(args: []const []const u8) Route {
     if (eq(cmd, "suggest")) return .{ .suggest = .{ .globals = globals, .args = args[i + 1 ..] } };
     if (eq(cmd, "review-tests")) return .{ .review_tests = .{ .globals = globals, .args = args[i + 1 ..] } };
     if (eq(cmd, "version")) {
-        // `version` does not own --config/--root; defer to dispatch when present.
-        if (globals.config_explicit or !eq(globals.root, ".")) return .passthrough;
+        // `version` owns no option but `--no-color`: a leading --config/--root or
+        // any trailing argument is rejected by the frozen dispatch.
+        if (globals.config_explicit or globals.root_explicit) return .passthrough;
+        for (args[i + 1 ..]) |arg| {
+            if (!eq(arg, "--no-color")) return .passthrough;
+        }
         return .version;
     }
     return .passthrough;

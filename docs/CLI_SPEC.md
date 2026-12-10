@@ -42,7 +42,7 @@ zentinel embeds the `std.zig.Ast` parser and the `std.zig.AstGen` lowering pass,
   - `version` — prints the discovered-Zig status as non-fatal environment info on stderr and still exits `0`.
   - the advisory AI commands `explain`, `suggest`, `review-tests`, and the doctest AI subcommands (`doctest explain` / `suggest` / `review-snapshot` / `suggest-missing` / `explain-survivor`) — use the discovered Zig only as a `supported`/`unknown` label.
 - **Do not use the external `zig` binary at all**:
-  - `list-mutants` — generates candidates with the embedded `std.zig.Ast` parser and filters uncompilable ones with the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates"); it never invokes `zig`, so it runs even when no `zig` is on `PATH`.
+  - `list-mutants` — the stable `ast` backend generates candidates with the embedded `std.zig.Ast` parser and filters uncompilable ones with the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates"); it never invokes `zig`, so it runs even when no `zig` is on `PATH`. The one exception is the experimental `zir` backend (`--backend zir`, or `backend.default = "zir"`): its source mapping is coupled to the pinned compiler, so it discovers `zig` and declines with `ZNTL_ZIG_NOT_FOUND` / `ZNTL_ZIG_UNSUPPORTED_VERSION` (exit `2`) when the toolchain is missing or not the pinned release. See `docs/ZIR_BACKEND.md`.
   - `init` — writes `zentinel.toml`; no Zig is involved.
 
 ## Global Options
@@ -53,13 +53,20 @@ zentinel embeds the `std.zig.Ast` parser and the `std.zig.AstGen` lowering pass,
 --no-color
 ```
 
-Global options parse before command dispatch. Unknown options fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`.
+Global options parse before command dispatch. Unknown options fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`; that includes an unknown short option such as `-x` (anything beginning with `-` is an option, never a command name). `-h` is the short form of `--help` at the top level and after a command.
 
 | Option | Applies to | Notes |
 | --- | --- | --- |
-| `--no-color` | all terminal output | Needed for stable help and error snapshots. |
-| `--config <path>` | `check`, `run`, `list-mutants`, `doctest` | Shared parser; command-specific behavior belongs to each command. |
-| `--root <path>` | `check` and other project commands | Normalizes project-relative paths before command dispatch. |
+| `--no-color` | every command | zentinel output carries no ANSI color, so the flag changes nothing; it is accepted before the command and after it (`init`, `version`, `check`, `run`, `list-mutants`, `doctest`) so scripts can pass it uniformly. |
+| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path and a symlink leading outside are refused). |
+| `--root <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | The selected root: the directory the config path and `project.root` are resolved against. Default: the current directory. Any spelling that names an existing directory is accepted (relative, absolute, with `..`, or a symlink). |
+
+Placement and repetition:
+
+- `--config` and `--root` may be written before the command (`zentinel --config ci.toml run`) or, for `check`, `run` and `list-mutants`, after it (`zentinel run --config ci.toml`). Both spellings mean the same thing.
+- Each may be given at most once. A repeat on either side of the command, or the same option on both sides, fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` — never a silent last-one-wins.
+- A command that does not own them (`init`, `version`) rejects them with `ZNTL_CLI_INVALID_OPTION`.
+- A `--root` that is empty or cannot be opened fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--root: could not open <path>: <reason>`) for every command, before any config is read.
 
 `--verbose` and `--quiet` are **not** global options: they are command-local to `zentinel run` (parsed after the subcommand, e.g. `zentinel run --verbose`) and select the text-report verbosity; `--quiet` additionally suppresses the per-mutant progress lines on stderr. They must not change deterministic JSON fields or hide errors/required evidence. See the `run` section below.
 
@@ -80,6 +87,8 @@ For `zentinel run`, a completed run's exit code is decided by the report summary
 - `4` when at least one mutant is `invalid` (zentinel could not generate or apply it). This applies with or without `--fail-on-survivors` and outranks `1`: a run that could not judge every mutant must not read as a clean result. The report is still written, and one `error:` line on stderr names the count.
 - `1` when `--fail-on-survivors` is set and at least one mutant `survived`.
 - `0` otherwise. `timeout`, `compile_error`, `compiler_crash`, and `skipped` mutants never change the exit code: a timeout is a detected mutant, and a mutant that does not compile is not evidence about the tests either way. They are counted in the JSON `summary` and named in the text summary line.
+
+An error no command handles ends the process with exit code `4` and exactly one stderr line, `error[ZNTL_INTERNAL_INVARIANT]: unhandled error: <name>` (or `...: out of memory`), never a Zig error trace. A failed write to stdout is reported as `error: could not write to stdout: <reason>` with the same exit code; when the reader simply closed the pipe (`zentinel list-mutants | head -1`) nothing is printed.
 
 AI-only commands never have their own exit code. An AI failure is a
 usage/advisory failure — it never alters a deterministic report — so it exits `2`
@@ -145,6 +154,8 @@ When Zig is missing, `zentinel version` exits `0`, prints zentinel version on st
 
 When Zig is missing, `zentinel check` exits `2` with `ZNTL_ZIG_NOT_FOUND`. When Zig is unsupported, `zentinel check` exits `2` with `ZNTL_ZIG_UNSUPPORTED_VERSION`.
 
+`version` takes no argument. Anything after it other than `--no-color` (`zentinel version extra`, `zentinel version --frobnicate`), and a leading `--config`/`--root`, fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` instead of being ignored.
+
 ## `init`
 
 Creates `zentinel.toml` in the project root.
@@ -164,18 +175,29 @@ Options:
 --name <name>
 --test-command <command>
 --backend <ast>
+--no-color
 ```
+
+`--name`, `--test-command` and `--backend` may each be given at most once; a repeat fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION`.
 
 `--force` is part of the initial CLI shell. `--test-command` and `--backend <ast>` are implemented after the config parser exists so their output can be validated against `docs/CONFIG_SPEC.md`. Before task 002, task 001 may reject those two options with `ZNTL_CLI_INVALID_OPTION`.
 
 The generated `[project] name` is inferred rather than hardcoded. Precedence:
 
 1. an explicit `--name <name>`;
-2. the `.name` field of `build.zig.zon` in the project root, recognizing the forms Zig writes (`.name = .foo`, `.name = .@"foo"`, and the legacy `.name = "foo"`); the zon read is best-effort and lexical, never a dependency on zon validity;
+2. the top-level `.name` field of `build.zig.zon` in the project root, recognizing the forms Zig writes (`.name = .foo`, `.name = .@"foo"`, and the legacy `.name = "foo"`); the zon read is best-effort and lexical, never a dependency on zon validity, but it skips comments and string literals and ignores a `.name` nested in another struct (a dependency's name is not the project's);
 3. the project root directory's basename;
 4. the template default `"example"`, used only when none of the above yields a usable name.
 
-A candidate name is usable only when it can be embedded in zentinel's escape-free TOML: non-empty, no `"`, and no control bytes (the same constraint as `--test-command`). An inferred candidate that fails the constraint falls through to the next source; an explicit `--name` that fails it is rejected with exit code `2` and `ZNTL_CLI_INVALID_OPTION`, and no config is written.
+A candidate name is usable when it is non-empty and holds no `"` and no control bytes. An inferred candidate that fails the constraint falls through to the next source; an explicit `--name` that fails it is rejected with exit code `2` and `ZNTL_CLI_INVALID_OPTION`, and no config is written.
+
+`--test-command` must be a command `zentinel check` accepts: valid in the shell-free grammar of `docs/CONFIG_SPEC.md` (so not empty, not blank, and free of pipes, redirects and `NAME=value` prefixes) and free of control bytes. Anything else is rejected with exit code `2` and `ZNTL_CLI_INVALID_OPTION`, and no config is written.
+
+`init` never writes a config the next command rejects:
+
+- the name and the command are written as TOML basic strings with `\` and `"` escaped, so a name such as `my\proj` or a command such as `zig test 'src/a\ b.zig'` reads back as exactly the given value;
+- the rendered file is validated with the config loader and the command grammar before it is written; a rendering that does not validate is an internal error (exit code `4`, `ZNTL_INTERNAL_INVARIANT`) and nothing is written;
+- `created zentinel.toml` is printed only after the file was written. A write that fails (`zentinel.toml` is a directory, the project root is not writable) exits `2` with `ZNTL_CONFIG_IO_FAILED`, and a `zentinel.toml` that is a symlink leaving the project root is refused, in both cases without the success line.
 
 `init` must not enable AI or experimental backends by default.
 
@@ -188,8 +210,13 @@ Validates:
 - test commands
 - include/exclude globs
 - report output directory
+- what only the filesystem can answer: `project.root` names a directory that can be opened, `report.output_dir` does not leave the project root through a symlink, and every `project.workspace_siblings` entry exists
 
-It does not generate or run mutants.
+It does not generate or run mutants. `check` passes only a config `run` and `list-mutants` accept: a config that those commands refuse must fail `check` with the same code.
+
+`check` takes only the global options `--config <path>`, `--root <path>` and `--no-color`, before or after the command name. Any other option and any positional argument (`zentinel check --frobnicate`, `zentinel check bogus`) fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` instead of being ignored.
+
+A config that exists but cannot be read — it is a directory, it is unreadable, or it is larger than the 1 MiB config limit — fails with `ZNTL_CONFIG_IO_FAILED`, not `ZNTL_CONFIG_NOT_FOUND`. Every command that loads the config reports these the same way, and every config diagnostic names the config path, the line and the key (`docs/CONFIG_SPEC.md`, Validation Rules).
 
 ## `list-mutants`
 
@@ -201,15 +228,24 @@ Useful options:
 --backend <ast|zir>
 --operator <name>
 --format <text|json>
+--config <path>
+--root <path>
+--no-color
 ```
+
+Each value-taking option may be given at most once; a repeat fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION`.
+
+`--operator <name>` must name an operator the selection can produce. An unknown name, a preview operator (documented in `docs/MUTATOR_SPEC.md` but not emitted yet) and a stable operator that `[mutators] enabled` does not include all fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`; none of them is reported as `0 mutants` with exit code `0`. The same rule applies to `run --operator`.
+
+The text listing is one line per mutant followed by the count line. Line breaks and other control bytes in a file name, an original or a replacement are written as escapes (`\n`, `\r`, `\t`, `\xNN`), so a multi-line original (an `errdefer` block) cannot break the line-oriented format. `--format json` carries the exact bytes.
+
+Source discovery opens only directories that can hold an eligible file: a directory `project.exclude` covers, or that no `project.include` pattern reaches, is never read. A directory that may hold eligible sources and cannot be read fails `list-mutants` and `run` with exit code `2` and `ZNTL_SOURCE_READ_FAILED` naming it; it is never skipped silently.
 
 Experimental backends require explicit opt-in.
 
-The `text` listing is one line per mutant (`<id> <operator> <file>:<line>:<column> <original> -> <replacement>`) followed by a `<n> mutants` count line. An `original` or `replacement` that spans several lines is shown as its first line followed by ` ... (+N lines)`; the exact text is in the `json` listing.
+`list-mutants --backend zir` selects the experimental ZIR backend; `--backend ast` remains the stable path. Without `--backend`, the listing uses `backend.default` from the config. Passing `--backend zir` is itself the explicit opt-in; `backend.default = "zir"` additionally requires `backend.experimental` to list `zir` (`docs/CONFIG_SPEC.md`). (The `air` backend was retired: AIR-level mutation mapping is infeasible without Zig's `Sema` stage.)
 
-`list-mutants --backend zir` selects the experimental ZIR backend; `--backend ast` remains the stable path. (The `air` backend was retired: AIR-level mutation mapping is infeasible without Zig's `Sema` stage.)
-
-`--backend` is **`list-mutants`-only**. `--backend zir` does **real ZIR lowering for every binary-operator mutation** (task 056, Phases 1-3): it lowers each source file to ZIR via `std.zig.AstGen` and recognizes `equality_swap`/`comparison_boundary` (from `cmp_*`), `logical_and_or` (from `bool_br_and`/`bool_br_or`), and `arithmetic_add_sub`/`arithmetic_mul_div` (from `add`/`sub`/`mul`/`div`) sites, in exact differential parity with the AST recognizers; every other operator and every AstGen-injected operator is an out-of-report diagnostic, never a mutant. The remaining operators are AST-only **by principle**: literal mutations (`boolean_literal`, `integer_literal_boundary`) lower to operand refs (no instruction), and control-flow ones (`error_catch_unreachable`, `optional_orelse_unreachable`, `errdefer_remove`, `loop_boundary`) desugar into multi-instruction patterns the AST node recognizes more cleanly. ZIR is `experimental`, opt-in, and affects only the `list-mutants` listing — never `run`.
+`--backend` is **`list-mutants`-only**. `--backend zir` does **real ZIR lowering for every binary-operator mutation** (task 056, Phases 1-3): it lowers each source file to ZIR via `std.zig.AstGen` and recognizes `equality_swap`/`comparison_boundary` (from `cmp_*`), `logical_and_or` (from `bool_br_and`/`bool_br_or`), and `arithmetic_add_sub`/`arithmetic_mul_div` (from `add`/`sub`/`mul`/`div`) sites, checked against the AST recognizers by the differential oracle; every other operator and every AstGen-injected operator is an out-of-report diagnostic, never a mutant. The ZIR listing honors the same selection as the stable one (`[mutators] enabled` and `--operator`). It is never silently shorter than the stable listing: a site the AST backend lists that ZIR did not recover, and a file AstGen rejects (which then contributes no ZIR candidates), are each reported as a diagnostic (`docs/ZIR_BACKEND.md`). The remaining operators are AST-only **by principle**: literal mutations (`boolean_literal`, `integer_literal_boundary`) lower to operand refs (no instruction), and control-flow ones (`error_catch_unreachable`, `optional_orelse_unreachable`, `errdefer_remove`, `loop_boundary`) desugar into multi-instruction patterns the AST node recognizes more cleanly. ZIR is `experimental`, opt-in, and affects only the `list-mutants` listing — never `run`.
 
 ## `run`
 
@@ -219,6 +255,7 @@ Useful options:
 
 ```text
 --config <path>
+--root <path>
 --operator <name>
 --mutant <id>
 --mode <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
@@ -260,8 +297,9 @@ A documented option must not be silently ignored; command dispatch must reject u
 
 | Option | Notes |
 | --- | --- |
-| `--config <path>` | Reuses the shared config-path parser. |
-| `--operator <name>` | Filters candidates to one documented operator. |
+| `--config <path>` | Reuses the shared config-path parser; accepted before or after `run`, at most once. |
+| `--root <path>` | The selected root; accepted before or after `run`, at most once. |
+| `--operator <name>` | Filters candidates to one documented operator. The operator must be stable and enabled in `[mutators] enabled`; otherwise the run fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (see `list-mutants`). |
 | `--mutant <id>` | Runs one durable mutant ID after candidate generation. |
 | `--fail-on-survivors` | Changes the run command exit code to `1` when survivors are present. Only `survived` mutants count; see "Exit Codes" for the other statuses. |
 | `--report <text|json|jsonl|junit>` | Selects the stdout report rendering. |
@@ -269,11 +307,15 @@ A documented option must not be silently ignored; command dispatch must reject u
 | `--no-cache` | Disables zentinel result-cache reads and writes for the invocation; Zig build-cache isolation is handled by the runner and worker pool. |
 | `--jobs <n>` | Overrides normalized `run.jobs` for the invocation. |
 | `--mode <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` | Overrides configured `zig.modes` for a single-mode run. The baseline also runs in that mode, so a suite that fails only in that mode is reported as `baseline_failed` (exit `3`), not as killed mutants. |
-| `--changed-only` | Restricts the run to source files changed in the working tree, derived from git. |
-| `--diff <ref>` | Restricts the run to source files changed relative to the given git ref (e.g. a branch or commit). |
-| `--scope-files <list>` | Restricts the run to an explicit comma-separated list of source files. |
+| `--changed-only` | Restricts the run to source files changed in the working tree relative to `HEAD`, derived from git, plus untracked files git does not ignore. |
+| `--diff <ref>` | Restricts the run to source files changed relative to the given git ref (e.g. a branch or commit), plus untracked files git does not ignore. |
+| `--scope-files <list>` | Restricts the run to an explicit comma-separated list of source files. Entries are project-relative and compared in canonical form, so `./src/a.zig` and `src/a.zig` name the same file. An entry that matches no eligible source file is announced with a stderr note. |
 
 `--changed-only`, `--diff <ref>`, and `--scope-files <list>` are three mutually exclusive ways to derive a single diff scope. Combining any two of them is ambiguous (which base or list wins?) and is rejected deterministically with exit code `2`. When a derived scope matches no eligible source files, the run proceeds with 0 mutants and emits the advisory `ZNTL_DIFF_SCOPE_EMPTY` note on stderr; when changed files cannot be derived from git, it fails with `ZNTL_DIFF_SCOPE_FAILED`.
+
+The git-derived scopes read file names exactly as git stores them (NUL-separated, never C-quoted), so a path with a space, a quote or a non-ASCII character stays in scope. A new file is part of a change before it is ever staged, so untracked files are included unless `.gitignore` (or another git exclude) covers them.
+
+`run` writes the canonical JSON report to `report.output_dir` (or `--output`), plus one artifact file per format listed in `report.formats` (`docs/CONFIG_SPEC.md`, Report Section). `--report` selects only what is printed to stdout. When `backend.default` is not `ast`, `run` says on stderr that it uses the stable AST backend regardless.
 
 Default text output emphasizes survivors and diagnostics, not percentages.
 

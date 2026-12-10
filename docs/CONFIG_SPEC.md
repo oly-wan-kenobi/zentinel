@@ -16,6 +16,8 @@ The CLI may accept an explicit path:
 zentinel run --config path/to/zentinel.toml
 ```
 
+`--config` may be written before or after `check`, `run` and `list-mutants` (`docs/CLI_SPEC.md`). The path is relative to the selected root (`--root`, default: the current directory) and must stay inside it. The file is read with a 1 MiB limit; a config that exists but cannot be read (a directory, an unreadable file, a larger file) fails with `ZNTL_CONFIG_IO_FAILED`.
+
 ## Minimal Config
 
 ```toml config
@@ -32,12 +34,20 @@ Phase 0 config parsing uses the deterministic in-tree TOML subset required by `d
 
 Supported syntax:
 
-- tables such as `[project]`
+- tables such as `[project]` (whitespace inside the brackets is allowed: `[ project ]`)
 - string values
 - boolean values
 - integer values
 - arrays of strings
 - comments beginning with `#`
+
+The subset is strict where TOML is strict, so a config zentinel accepts means the same thing to any TOML reader:
+
+- a table header stands alone on its line (`[project] name = "x"` is an error) and each table may be defined once;
+- every key belongs to a table; a key before the first header is rejected;
+- an unknown table is rejected even when it holds no key;
+- an integer has no leading zeros (`007` is an error);
+- a string holds no raw control bytes (NUL, a raw newline, ESC, ...); write an escape instead.
 
 Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG_INVALID_VALUE`; agents must not add a TOML dependency only to support syntax outside this subset.
 
@@ -48,9 +58,9 @@ Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG
 
 # Project source set and identity.
 [project]
-# Human-readable project name.
+# Human-readable project name (default: the project root directory name).
 name = "example"
-# Project root, relative to this config file.
+# Project root, relative to the directory zentinel runs in (or --root).
 root = "."
 # Glob patterns for source files eligible for mutation.
 include = ["src/**/*.zig"]
@@ -69,7 +79,7 @@ modes = ["Debug"]
 
 # Mutation backend selection.
 [backend]
-# Primary backend (ast is the stable default).
+# Backend `list-mutants` uses by default (`run` always uses ast).
 default = "ast"
 # Additional experimental backends to opt into (e.g. zir).
 experimental = []
@@ -114,7 +124,7 @@ directory = ".zig-cache/zentinel"
 
 # Report output.
 [report]
-# Report formats to emit: text, json, jsonl, junit.
+# Report files written to output_dir: text, json, jsonl, junit.
 formats = ["text", "json"]
 # Report artifact directory.
 output_dir = "zig-out/zentinel"
@@ -161,13 +171,28 @@ ZNTL_CONFIG_UNKNOWN_KEY
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | directory name | Human-readable project name. |
-| `root` | string | `.` | Project root relative to config file. |
+| `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). |
+| `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty. |
 | `include` | list(string) | `["src/**/*.zig"]` | Source files eligible for mutation. |
 | `exclude` | list(string) | `[".zig-cache/**", "zig-out/**", "test/**"]` | Paths excluded from mutation. |
 | `workspace_siblings` | list(string) | `[]` | Entries of the exact form `../<name>`: one directory or file beside the project root that the package's build reads through `..` (a `build.zig.zon` path dependency, a `b.path("../x")`). Each per-mutant workspace is a copy of the project root alone, so without this such a build fails in every workspace. zentinel links each entry beside the run's workspaces (a relative symlink, never a copy) so `../<name>` resolves from inside every copy; `zentinel check` and `zentinel run` refuse with `ZNTL_CONFIG_INVALID_VALUE` when an entry is not present beside the project root, and a link that cannot be made classifies the mutant `invalid`, never `killed`. Any other shape (`core`, `../../x`, `../x/y`, `..`, an absolute path) is rejected. |
 
 Paths are interpreted relative to project root and normalized to `/`.
+
+`project.root` is resolved against the selected root, not against the directory that holds the config file. In the default layout (`zentinel.toml` in the directory zentinel runs in, no `--root`) the two are the same directory. They differ only when `--config` names a file in a subdirectory: `zentinel --config ci/zentinel.toml run` with `root = "."` mutates the current directory, not `ci/`. This is what lets one repository keep several configs (a dogfood config under `test/fixtures/`, a CI config under `ci/`) that all describe the same tree.
+
+Pattern syntax for `include` and `exclude`:
+
+- `*` matches any run of characters inside one path segment; `**` as a whole segment matches any number of segments, including none. Nothing else is a wildcard.
+- `?`, `[`, `]`, `{` and `}` are rejected with `ZNTL_CONFIG_INVALID_VALUE`, as is an empty pattern: zentinel does not implement those glob forms and will not match them literally by surprise.
+- a pattern without a wildcard names a file or a directory; a directory pattern covers everything below it, so `exclude = ["src/gen"]` and `exclude = ["src/gen/**"]` exclude the same files.
+- patterns are stored in canonical form: `./src/x`, `src//x` and `src/x/` are all `src/x`. On POSIX a backslash is an ordinary file-name character, not a separator.
+
+Discovery rules that do not depend on the patterns:
+
+- `.zig-cache`, `zig-out` and `.git` directories are never descended into, at any depth, whatever `include` says. zentinel's own per-mutant workspace copies live under `.zig-cache`; mutating them, or racing their teardown, is never what a config means. This is a fixed rule of discovery, separate from the editable `exclude` default below.
+- a directory that `exclude` covers, or that no `include` pattern can reach, is not opened at all, so an unreadable directory outside the source set cannot fail a command.
+- a directory that may hold eligible sources and cannot be read fails the command with `ZNTL_SOURCE_READ_FAILED`.
 
 Each eligible source file is read whole. One file may be at most 64 MiB; `run` and `list-mutants` reject a larger one with `ZNTL_SOURCE_READ_FAILED` and exit `2`. Large generated sources below that bound are mutated like any other file; list a file under `exclude` to keep it out.
 
@@ -195,7 +220,7 @@ Multiple `zig.modes` entries are accepted and drive the safety-mode matrix. The 
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `default` | enum | `ast` | Primary backend. |
+| `default` | enum | `ast` | The backend `list-mutants` uses when `--backend` is not given. `run` always uses the stable `ast` backend and prints a stderr note when this key names another one. |
 | `experimental` | list(enum) | `[]` | Additional experimental backends. |
 
 Allowed backend values:
@@ -205,7 +230,7 @@ ast
 zir
 ```
 
-`zir` is rejected unless explicitly listed in `experimental` or selected by an experimental CLI flag. The experimental CLI backend flag is `list-mutants --backend zir`. (The `air` backend was retired: AIR-level mutation mapping is infeasible without Zig's `Sema` stage.)
+`zir` is rejected unless explicitly listed in `experimental` or selected by an experimental CLI flag. The experimental CLI backend flag is `list-mutants --backend zir`: passing it is the opt-in for that invocation, with or without `experimental = ["zir"]`. `default = "zir"` in a config always needs `experimental = ["zir"]` beside it. (The `air` backend was retired: AIR-level mutation mapping is infeasible without Zig's `Sema` stage.)
 
 ## Mutators Section
 
@@ -263,6 +288,8 @@ Semantics:
 - quoting only groups literal text; it does not enable shell expansion
 - backslash escaping is valid only inside quoted fields and only for `\`, `'`, `"`, and a literal space
 - unmatched quotes, trailing escapes, and unsupported escapes are invalid command syntax
+- a field is exactly one `bare`, one `single_quoted` or one `double_quoted` token, as the grammar says: `bu"il"d`, `"a"'b'` and an unescaped quote of the other kind inside a quoted field (`"it's"`) are invalid. Write `"it\'s"`.
+- control bytes (NUL, newline, carriage return, DEL, ...) are invalid everywhere; a tab is spacing between fields and literal text inside a quoted field. The operating system's argv is NUL-terminated, so a NUL would silently truncate the argument the config shows.
 
 The parser rejects shell features instead of approximating them:
 
@@ -270,7 +297,7 @@ The parser rejects shell features instead of approximating them:
 - redirects: `<`, `>`
 - command substitution or variable expansion: `$`, backtick
 - glob expansion: `*`, `?`, `[`, `]`, `{`, `}`
-- environment-variable assignment prefixes such as `FOO=bar zig test`
+- environment-variable assignment prefixes such as `FOO=bar zig test`: a first field of the form `NAME=...` where `NAME` is a valid variable name (`[A-Za-z_][A-Za-z0-9_]*`). A path that merely contains `=` (`./a=b/zig`) is an ordinary command.
 - command grouping or subshell syntax: `(`, `)`
 - command chaining such as `&&`, `||`, or `;`
 
@@ -295,14 +322,21 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Enables deterministic cache. |
-| `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root. Must stay within the project root: an absolute path or a `..` segment is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
+| `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root, stored in canonical form (`./x/` is `x`). Must stay within the project root and must not be the project root itself: an absolute path, a `..` segment, an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
 
 ## Report Section
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `formats` | list(enum) | `["text", "json"]` | Report formats to emit. |
-| `output_dir` | string | `zig-out/zentinel` | Report artifact directory. |
+| `formats` | list(enum) | `["text", "json"]` | Report artifact files `run` writes to `output_dir`, one per listed format: `text` → `report.txt`, `json` → `report.json`, `jsonl` → `report.jsonl`, `junit` → `report.junit.xml`. Must not be empty. |
+| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). |
+
+What `formats` does and does not control:
+
+- The canonical JSON report (`report.json`) is always written, whether or not `json` is listed: `--input-report` consumers and the advisory AI commands read it back.
+- Each other listed format is written beside it under its fixed file name. The text artifact is the default (neither `--verbose` nor `--quiet`) rendering.
+- `--report <format>` selects only what `run` prints to stdout; it neither adds nor removes an artifact file.
+- `--output <path>` relocates the canonical JSON report only. The other artifacts stay in `output_dir`.
 
 ## AI Section
 
@@ -320,8 +354,8 @@ The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to 
 
 Config validation must reject:
 
-- unknown top-level sections
-- unknown keys
+- unknown top-level sections, including an empty one
+- unknown keys, and keys outside any section
 - unsupported Zig version values
 - experimental backend without opt-in
 - negative timeouts
@@ -331,6 +365,10 @@ Config validation must reject:
 - `ai.provider = "remote"` unless `ai.remote_allowed = true`, reported as `ZNTL_CONFIG_INVALID_VALUE`
 - output directory outside project root unless explicitly allowed by future policy
 - cache directory outside project root (`cache.directory` absolute or containing `..`)
+- an output or cache directory that is the project root itself (empty or `.`)
+- an empty `project.root`
+- an `include` or `exclude` pattern that is empty or uses `?`, `[`, `]`, `{` or `}`
+- an empty `report.formats`
 - mutator names not defined in `MUTATOR_SPEC.md`
 - non-positive worker counts
 - a `test.env_passthrough` entry that is empty or carries `=`
@@ -338,6 +376,14 @@ Config validation must reject:
 
 The CLI `--output <path>` override inherits this same project-root restriction as `report.output_dir`; CLI and config output paths must not diverge on sandbox boundary behavior.
 
-Validation errors should include the config path and key.
+Validation errors include the config path, the line and the key. Every command that loads the config prints the same single line:
+
+```text
+error[<CODE>]: <config path>[:<line>]: <message>[ [<section>.<key>]]
+```
+
+for example `error[ZNTL_CONFIG_UNKNOWN_KEY]: ci/zentinel.toml:3: unknown config section or key [project.bogus]`. The line is the line of the offending key, table header or token.
+
+Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened, `report.output_dir` must not leave the project root through a symlink, and every `project.workspace_siblings` entry must exist.
 
 AI command-line overrides are validated after config normalization. Passing `--ai-provider remote` while the normalized config has `remote_allowed = false` fails with `ZNTL_AI_PROVIDER_NOT_ALLOWED`; a persisted config that directly selects `provider = "remote"` with `remote_allowed = false` fails config validation with `ZNTL_CONFIG_INVALID_VALUE`.

@@ -1459,3 +1459,45 @@ test "regression: a valid source file larger than 1 MiB is mutated, not rejected
     try expectEqual(@as(u8, 0), run.exit_code);
     try expectEqualStrings("survived", try onlyMutantStatus(run.report));
 }
+
+// With `.zig-cache` pointing out of the project no workspace may be created
+// (and nothing deleted) through it. The run stops before the baseline; it used
+// to continue, classify every mutant `invalid`, and exit 0.
+test "regression: a .zig-cache symlink that leaves the project stops the run and is named" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // symlinks
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/keep.txt", .data = "keep" });
+    var project = try tmp.dir.openDir(io, "project", .{ .iterate = true });
+    defer project.close(io);
+    try writeScriptProject(a, io, project, "exit 0\n", 30000);
+    try project.symLink(io, try absTmpPath(a, tmp, "outside"), ".zig-cache", .{});
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run", "--report", "json" },
+        .cwd = .{ .dir = project },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 4);
+    try expect(std.mem.find(u8, result.stderr, "error[ZNTL_SANDBOX_CREATE_FAILED]") != null);
+    try expect(std.mem.find(u8, result.stderr, ".zig-cache/zentinel/workspaces leaves the project root through a symlink") != null);
+    // No report claims a result, and the directory behind the link is untouched.
+    try expectEqualStrings("", result.stdout);
+    var outside = try tmp.dir.openDir(io, "outside", .{ .iterate = true });
+    defer outside.close(io);
+    var it = outside.iterate();
+    var entries: usize = 0;
+    while (try it.next(io)) |entry| {
+        entries += 1;
+        try expectEqualStrings("keep.txt", entry.name);
+    }
+    try expectEqual(@as(usize, 1), entries);
+}

@@ -1,10 +1,12 @@
 // Layer: deterministic_core
 //
 // Deterministic in-tree TOML subset parser for zentinel.toml.
-// Supports exactly: `[section]` tables, bare keys, double-quoted strings (with
-// the TOML basic escapes `\\ \" \n \t \r`; any other escape is a parse error),
-// `true`/`false` booleans, base-10 integers, arrays of strings (single- or
-// multi-line), and `#` comments. Anything outside this subset is a parse error.
+// Supports exactly: `[section]` tables (each at most once, alone on its line),
+// bare keys, double-quoted strings (with the TOML basic escapes
+// `\\ \" \n \t \r`; any other escape is a parse error, as is a raw control
+// byte other than tab), `true`/`false` booleans, base-10 integers without
+// leading zeros, arrays of strings (single- or multi-line), and `#` comments.
+// Anything outside this subset is a parse error.
 // No external TOML dependency (docs/DEPENDENCY_POLICY.md).
 const std = @import("std");
 
@@ -22,8 +24,17 @@ pub const Entry = struct {
     line: usize,
 };
 
+/// A `[section]` header as written, including one that holds no keys.
+pub const Section = struct {
+    name: []const u8,
+    line: usize,
+};
+
 pub const Document = struct {
     entries: []const Entry,
+    /// Every table header in file order, so a consumer can reject an unknown
+    /// table even when it is empty.
+    sections: []const Section = &.{},
 };
 
 pub const Diagnostic = struct {
@@ -106,10 +117,27 @@ const Parser = struct {
                 return text;
             }
             if (c == '\\') return try self.readStringEscaped(start);
-            if (c == '\n') return self.fail("unterminated string");
+            if (self.atLineEnd()) return self.fail("unterminated string");
+            if (isRawControl(c)) return self.fail(control_in_string);
             self.advance();
         }
         return self.fail("unterminated string");
+    }
+
+    const control_in_string = "control character in string; write it as an escape (\\n, \\t, \\r)";
+
+    /// TOML forbids raw control bytes other than tab inside a basic string. A
+    /// stray NUL would otherwise survive into a command argv, which the OS
+    /// truncates at the NUL.
+    fn isRawControl(c: u8) bool {
+        return (c < 0x20 and c != '\t') or c == 0x7f;
+    }
+
+    /// Whether the string being read runs into the end of its line (LF or CRLF).
+    fn atLineEnd(self: *Parser) bool {
+        const c = self.peek();
+        if (c == '\n') return true;
+        return c == '\r' and self.i + 1 < self.src.len and self.src[self.i + 1] == '\n';
     }
 
     /// Decode a basic string containing at least one escape. `start` is the first
@@ -125,7 +153,8 @@ const Parser = struct {
                 self.advance();
                 return try buf.toOwnedSlice(self.arena);
             }
-            if (c == '\n') return self.fail("unterminated string");
+            if (self.atLineEnd()) return self.fail("unterminated string");
+            if (isRawControl(c)) return self.fail(control_in_string);
             if (c == '\\') {
                 self.advance();
                 if (self.atEnd()) return self.fail("unterminated string");
@@ -166,6 +195,10 @@ const Parser = struct {
             if (c == '-') self.advance();
             while (!self.atEnd() and self.peek() >= '0' and self.peek() <= '9') self.advance();
             const text = self.src[start..self.i];
+            // TOML forbids leading zeros (`007`): they read as octal to some
+            // tools and as decimal to others, so the value is ambiguous.
+            const digits = if (c == '-') text[1..] else text;
+            if (digits.len > 1 and digits[0] == '0') return self.fail("invalid integer: leading zeros are not allowed");
             const n = std.fmt.parseInt(i64, text, 10) catch return self.fail("invalid integer");
             return .{ .integer = n };
         }
@@ -214,6 +247,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
         source;
     var p = Parser{ .src = src, .arena = arena, .diag = diag };
     var entries: std.ArrayList(Entry) = .empty;
+    var sections: std.ArrayList(Section) = .empty;
     var section: []const u8 = "";
 
     while (true) {
@@ -222,12 +256,28 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
 
         const c = p.peek();
         if (c == '[') {
+            const header_line = p.line;
             p.advance();
+            // TOML allows whitespace around the table name (`[ project ]`).
+            p.skipInline();
             const name = p.readBare();
             if (name.len == 0) return p.fail("empty section name");
             p.skipInline();
             if (p.atEnd() or p.peek() != ']') return p.fail("unterminated section header");
             p.advance();
+            // A table header stands alone on its line: `[project] name = "x"` is
+            // not TOML, and accepting it hides a missing newline.
+            p.skipInline();
+            if (!p.atEnd() and p.peek() != '\n' and p.peek() != '#') {
+                return p.fail("unexpected token after section header");
+            }
+            // TOML forbids defining a table twice; a second `[project]` far from
+            // the first would silently merge two blocks the author thought were
+            // separate.
+            for (sections.items) |seen| {
+                if (std.mem.eql(u8, seen.name, name)) return p.fail("duplicate section");
+            }
+            try sections.append(arena, .{ .name = name, .line = header_line });
             section = name;
             continue;
         }
@@ -260,5 +310,5 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
         try entries.append(arena, .{ .section = section, .key = key, .value = value, .line = key_line });
     }
 
-    return .{ .entries = try entries.toOwnedSlice(arena) };
+    return .{ .entries = try entries.toOwnedSlice(arena), .sections = try sections.toOwnedSlice(arena) };
 }

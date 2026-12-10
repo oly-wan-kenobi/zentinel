@@ -278,7 +278,7 @@ test "regression: the text listing stays one line per mutant when the original s
     try expectEqualStrings("errdefer {\n        gpa.free(buf);\n    }", candidates[0].original);
 
     const text = try lm.renderText(a, candidates);
-    const expected = try std.fmt.allocPrint(a, "{s} errdefer_remove src/make.zig:5:5 errdefer {{ ... (+2 lines) -> errdefer {{}}\n1 mutants\n", .{candidates[0].id});
+    const expected = try std.fmt.allocPrint(a, "{s} errdefer_remove src/make.zig:5:5 errdefer {{\\n        gpa.free(buf);\\n    }} -> errdefer {{}}\n1 mutants\n", .{candidates[0].id});
     try expectEqualStrings(expected, text);
 
     // The JSON listing is the lossless form and is unchanged.
