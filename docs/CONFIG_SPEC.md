@@ -177,6 +177,21 @@ ZNTL_CONFIG_UNKNOWN_KEY
 
 Paths are interpreted relative to project root and normalized to `/`.
 
+`project.root` is resolved against the selected root, not against the directory that holds the config file. In the default layout (`zentinel.toml` in the directory zentinel runs in, no `--root`) the two are the same directory. They differ only when `--config` names a file in a subdirectory: `zentinel --config ci/zentinel.toml run` with `root = "."` mutates the current directory, not `ci/`. This is what lets one repository keep several configs (a dogfood config under `test/fixtures/`, a CI config under `ci/`) that all describe the same tree.
+
+Pattern syntax for `include` and `exclude`:
+
+- `*` matches any run of characters inside one path segment; `**` as a whole segment matches any number of segments, including none. Nothing else is a wildcard.
+- `?`, `[`, `]`, `{` and `}` are rejected with `ZNTL_CONFIG_INVALID_VALUE`, as is an empty pattern: zentinel does not implement those glob forms and will not match them literally by surprise.
+- a pattern without a wildcard names a file or a directory; a directory pattern covers everything below it, so `exclude = ["src/gen"]` and `exclude = ["src/gen/**"]` exclude the same files.
+- patterns are stored in canonical form: `./src/x`, `src//x` and `src/x/` are all `src/x`. On POSIX a backslash is an ordinary file-name character, not a separator.
+
+Discovery rules that do not depend on the patterns:
+
+- `.zig-cache`, `zig-out` and `.git` directories are never descended into, at any depth, whatever `include` says. zentinel's own per-mutant workspace copies live under `.zig-cache`; mutating them, or racing their teardown, is never what a config means. This is a fixed rule of discovery, separate from the editable `exclude` default below.
+- a directory that `exclude` covers, or that no `include` pattern can reach, is not opened at all, so an unreadable directory outside the source set cannot fail a command.
+- a directory that may hold eligible sources and cannot be read fails the command with `ZNTL_SOURCE_READ_FAILED`.
+
 The default exclude list is exact for v1. Agents must not silently add or remove defaults such as `.git/**` without an explicit task or ADR, because exclude expansion changes candidate discovery and cache keys.
 
 ## Zig Section
