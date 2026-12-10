@@ -26,6 +26,15 @@ pub const Outcome = command.Outcome;
 /// Default doctest-AI report path when `--input-report` is omitted (docs/CLI_SPEC.md).
 pub const default_report_path = "zig-out/zentinel/doctest/report.json";
 
+/// Printed after `ZNTL_AI_REPORT_NOT_FOUND` when `doctest explain` or
+/// `doctest review-snapshot` found nothing at `default_report_path`. A plain
+/// `zentinel doctest` run prints its report and writes no file (only
+/// `doctest --mutate` persists one), so the hint names the working route
+/// (docs/DOCTEST_AI_INTEGRATION.md, CLI Surface).
+pub const missing_default_report_hint =
+    "hint: only 'zentinel doctest --mutate' writes " ++ default_report_path ++ "; for an ordinary doctest case, save a report with " ++
+    "'zentinel doctest --format json > <report.json>' and pass --input-report <report.json>\n";
+
 const prompt_instructions = [_][]const u8{
     "Use only provided context.",
     "Do not infer unavailable source.",
@@ -65,6 +74,20 @@ pub fn missingPositional(flow: Flow, positional: ?[]const u8) ?[]const u8 {
     };
 }
 
+/// The CLI usage-error detail for an argument the selected doctest-AI subcommand
+/// does not take, or null when the arguments fit. Only `suggest-missing` reads
+/// `--file`, and it takes no positional; every other subcommand takes exactly its
+/// positional. An argument a subcommand would silently ignore is rejected, so
+/// `suggest-missing docs/X.md` cannot answer about `docs/` while the user
+/// believes it looked at `docs/X.md`.
+pub fn unexpectedArgument(flow: Flow, positional: ?[]const u8, file_opt: ?[]const u8) ?[]const u8 {
+    return switch (flow) {
+        .suggest_missing_doctests => if (positional != null) "doctest suggest-missing takes its target as --file <doc-path>, not as a positional argument" else null,
+        .suggest_doctest => if (file_opt != null) "--file is only valid with doctest suggest-missing; pass the documentation path as <doc-path>" else null,
+        .explain_doctest_failure, .review_snapshot => if (file_opt != null) "--file is only valid with doctest suggest-missing" else null,
+    };
+}
+
 pub fn responseSchemaName(flow: Flow) []const u8 {
     return switch (flow) {
         .explain_doctest_failure => "zentinel.ai.explain.response.v1",
@@ -83,11 +106,17 @@ pub fn failureToken(err: Failure) []const u8 {
         error.DoctestCaseNotFound => "ZNTL_DOCTEST_CASE_NOT_FOUND",
         error.DoctestDocNotFound => "ZNTL_DOCTEST_DOC_NOT_FOUND",
         error.DoctestSurvivorNotFound => "ZNTL_DOCTEST_SURVIVOR_NOT_FOUND",
-        error.AiDisabled => "ZNTL_AI_DISABLED",
-        error.AiProviderNotAllowed => "ZNTL_AI_PROVIDER_NOT_ALLOWED",
-        error.AiReportNotFound => "ZNTL_AI_REPORT_NOT_FOUND",
-        error.AiTargetNotFound => "ZNTL_AI_TARGET_NOT_FOUND",
-        error.AiResponseInvalid => "ZNTL_AI_RESPONSE_INVALID",
+        else => |shared| command.failureToken(shared),
+    };
+}
+
+/// The human-readable half of a doctest-AI diagnostic; see `command.failureMessage`.
+pub fn failureMessage(err: Failure) []const u8 {
+    return switch (err) {
+        error.DoctestCaseNotFound => "the case ref does not select exactly one usable case in the selected doctest report",
+        error.DoctestDocNotFound => "the documentation target is not an existing file inside the project root",
+        error.DoctestSurvivorNotFound => "the survivor ref does not select exactly one survived documentation mutant in the selected doctest report",
+        else => |shared| command.failureMessage(shared),
     };
 }
 
@@ -136,38 +165,29 @@ fn optStr(v: ?std.json.Value) ?[]const u8 {
     return null;
 }
 fn requiredStr(v: ?std.json.Value) command.Failure![]const u8 {
-    return optStr(v) orelse error.AiReportNotFound;
+    return optStr(v) orelse error.AiReportInvalid;
 }
 fn requiredBool(v: ?std.json.Value) command.Failure!bool {
-    const x = v orelse return error.AiReportNotFound;
+    const x = v orelse return error.AiReportInvalid;
     return switch (x) {
         .bool => |b| b,
-        else => error.AiReportNotFound,
+        else => error.AiReportInvalid,
     };
 }
-/// Narrow an optional report-sourced JSON integer to `?u32`. The report is
-/// untrusted (`--input-report`), so a value above maxInt(u32) or a present
-/// non-integer must become a clean invalid-report failure rather than a panicking
-/// `@intCast` (abort in Debug/ReleaseSafe) or a silent wrap (ReleaseFast). Absent,
-/// null, and negative values map to "no value" (null), preserving the prior
-/// optional-field semantics.
-fn optU32(v: ?std.json.Value) command.Failure!?u32 {
+/// An optional report line or column: absent or null is "no value"; a present
+/// value must be an integer >= 1 that fits u32, as the doctest report and AI
+/// context schemas declare. The report is untrusted (`--input-report`), so a
+/// non-integer, zero, negative or out-of-range value is an invalid report --
+/// never a panicking `@intCast`, a silent wrap, or a quiet "no value".
+fn optOrdinal(v: ?std.json.Value) command.Failure!?u32 {
     const x = present(v) orelse return null;
     switch (x) {
         .integer => |n| {
-            if (n < 0) return null;
-            if (n > std.math.maxInt(u32)) return error.AiReportNotFound;
+            if (n < 1 or n > std.math.maxInt(u32)) return error.AiReportInvalid;
             return @intCast(n);
         },
-        else => return error.AiReportNotFound,
+        else => return error.AiReportInvalid,
     }
-}
-fn i64v(v: ?std.json.Value) i64 {
-    if (v) |x| return switch (x) {
-        .integer => |n| n,
-        else => 0,
-    };
-    return 0;
 }
 fn arr(v: ?std.json.Value) ?[]std.json.Value {
     if (v) |x| return switch (x) {
@@ -185,6 +205,62 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
+/// `case.status` values of `zentinel.doctest.report.v1`: the ordinary doctest
+/// statuses plus the documentation-mutant statuses.
+const case_statuses = [_][]const u8{ "passed", "failed", "compile_error", "expected_compile_error", "timeout", "skipped", "invalid", "killed", "survived", "compiler_crash" };
+/// `case.kind` values of `zentinel.doctest.report.v1`.
+const case_kinds = [_][]const u8{ "zig_compile_pass", "zig_test", "zig_compile_fail", "cli", "config", "config_fail", "mutation" };
+/// `doctest.status` when the context describes a docs target, not a report case.
+const docs_target_status = "not_applicable";
+
+/// The deterministic status of a report case, or `AiReportInvalid` when it is
+/// missing or outside the report enum. The status is echoed into advisory output
+/// and the context, so an arbitrary string here would let an untrusted
+/// `--input-report` put its own text (a path, a secret, an instruction) there.
+fn caseStatus(case: std.json.Value) command.Failure![]const u8 {
+    const status = optStr(get(case, "status")) orelse return error.AiReportInvalid;
+    if (!inSet(status, &case_statuses)) return error.AiReportInvalid;
+    return status;
+}
+fn caseKind(case: std.json.Value) command.Failure![]const u8 {
+    const kind = optStr(get(case, "kind")) orelse return error.AiReportInvalid;
+    if (!inSet(kind, &case_kinds)) return error.AiReportInvalid;
+    return kind;
+}
+
+/// A report string an advisory answer echoes: present, non-empty, one line, and
+/// free of control characters.
+fn echoedStr(v: ?std.json.Value) command.Failure![]const u8 {
+    const text = optStr(v) orelse return error.AiReportInvalid;
+    if (text.len == 0 or command.hasControlChars(text, false)) return error.AiReportInvalid;
+    return text;
+}
+
+/// Check the report fields an advisory answer reads from one resolved case: a
+/// status and kind from the report enums, and an `id`, `file` and (when present)
+/// `source_ref` that are plain one-line strings. A report zentinel wrote always
+/// satisfies this.
+fn checkCaseShape(case: std.json.Value) command.Failure!void {
+    if (objOf(case) == null) return error.AiReportInvalid;
+    _ = try caseStatus(case);
+    _ = try caseKind(case);
+    _ = try echoedStr(get(case, "id"));
+    _ = try echoedStr(get(case, "file"));
+    if (present(get(case, "source_ref"))) |source_ref| _ = try echoedStr(source_ref);
+}
+
+/// Check the `case.result.snapshot` object `review-snapshot` classifies: its four
+/// excerpts must be strings, because the classification compares them and a
+/// non-string read as "" would be reported as output that vanished.
+fn checkSnapshotShape(snap: std.json.Value) command.Failure!void {
+    if (objOf(snap) == null) return error.AiReportInvalid;
+    inline for (.{ "expected_excerpt", "actual_excerpt", "normalized_expected_excerpt", "normalized_actual_excerpt" }) |key| {
+        _ = try requiredStr(get(snap, key));
+    }
+    if (present(get(snap, "matched"))) |matched| _ = try requiredBool(matched);
+    if (present(get(snap, "expected_block_ref"))) |block_ref| _ = try echoedStr(block_ref);
+}
+
 const mutation_runner_statuses = [_][]const u8{ "killed", "survived", "compile_error", "compiler_crash", "timeout", "skipped", "invalid" };
 const runner_failure_kinds = [_][]const u8{ "none", "compile_error", "test_failure", "compiler_crash", "timeout", "skipped", "invalid" };
 
@@ -192,32 +268,66 @@ const runner_failure_kinds = [_][]const u8{ "none", "compile_error", "test_failu
 
 const SourceRef = struct { file: []const u8, line: i64 };
 
+/// Parse a bare `path:line` source ref. The line is decimal digits only -- no
+/// sign, no `_` separator, no leading zero -- and at least 1, exactly how a
+/// report prints it; `std.fmt.parseInt` alone would also accept `+47` and `4_7`.
+/// A ref with a label (`path:line:label`) is not parsed here: it must equal a
+/// case's `source_ref` exactly, so a wrong label never falls back to the line.
 fn parseSourceRef(ref: []const u8) ?SourceRef {
-    // "path:line" or "path:line:label". The path itself carries no colon.
     var it = std.mem.splitScalar(u8, ref, ':');
     const file = it.next() orelse return null;
     const line_str = it.next() orelse return null;
-    const line = std.fmt.parseInt(i64, line_str, 10) catch return null;
+    if (it.next() != null) return null;
     if (file.len == 0) return null;
+    if (line_str.len == 0 or line_str.len > 10 or line_str[0] == '0') return null;
+    for (line_str) |c| if (!std.ascii.isDigit(c)) return null;
+    const line = std.fmt.parseInt(i64, line_str, 10) catch return null;
     return .{ .file = file, .line = line };
 }
 
+/// The one case for which `matches` holds, or null when none or several do.
+fn uniqueCase(cases: []std.json.Value, ctx: anytype, comptime matches: fn (@TypeOf(ctx), std.json.Value) bool) ?std.json.Value {
+    var found: ?std.json.Value = null;
+    for (cases) |c| {
+        if (!matches(ctx, c)) continue;
+        if (found != null) return null;
+        found = c;
+    }
+    return found;
+}
+fn idIs(ref: []const u8, c: std.json.Value) bool {
+    const id = optStr(get(c, "id")) orelse return false;
+    return eqStr(id, ref);
+}
+fn sourceRefIs(ref: []const u8, c: std.json.Value) bool {
+    const source_ref = optStr(get(c, "source_ref")) orelse return false;
+    return eqStr(source_ref, ref);
+}
+fn anchorIs(anchor: SourceRef, c: std.json.Value) bool {
+    const file = optStr(get(c, "file")) orelse return false;
+    const line = get(c, "line_start") orelse return false;
+    return eqStr(file, anchor.file) and line == .integer and line.integer == anchor.line;
+}
+fn hasSourceRef(ref: []const u8, cases: []std.json.Value) bool {
+    for (cases) |c| if (sourceRefIs(ref, c)) return true;
+    return false;
+}
+
 /// Resolve `<case-ref>` against the selected doctest report only. A `dt_`-prefixed
-/// ref matches a durable case id; any other ref is a source-ref selector resolved
-/// against the case anchor line (`line_start`), never a secondary expectation
+/// ref matches a durable case id. Any other ref is a source-ref selector: either
+/// a case's full `source_ref` (`path:line[:label]`), or a bare `path:line` matched
+/// against the case anchor line (`line_start`) -- never a secondary expectation
 /// block, so a ref that points only at an expectation block does not resolve.
+/// The ref must select EXACTLY ONE case (docs/FAILURE_MODES.md F-030): a ref that
+/// matches none, or several (duplicate ids, or documentation mutants that share
+/// their source case's anchor), does not resolve, and a labelled ref whose label
+/// matches no case is not retried by line.
 pub fn resolveCase(report: std.json.Value, ref: []const u8) ?std.json.Value {
     const cases = arr(get(report, "cases")) orelse return null;
-    if (std.mem.startsWith(u8, ref, "dt_")) {
-        for (cases) |c| if (eqStr(s(get(c, "id")), ref)) return c;
-        return null;
-    }
-    for (cases) |c| if (eqStr(s(get(c, "source_ref")), ref)) return c;
-    const parsed = parseSourceRef(ref) orelse return null;
-    for (cases) |c| {
-        if (eqStr(s(get(c, "file")), parsed.file) and i64v(get(c, "line_start")) == parsed.line) return c;
-    }
-    return null;
+    if (std.mem.startsWith(u8, ref, "dt_")) return uniqueCase(cases, ref, idIs);
+    if (hasSourceRef(ref, cases)) return uniqueCase(cases, ref, sourceRefIs);
+    const anchor = parseSourceRef(ref) orelse return null;
+    return uniqueCase(cases, anchor, anchorIs);
 }
 
 // --- Typed doctest context model -------------------------------------------
@@ -359,19 +469,18 @@ fn privacyOf(settings: Settings, log: *context.RedactionLog) Privacy {
 }
 
 /// Redact a doctest meta's path-bearing fields (file, source_ref, block_refs)
-/// through the path-normalize + secret-scrub pass, recording redactions into
-/// `log` (F-4).
+/// through the secret-scrub + path-normalize pass, recording redactions into
+/// `log` (F-4). `kind` and `status` are enum values (`caseKind`/`caseStatus`), so
+/// they carry no report text and need no redaction.
 fn redactedMeta(arena: std.mem.Allocator, meta_in: DoctestMeta, patterns: []const []const u8, log: *context.RedactionLog) redaction.Error!DoctestMeta {
     var meta = meta_in;
-    meta.file = try context.redactField(arena, meta.file, patterns, log);
+    // `file` is one path value: an absolute one is normalized whole.
+    meta.file = try context.redactTokenField(arena, meta.file, patterns, log);
     if (meta.source_ref) |sr| meta.source_ref = try context.redactField(arena, sr, patterns, log);
     // The doctest id is a free-form report string under an untrusted --input-report
     // (the validator only prefix-checks it), so scrub it like file/source_ref so a
     // path/secret in its suffix cannot reach the provider via doctest.id.
     if (meta.id) |id| meta.id = try context.redactField(arena, id, patterns, log);
-    // `status` is a free-string schema field sourced from the report; scrub it too
-    // (kind is enum-gated by validateContext, so it needs no redaction).
-    meta.status = try context.redactField(arena, meta.status, patterns, log);
     // block_refs are source_ref-shaped report strings (validateContext only checks
     // the key is present, not its contents), so scrub each like source_ref before
     // it reaches the provider via doctest.block_refs.
@@ -389,31 +498,35 @@ fn readStrArray(arena: std.mem.Allocator, v: ?std.json.Value) ![]const []const u
     return buf;
 }
 
-fn readRequiredRedactedStrArray(arena: std.mem.Allocator, v: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (redaction.Error || command.Failure)![]const []const u8 {
-    const items = arr(v) orelse return error.AiReportNotFound;
-    if (items.len == 0) return error.AiReportNotFound;
+/// Read a required, non-empty `argv`. Each element is one value, so an absolute
+/// path inside it is normalized whole (`-I/abs/include`, a name with a space).
+fn readArgv(arena: std.mem.Allocator, v: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (redaction.Error || command.Failure)![]const []const u8 {
+    const items = arr(v) orelse return error.AiReportInvalid;
+    if (items.len == 0) return error.AiReportInvalid;
     const buf = try arena.alloc([]const u8, items.len);
     for (items, 0..) |it, idx| {
         const text: []const u8 = switch (it) {
             .string => |t| t,
-            else => return error.AiReportNotFound,
+            else => return error.AiReportInvalid,
         };
-        buf[idx] = try context.redactField(arena, text, patterns, log);
+        buf[idx] = try context.redactTokenField(arena, text, patterns, log);
     }
     return buf;
 }
 
+/// Read a case's `command`: null/absent is "no command"; anything else must be a
+/// well-formed command object.
 fn readCommand(arena: std.mem.Allocator, v: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (redaction.Error || command.Failure)!?CommandEv {
-    const o = v orelse return null;
-    if (objOf(o) == null) return null;
+    const o = present(v) orelse return null;
+    if (objOf(o) == null) return error.AiReportInvalid;
     const environment_policy = try requiredStr(get(o, "environment_policy"));
-    if (!eqStr(environment_policy, "minimal")) return error.AiReportNotFound;
+    if (!eqStr(environment_policy, "minimal")) return error.AiReportInvalid;
     const shell = try requiredBool(get(o, "shell"));
-    if (shell) return error.AiReportNotFound;
+    if (shell) return error.AiReportInvalid;
     return CommandEv{
         .original = try context.redactField(arena, try requiredStr(get(o, "original")), patterns, log),
-        .argv = try readRequiredRedactedStrArray(arena, get(o, "argv"), patterns, log),
-        .cwd = try context.redactField(arena, try requiredStr(get(o, "cwd")), patterns, log),
+        .argv = try readArgv(arena, get(o, "argv"), patterns, log),
+        .cwd = try context.redactTokenField(arena, try requiredStr(get(o, "cwd")), patterns, log),
         .environment_policy = environment_policy,
         .shell = shell,
     };
@@ -427,9 +540,9 @@ fn readDiagnostics(arena: std.mem.Allocator, case: std.json.Value, patterns: []c
         // let a secret reach the provider verbatim.
         .code = try context.redactField(arena, s(get(it, "code")), patterns, log),
         .message = try context.redactField(arena, s(get(it, "message")), patterns, log),
-        .file = if (optStr(get(it, "file"))) |f| try context.redactField(arena, f, patterns, log) else null,
-        .line = try optU32(get(it, "line")),
-        .column = try optU32(get(it, "column")),
+        .file = if (optStr(get(it, "file"))) |f| try context.redactTokenField(arena, f, patterns, log) else null,
+        .line = try optOrdinal(get(it, "line")),
+        .column = try optOrdinal(get(it, "column")),
     };
     return buf;
 }
@@ -442,8 +555,8 @@ fn metaFromCase(arena: std.mem.Allocator, case: std.json.Value) (command.Failure
     return .{
         .id = optStr(get(case, "id")),
         .file = s(get(case, "file")),
-        .line_start = try optU32(get(case, "line_start")),
-        .line_end = try optU32(get(case, "line_end")),
+        .line_start = try optOrdinal(get(case, "line_start")),
+        .line_end = try optOrdinal(get(case, "line_end")),
         .source_ref = optStr(get(case, "source_ref")),
         // Carry the report case's block_refs through (absent/non-array -> empty),
         // so the doctest context reflects the case's expectation blocks instead of
@@ -451,8 +564,10 @@ fn metaFromCase(arena: std.mem.Allocator, case: std.json.Value) (command.Failure
         // a docs-target has no resolved case, and the survivor flow models its
         // blocks under evidence, not doctest.block_refs.
         .block_refs = try readStrArray(arena, get(case, "block_refs")),
-        .kind = sOr(get(case, "kind"), "cli"),
-        .status = sOr(get(case, "status"), "failed"),
+        // Both come from the report enums; a missing or unknown value is an
+        // invalid report, never a made-up `cli`/`failed`.
+        .kind = try caseKind(case),
+        .status = try caseStatus(case),
     };
 }
 fn docsTargetMeta(doc_path: ?[]const u8) DoctestMeta {
@@ -464,7 +579,7 @@ fn docsTargetMeta(doc_path: ?[]const u8) DoctestMeta {
         .source_ref = null,
         .block_refs = &.{},
         .kind = "docs_target",
-        .status = "not_applicable",
+        .status = docs_target_status,
     };
 }
 
@@ -494,7 +609,7 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
             const snapshot = getO(result, "snapshot");
             const command_ev = try readCommand(arena, get(case, "command"), patterns, &log);
             const ev = CaseFailureEvidence{
-                .status = try context.redactField(arena, sOr(get(case, "status"), "failed"), patterns, &log),
+                .status = try caseStatus(case),
                 .command = command_ev,
                 .expected_excerpt = try redactOpt(arena, getO(snapshot, "expected_excerpt"), patterns, &log),
                 .actual_excerpt = try redactOpt(arena, getO(snapshot, "actual_excerpt"), patterns, &log),
@@ -517,8 +632,9 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
         .review_snapshot => blk: {
             const case = input.case orelse return error.DoctestCaseNotFound;
             const snap = present(getO(get(case, "result"), "snapshot")) orelse return error.DoctestCaseNotFound;
+            try checkSnapshotShape(snap);
             const ev = SnapshotDiffEvidence{
-                .case_status = try context.redactField(arena, sOr(get(case, "status"), "failed"), patterns, &log),
+                .case_status = try caseStatus(case),
                 .snapshot = .{
                     .expected_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "expected_excerpt")), patterns, context.excerpt_limit, &log),
                     .actual_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "actual_excerpt")), patterns, context.excerpt_limit, &log),
@@ -527,10 +643,9 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
                     .match_mode = try context.redactField(arena, sOr(get(snap, "match_mode"), "exact"), patterns, &log),
                     .expected_block_ref = if (optStr(get(snap, "expected_block_ref"))) |ref| try context.redactField(arena, ref, patterns, &log) else null,
                     .actual_ref = try context.redactField(arena, sOr(get(snap, "actual_ref"), "stdout"), patterns, &log),
-                    .matched = switch (get(snap, "matched") orelse std.json.Value{ .bool = false }) {
-                        .bool => |b| b,
-                        else => false,
-                    },
+                    // Absent stays `false`; a present non-boolean was rejected by
+                    // checkSnapshotShape above.
+                    .matched = if (present(get(snap, "matched"))) |matched| try requiredBool(matched) else false,
                 },
             };
             const meta = try redactedMeta(arena, try metaFromCase(arena, case), patterns, &log);
@@ -546,7 +661,7 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
         },
         .suggest_doctest => blk: {
             const doc = input.doc_path orelse return error.DoctestDocNotFound;
-            const doc_red = try context.redactField(arena, doc, patterns, &log);
+            const doc_red = try context.redactTokenField(arena, doc, patterns, &log);
             const ev = DocsTargetEvidence{
                 .target_file = doc_red,
                 .heading_context = &.{},
@@ -565,7 +680,7 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
         },
         .suggest_missing_doctests => blk: {
             const doc = input.doc_path orelse "docs/";
-            const doc_red = try context.redactField(arena, doc, patterns, &log);
+            const doc_red = try context.redactTokenField(arena, doc, patterns, &log);
             const docs = try arena.alloc(DocsEntry, 1);
             docs[0] = .{ .file = doc_red, .public = isPublicDoc(doc), .has_doctests = false, .executable_case_count = 0 };
             const candidates = try arena.alloc(Candidate, 1);
@@ -615,6 +730,12 @@ pub const ContextViolation = enum {
     bad_enum,
     survivor_flow,
     bad_evidence,
+    /// A schema `minimum` failed: a line or column that is neither null nor an
+    /// integer >= 1.
+    bad_constraint,
+    /// A string still holds an absolute path after redaction (the fail-closed
+    /// privacy backstop; see `context.Violation.absolute_path`).
+    absolute_path,
 };
 
 const doctest_flows = [_][]const u8{ "explain_doctest_failure", "suggest_doctest", "review_snapshot", "suggest_missing_doctests" };
@@ -638,11 +759,52 @@ fn enumOk(obj: std.json.ObjectMap, key: []const u8, set: []const []const u8) boo
         else => false,
     };
 }
+/// True when `obj[key]` is null or an integer >= 1 (a schema `minimum: 1` line or
+/// column). The key must be present.
+fn ordinalOrNull(obj: std.json.ObjectMap, key: []const u8) bool {
+    const v = obj.get(key) orelse return false;
+    return switch (v) {
+        .null => true,
+        .integer => |n| n >= 1,
+        else => false,
+    };
+}
+/// `doctest.status`: a report case status, or `not_applicable` for a docs target.
+fn doctestStatusOk(doctest: std.json.ObjectMap) bool {
+    const status = optStr(doctest.get("status")) orelse return false;
+    return inSet(status, &case_statuses) or eqStr(status, docs_target_status);
+}
+/// The checks every `doctest` object shares: line minimums, and `file` as a single
+/// path value that holds no absolute path.
+fn doctestMetaViolation(doctest: std.json.ObjectMap) ContextViolation {
+    if (!ordinalOrNull(doctest, "line_start") or !ordinalOrNull(doctest, "line_end")) return .bad_constraint;
+    if (context.tokenHoldsAbsolutePath(doctest, "file")) return .absolute_path;
+    return .ok;
+}
+/// A command evidence object's single-value fields (`cwd`, each `argv` element)
+/// hold no absolute path.
+fn commandPathsOk(cmd: std.json.ObjectMap) bool {
+    return !context.tokenHoldsAbsolutePath(cmd, "cwd") and !context.tokensHoldAbsolutePath(cmd.get("argv"));
+}
+/// True when no object in the array `v` holds an absolute path in its
+/// single-value `file` field.
+fn entryFilesOk(v: ?std.json.Value) bool {
+    const items = arr(v) orelse return true;
+    for (items) |item| {
+        const o = objOf(item) orelse continue;
+        if (context.tokenHoldsAbsolutePath(o, "file")) return false;
+    }
+    return true;
+}
 
 /// Structural validator for `zentinel.ai.doctest.context.v1`. Rejects the deferred
-/// survivor flow and a `doctest_survivor` evidence kind.
+/// survivor flow and a `doctest_survivor` evidence kind, a status outside the
+/// report enum, a line or column below 1, and any absolute path that survived
+/// redaction.
 pub fn validateContext(value: std.json.Value) ContextViolation {
     const obj = objOf(value) orelse return .not_object;
+    // Privacy backstop first (docs/AI_CONTEXT_SCHEMA.md, Redaction Guarantee).
+    if (context.holdsAbsolutePath(value)) return .absolute_path;
     if (!requireKeys(obj, &.{ "schema_version", "flow", "created_by", "provider_mode", "project", "doctest", "evidence", "privacy" })) return .missing_field;
     if (!enumOk(obj, "schema_version", &.{"zentinel.ai.doctest.context.v1"})) return .bad_enum;
     const flow = s(obj.get("flow"));
@@ -661,8 +823,30 @@ pub fn validateContext(value: std.json.Value) ContextViolation {
     const doctest = objOf(obj.get("doctest").?) orelse return .not_object;
     if (!requireKeys(doctest, &.{ "id", "file", "line_start", "line_end", "source_ref", "block_refs", "kind", "status" })) return .missing_field;
     if (!enumOk(doctest, "kind", &doctest_kinds)) return .bad_enum;
+    if (!doctestStatusOk(doctest)) return .bad_enum;
+    const meta_violation = doctestMetaViolation(doctest);
+    if (meta_violation != .ok) return meta_violation;
     const privacy = objOf(obj.get("privacy").?) orelse return .not_object;
     if (!requireKeys(privacy, &.{ "remote_allowed", "source_context_policy", "redactions_applied" })) return .missing_field;
+
+    // Evidence fields that carry a status, a line/column, or a single path value.
+    if (eqStr(kind, "case_failure")) {
+        if (!enumOk(ev, "status", &case_statuses)) return .bad_enum;
+        if (ev.get("command")) |cmd_value| {
+            if (objOf(cmd_value)) |cmd| if (!commandPathsOk(cmd)) return .absolute_path;
+        }
+        if (arr(ev.get("diagnostics"))) |diagnostics| for (diagnostics) |d| {
+            const diag = objOf(d) orelse return .bad_evidence;
+            if (!ordinalOrNull(diag, "line") or !ordinalOrNull(diag, "column")) return .bad_constraint;
+            if (context.tokenHoldsAbsolutePath(diag, "file")) return .absolute_path;
+        };
+    } else if (eqStr(kind, "snapshot_diff")) {
+        if (!enumOk(ev, "case_status", &case_statuses)) return .bad_enum;
+    } else if (eqStr(kind, "docs_target")) {
+        if (context.tokenHoldsAbsolutePath(ev, "target_file")) return .absolute_path;
+    } else {
+        if (!entryFilesOk(ev.get("docs")) or !entryFilesOk(ev.get("candidates"))) return .absolute_path;
+    }
     return .ok;
 }
 
@@ -753,15 +937,17 @@ fn explainClassification(status: []const u8) []const u8 {
     return "unclear";
 }
 
-fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8) redaction.Error!Response {
-    const status = s(get(case, "status"));
+fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8) (redaction.Error || command.Failure)!Response {
+    // The status is echoed into the summary, so it is the validated report enum
+    // value, never the raw report string.
+    const status = try caseStatus(case);
     const classification = explainClassification(status);
     // Redact the file and case id the stub echoes into its advisory text and
     // evidence ref (F-4): the report is untrusted and the validator only
     // prefix-checks the id, so route both through the same sink as
     // stubSurvivorExplain rather than echo an unredacted path/secret to stdout/JSON.
     var sink = context.RedactionLog.init(arena);
-    const file = try context.redactField(arena, s(get(case, "file")), patterns, &sink);
+    const file = try context.redactTokenField(arena, s(get(case, "file")), patterns, &sink);
     const id = try context.redactField(arena, s(get(case, "id")), patterns, &sink);
     const refs = try arena.alloc(EvidenceRef, 1);
     refs[0] = .{ .kind = "doctest_case", .ref = id };
@@ -781,7 +967,7 @@ fn supportedBlock(doc_path: []const u8) []const u8 {
 
 fn stubSuggest(arena: std.mem.Allocator, doc_path: []const u8, patterns: []const []const u8) redaction.Error!Response {
     var sink = context.RedactionLog.init(arena);
-    const target = try context.redactField(arena, doc_path, patterns, &sink);
+    const target = try context.redactTokenField(arena, doc_path, patterns, &sink);
     const suggestions = try arena.alloc(Suggestion, 1);
     suggestions[0] = .{
         .target_file = target,
@@ -792,8 +978,16 @@ fn stubSuggest(arena: std.mem.Allocator, doc_path: []const u8, patterns: []const
     return .{ .suggest = .{ .suggestions = suggestions } };
 }
 
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
 fn snapshotClassification(expected: []const u8, actual: []const u8) []const u8 {
     if (eqStr(expected, actual)) return "unclear";
+    // Output that appeared or vanished entirely is a behavior change, not a
+    // rewording: the empty string is contained in every string, so it must be
+    // ruled out before the containment test below.
+    if (isBlank(expected) or isBlank(actual)) return "semantic_change";
     if (containsIgnoreCase(actual, expected) or containsIgnoreCase(expected, actual)) return "wording_change";
     return "semantic_change";
 }
@@ -835,6 +1029,8 @@ pub const ResponseViolation = enum {
     not_array,
     missing_field,
     unknown_field,
+    /// A field holds a JSON type its schema does not allow.
+    bad_type,
     bad_schema_version,
     bad_enum,
     empty_summary,
@@ -857,12 +1053,17 @@ fn projectRelative(path: []const u8) bool {
 const snapshot_classifications = [_][]const u8{ "wording_change", "formatting_change", "normalization_change", "semantic_change", "unclear" };
 const risks = [_][]const u8{ "low", "medium", "high", "unclear" };
 
+/// Validate a doctest suggestion response against the closed
+/// `zentinel.ai.doctest.suggest.response.v1` schema. Every declared string must
+/// BE a string, and `line_hint` an integer >= 1 or null -- a value of another
+/// JSON type is a violation, never read as "" or ignored.
 pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     const allowed = [_][]const u8{ "schema_version", "suggestions" };
     if (!requireKeys(obj, &allowed)) return .missing_field;
     if (!onlyKeys(obj, &allowed)) return .unknown_field;
-    if (!eqStr(s(obj.get("schema_version")), "zentinel.ai.doctest.suggest.response.v1")) return .bad_schema_version;
+    const schema_version = optStr(obj.get("schema_version")) orelse return .bad_type;
+    if (!eqStr(schema_version, "zentinel.ai.doctest.suggest.response.v1")) return .bad_schema_version;
     const suggestions = arr(obj.get("suggestions")) orelse return .not_array;
     if (suggestions.len == 0) return .missing_field;
     if (suggestions.len > 3) return .too_many_suggestions;
@@ -871,39 +1072,59 @@ pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
         const o = objOf(sg) orelse return .not_object;
         if (!requireKeys(o, &fields)) return .missing_field;
         if (!onlyKeys(o, &fields)) return .unknown_field;
-        if (!projectRelative(s(o.get("target_file")))) return .bad_path;
-        if (s(o.get("reason")).len == 0) return .empty_summary;
-        if (s(o.get("block")).len == 0) return .missing_field;
-        if (command.unsafeText(s(o.get("reason"))) or command.unsafeText(s(o.get("block")))) return .unsafe_text;
+        const target_file = optStr(o.get("target_file")) orelse return .bad_type;
+        if (!projectRelative(target_file)) return .bad_path;
+        // The path is model-controlled text too, and it is one line.
+        if (command.unsafeText(target_file) or command.hasControlChars(target_file, false)) return .unsafe_text;
+        switch (o.get("line_hint").?) {
+            .null => {},
+            .integer => |n| if (n < 1) return .bad_type,
+            else => return .bad_type,
+        }
+        const reason = optStr(o.get("reason")) orelse return .bad_type;
+        const block = optStr(o.get("block")) orelse return .bad_type;
+        if (reason.len == 0) return .empty_summary;
+        if (block.len == 0) return .missing_field;
+        if (command.unsafeText(reason) or command.unsafeText(block)) return .unsafe_text;
     }
     return .ok;
 }
 
+/// Validate a snapshot review response against the closed
+/// `zentinel.ai.doctest.snapshot_review.response.v1` schema, with the same strict
+/// typing as `validateSuggestResponse`.
 pub fn validateSnapshotReviewResponse(value: std.json.Value) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     const allowed = [_][]const u8{ "schema_version", "classification", "summary", "risk", "evidence_refs", "next_action" };
     if (!requireKeys(obj, &allowed)) return .missing_field;
     if (!onlyKeys(obj, &allowed)) return .unknown_field;
-    if (!eqStr(s(obj.get("schema_version")), "zentinel.ai.doctest.snapshot_review.response.v1")) return .bad_schema_version;
-    if (!inSet(s(obj.get("classification")), &snapshot_classifications)) return .bad_enum;
-    if (!inSet(s(obj.get("risk")), &risks)) return .bad_enum;
-    if (s(obj.get("summary")).len == 0) return .empty_summary;
-    if (s(obj.get("next_action")).len == 0) return .missing_field;
-    if (command.unsafeText(s(obj.get("summary"))) or command.unsafeText(s(obj.get("next_action")))) return .unsafe_text;
-    const refs = arr(obj.get("evidence_refs")) orelse return .not_array;
-    for (refs) |r| {
-        const o = objOf(r) orelse return .not_object;
-        if (!requireKeys(o, &.{ "kind", "ref" })) return .missing_field;
-        if (!onlyKeys(o, &.{ "kind", "ref" })) return .unknown_field;
-        // `kind` is model-controlled free text like `ref`, so gate it too.
-        if (command.unsafeText(s(o.get("kind"))) or command.unsafeText(s(o.get("ref")))) return .unsafe_text;
-    }
-    return .ok;
+    const schema_version = optStr(obj.get("schema_version")) orelse return .bad_type;
+    if (!eqStr(schema_version, "zentinel.ai.doctest.snapshot_review.response.v1")) return .bad_schema_version;
+    const classification = optStr(obj.get("classification")) orelse return .bad_type;
+    if (!inSet(classification, &snapshot_classifications)) return .bad_enum;
+    const risk = optStr(obj.get("risk")) orelse return .bad_type;
+    if (!inSet(risk, &risks)) return .bad_enum;
+    const summary = optStr(obj.get("summary")) orelse return .bad_type;
+    const next_action = optStr(obj.get("next_action")) orelse return .bad_type;
+    if (summary.len == 0) return .empty_summary;
+    if (next_action.len == 0) return .missing_field;
+    if (command.unsafeText(summary) or command.unsafeText(next_action)) return .unsafe_text;
+    return switch (command.validateEvidenceRefs(obj.get("evidence_refs"))) {
+        .ok => .ok,
+        .not_array => .not_array,
+        .not_object => .not_object,
+        .missing_field => .missing_field,
+        .unknown_field => .unknown_field,
+        .bad_type => .bad_type,
+        else => .unsafe_text,
+    };
 }
 
 fn responseOk(flow: Flow, value: std.json.Value) bool {
     return switch (flow) {
-        .explain_doctest_failure => command.validateResponse(.explain, value) == .ok,
+        // A doctest explanation reuses the generic explain schema and may also
+        // use the doctest labels (docs/AI_ASSISTED_UX.md, Advisory Labels).
+        .explain_doctest_failure => command.validateExplainResponse(value, .any) == .ok,
         .review_snapshot => validateSnapshotReviewResponse(value) == .ok,
         .suggest_doctest, .suggest_missing_doctests => validateSuggestResponse(value) == .ok,
     };
@@ -915,74 +1136,96 @@ pub const Input = struct {
     flow: Flow,
     case_ref: ?[]const u8,
     doc_path: ?[]const u8,
+    /// True when `doc_path` names an existing regular file inside the project
+    /// root (the CLI adapter checks; a directory is not a documentation file).
     doc_exists: bool,
     provider_override: ?Mode,
+    /// Report bytes; null means no report was loaded, for the reason in
+    /// `report_problem`.
     report_json: ?[]const u8,
+    /// Why `report_json` is null. For `explain`/`review-snapshot` unset means the
+    /// report is missing. For `suggest`/`suggest-missing` the report is optional:
+    /// unset means none was requested, and the adapter sets this only when an
+    /// explicit `--input-report` could not be loaded.
+    report_problem: ?command.ReportProblem = null,
     settings: Settings,
 };
 
+/// The optional report of a `suggest`/`suggest-missing` invocation: null when
+/// none was requested, the parsed report when one was, and a report failure when
+/// a requested report could not be loaded or is not a doctest report. A report
+/// the user named is never silently dropped (docs/CLI_SPEC.md: it "must be
+/// validated before use").
+fn optionalReport(arena: std.mem.Allocator, input: Input) command.Failure!?std.json.Value {
+    if (input.report_problem) |problem| return problem.failure();
+    const bytes = input.report_json orelse return null;
+    return try command.parseReport(arena, bytes, "cases");
+}
+
+/// Map a stub failure: an invalid report value stays a report error; a redaction
+/// that could not be applied fails closed as a context error.
+fn stubFailure(err: (redaction.Error || command.Failure)) RunError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.RedactionFailed => error.AiContextInvalid,
+        else => |shared| shared,
+    };
+}
+
 pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outcome {
-    const mode = try command.resolveMode(input.settings, input.provider_override);
+    const mode = try command.resolveProvider(input.settings, input.provider_override);
 
     var ctx_input: ContextInput = .{};
     const response: Response = switch (input.flow) {
         .explain_doctest_failure, .review_snapshot => blk: {
-            const bytes = input.report_json orelse return error.AiReportNotFound;
-            const report = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.AiReportNotFound;
-            if (objOf(report) == null or get(report, "cases") == null) return error.AiReportNotFound;
+            const bytes = try command.reportBytes(input.report_json, input.report_problem);
+            const report = try command.parseReport(arena, bytes, "cases");
             const ref = input.case_ref orelse return error.DoctestCaseNotFound;
             const case = resolveCase(report, ref) orelse return error.DoctestCaseNotFound;
-            if (input.flow == .review_snapshot and present(getO(get(case, "result"), "snapshot")) == null) return error.DoctestCaseNotFound;
+            // Check the fields an answer echoes before anything is built from
+            // them: a malformed case is a report error.
+            try checkCaseShape(case);
+            if (input.flow == .review_snapshot) {
+                const snap = present(getO(get(case, "result"), "snapshot")) orelse return error.DoctestCaseNotFound;
+                try checkSnapshotShape(snap);
+            }
             ctx_input = .{ .case = case, .report = report };
             break :blk if (input.flow == .explain_doctest_failure)
-                (stubExplain(arena, case, input.settings.redact_patterns) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.RedactionFailed => return error.AiResponseInvalid,
-                })
+                (stubExplain(arena, case, input.settings.redact_patterns) catch |e| return stubFailure(e))
             else
-                (stubSnapshotReview(arena, case, input.settings.redact_patterns) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.RedactionFailed => return error.AiResponseInvalid,
-                });
+                (stubSnapshotReview(arena, case, input.settings.redact_patterns) catch |e| return stubFailure(e));
         },
         .suggest_doctest => blk: {
             const doc = input.doc_path orelse return error.DoctestDocNotFound;
             if (!input.doc_exists) return error.DoctestDocNotFound;
-            const report: ?std.json.Value = if (input.report_json) |b|
-                (std.json.parseFromSliceLeaky(std.json.Value, arena, b, .{}) catch null)
-            else
-                null;
-            ctx_input = .{ .doc_path = doc, .report = report };
-            break :blk stubSuggest(arena, doc, input.settings.redact_patterns) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.RedactionFailed => return error.AiResponseInvalid,
-            };
+            ctx_input = .{ .doc_path = doc, .report = try optionalReport(arena, input) };
+            break :blk stubSuggest(arena, doc, input.settings.redact_patterns) catch |e| return stubFailure(e);
         },
         .suggest_missing_doctests => blk: {
-            if (input.doc_path) |d| {
-                if (!input.doc_exists) return error.DoctestDocNotFound;
-                ctx_input = .{ .doc_path = d };
-            }
-            break :blk stubSuggest(arena, input.doc_path orelse "docs/", input.settings.redact_patterns) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.RedactionFailed => return error.AiResponseInvalid,
-            };
+            if (input.doc_path != null and !input.doc_exists) return error.DoctestDocNotFound;
+            ctx_input = .{ .doc_path = input.doc_path, .report = try optionalReport(arena, input) };
+            break :blk stubSuggest(arena, input.doc_path orelse "docs/", input.settings.redact_patterns) catch |e| return stubFailure(e);
         },
     };
 
     // Build, validate the doctest context and prompt envelope before "sending".
+    // A failure here is about the report or the context, never about a provider
+    // response.
     const ctx = buildContextValue(arena, input.flow, mode, ctx_input, input.settings) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        // An out-of-range or non-integer report integer is an invalid report.
-        error.AiReportNotFound => return error.AiReportNotFound,
-        else => return error.AiResponseInvalid,
+        // A missing, ill-typed or out-of-range report value.
+        error.AiReportInvalid => return error.AiReportInvalid,
+        error.DoctestCaseNotFound => return error.DoctestCaseNotFound,
+        error.DoctestDocNotFound => return error.DoctestDocNotFound,
+        // Redaction could not be applied (fail closed).
+        else => return error.AiContextInvalid,
     };
-    if (validateContext(ctx) != .ok) return error.AiResponseInvalid;
+    if (validateContext(ctx) != .ok) return error.AiContextInvalid;
     const prompt = buildPromptValue(arena, input.flow, ctx) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.AiResponseInvalid,
+        else => return error.AiContextInvalid,
     };
-    if (validatePrompt(prompt) != .ok) return error.AiResponseInvalid;
+    if (validatePrompt(prompt) != .ok) return error.AiContextInvalid;
 
     // Validate the response before rendering.
     const json = try responseJson(arena, response);
@@ -993,17 +1236,20 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
         .json => json,
         .text => try renderText(arena, response),
     };
-    return .{ .exit_code = 0, .body = body, .format = format };
+    return .{ .exit_code = 0, .body = body, .format = format, .provider_mode = mode };
 }
 
+/// Text rendering. Every free-text value is escaped for the terminal
+/// (`command.escapeForTerminal`); the labels are fixed enum values.
 fn renderText(arena: std.mem.Allocator, response: Response) ![]u8 {
+    const esc = command.escapeForTerminal;
     return switch (response) {
-        .explain => |r| arena.print("classification: {s}\nconfidence: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.confidence, r.summary, r.next_action }),
-        .snapshot_review => |r| arena.print("classification: {s}\nrisk: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.risk, r.summary, r.next_action }),
+        .explain => |r| arena.print("classification: {s}\nconfidence: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.confidence, try esc(arena, r.summary), try esc(arena, r.next_action) }),
+        .snapshot_review => |r| arena.print("classification: {s}\nrisk: {s}\nsummary: {s}\nnext action: {s}\n", .{ r.classification, r.risk, try esc(arena, r.summary), try esc(arena, r.next_action) }),
         .suggest => |r| blk: {
             var body = try arena.print("suggestions: {d}\n", .{r.suggestions.len});
             for (r.suggestions, 0..) |sg, idx| {
-                body = try arena.print("{s}{d}. {s}\n   reason: {s}\n", .{ body, idx + 1, sg.target_file, sg.reason });
+                body = try arena.print("{s}{d}. {s}\n   reason: {s}\n", .{ body, idx + 1, try esc(arena, sg.target_file), try esc(arena, sg.reason) });
             }
             break :blk body;
         },
@@ -1057,35 +1303,50 @@ const SurvivorEvidence = struct {
 /// compiler-crash, and timeout documentation mutants never resolve.
 pub fn resolveSurvivor(report: std.json.Value, ref: []const u8) ?std.json.Value {
     const cases = arr(get(report, "cases")) orelse return null;
-    for (cases) |c| {
-        if (!eqStr(s(get(c, "status")), "survived")) continue;
-        const mutation = present(get(c, "mutation")) orelse continue;
-        const sref = optStr(present(get(mutation, "survivor_ref"))) orelse continue;
-        if (eqStr(sref, ref)) return c;
-    }
-    return null;
+    return uniqueCase(cases, ref, survivorRefIs);
+}
+/// A `survived` case whose non-null `mutation.survivor_ref` equals `ref`. The ref
+/// must select exactly one such case, like every other ref (`uniqueCase`).
+fn survivorRefIs(ref: []const u8, c: std.json.Value) bool {
+    if (!eqStr(s(get(c, "status")), "survived")) return false;
+    const mutation = present(get(c, "mutation")) orelse return false;
+    const sref = optStr(present(get(mutation, "survivor_ref"))) orelse return false;
+    return eqStr(sref, ref);
+}
+
+/// Check the report fields a survivor explanation echoes: the case id, the
+/// mutation operator and the survivor ref must be plain one-line strings.
+fn checkSurvivorShape(case: std.json.Value) command.Failure!void {
+    const mutation = present(get(case, "mutation")) orelse return error.AiReportInvalid;
+    if (objOf(mutation) == null) return error.AiReportInvalid;
+    _ = try echoedStr(get(case, "id"));
+    _ = try echoedStr(get(case, "file"));
+    _ = try echoedStr(get(mutation, "survivor_ref"));
+    _ = try echoedStr(get(mutation, "operator"));
+    _ = try echoedStr(get(mutation, "mutant_id"));
+    if (present(get(case, "source_ref"))) |source_ref| _ = try echoedStr(source_ref);
 }
 
 fn readRunnerEvidence(arena: std.mem.Allocator, mutation: std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) !RunnerEvidence {
-    const re = present(get(mutation, "runner_evidence")) orelse return error.AiReportNotFound;
-    const cmd = try readCommand(arena, get(re, "command"), patterns, log) orelse return error.AiReportNotFound;
+    const re = present(get(mutation, "runner_evidence")) orelse return error.AiReportInvalid;
+    const cmd = try readCommand(arena, get(re, "command"), patterns, log) orelse return error.AiReportInvalid;
     const status = try requiredStr(get(re, "status"));
     const timed_out = try requiredBool(get(re, "timed_out"));
     const failure_kind = try requiredStr(get(re, "failure_kind"));
-    if (!inSet(status, &mutation_runner_statuses)) return error.AiReportNotFound;
-    if (!inSet(failure_kind, &runner_failure_kinds)) return error.AiReportNotFound;
+    if (!inSet(status, &mutation_runner_statuses)) return error.AiReportInvalid;
+    if (!inSet(failure_kind, &runner_failure_kinds)) return error.AiReportInvalid;
     const stdout_excerpt = try requiredStr(get(re, "stdout_excerpt"));
     const stderr_excerpt = try requiredStr(get(re, "stderr_excerpt"));
     const failure_summary = try requiredStr(get(re, "failure_summary"));
-    const exit_code_value = get(re, "exit_code") orelse return error.AiReportNotFound;
-    if (get(re, "skip_reason") == null) return error.AiReportNotFound;
+    const exit_code_value = get(re, "exit_code") orelse return error.AiReportInvalid;
+    if (get(re, "skip_reason") == null) return error.AiReportInvalid;
     return RunnerEvidence{
         .status = status,
         .command = cmd,
         .exit_code = switch (exit_code_value) {
             .integer => |n| n,
             .null => null,
-            else => return error.AiReportNotFound,
+            else => return error.AiReportInvalid,
         },
         .timed_out = timed_out,
         .failure_kind = failure_kind,
@@ -1100,8 +1361,8 @@ fn survivorMeta(case: std.json.Value) command.Failure!DoctestMeta {
     return .{
         .id = optStr(get(case, "id")),
         .file = s(get(case, "file")),
-        .line_start = try optU32(get(case, "line_start")),
-        .line_end = try optU32(get(case, "line_end")),
+        .line_start = try optOrdinal(get(case, "line_start")),
+        .line_end = try optOrdinal(get(case, "line_end")),
         .source_ref = optStr(get(case, "source_ref")),
         .block_refs = &.{},
         .kind = "mutation",
@@ -1135,7 +1396,7 @@ pub fn buildSurvivorContextValue(arena: std.mem.Allocator, mode: Mode, case: std
         .survivor_ref = try context.redactField(arena, s(get(mutation, "survivor_ref")), patterns, &log),
         .source_case = .{
             .doctest_case_id = if (optStr(get(mutation, "doctest_case_id"))) |id| try context.redactField(arena, id, patterns, &log) else null,
-            .file = try context.redactField(arena, s(get(case, "file")), patterns, &log),
+            .file = try context.redactTokenField(arena, s(get(case, "file")), patterns, &log),
             .source_ref = if (optStr(get(case, "source_ref"))) |sr| try context.redactField(arena, sr, patterns, &log) else null,
         },
         .mutation_case = .{
@@ -1164,6 +1425,8 @@ pub fn buildSurvivorContextValue(arena: std.mem.Allocator, mode: Mode, case: std
 /// Structural validator for the survivor `zentinel.ai.doctest.context.v1` value.
 pub fn validateSurvivorContext(value: std.json.Value) ContextViolation {
     const obj = objOf(value) orelse return .not_object;
+    // Privacy backstop first (docs/AI_CONTEXT_SCHEMA.md, Redaction Guarantee).
+    if (context.holdsAbsolutePath(value)) return .absolute_path;
     if (!requireKeys(obj, &.{ "schema_version", "flow", "created_by", "provider_mode", "project", "doctest", "evidence", "privacy" })) return .missing_field;
     if (!enumOk(obj, "schema_version", &.{"zentinel.ai.doctest.context.v1"})) return .bad_enum;
     if (!enumOk(obj, "flow", &.{"explain_doctest_survivor"})) return .bad_enum;
@@ -1174,6 +1437,8 @@ pub fn validateSurvivorContext(value: std.json.Value) ContextViolation {
     if (!requireKeys(doctest, &.{ "id", "file", "line_start", "line_end", "source_ref", "block_refs", "kind", "status" })) return .missing_field;
     if (!enumOk(doctest, "kind", &.{"mutation"})) return .bad_enum;
     if (!enumOk(doctest, "status", &.{"survived"})) return .bad_enum;
+    const meta_violation = doctestMetaViolation(doctest);
+    if (meta_violation != .ok) return meta_violation;
 
     const ev = objOf(obj.get("evidence").?) orelse return .not_object;
     if (!enumOk(ev, "kind", &.{"doctest_survivor"})) return .bad_evidence;
@@ -1181,6 +1446,7 @@ pub fn validateSurvivorContext(value: std.json.Value) ContextViolation {
     if (!std.mem.startsWith(u8, s(ev.get("survivor_ref")), "ds_")) return .bad_evidence;
     const sc = objOf(ev.get("source_case").?) orelse return .bad_evidence;
     if (!requireKeys(sc, &.{ "doctest_case_id", "file", "source_ref" })) return .bad_evidence;
+    if (context.tokenHoldsAbsolutePath(sc, "file")) return .absolute_path;
     const mc = objOf(ev.get("mutation_case").?) orelse return .bad_evidence;
     if (!requireKeys(mc, &.{ "case_id", "mutant_id", "operator", "mutated_diff", "backend_stability", "runner_evidence" })) return .bad_evidence;
     if (!std.mem.startsWith(u8, s(mc.get("case_id")), "dm_")) return .bad_evidence;
@@ -1196,6 +1462,7 @@ pub fn validateSurvivorContext(value: std.json.Value) ContextViolation {
         .bool => |shell| if (shell) return .bad_evidence,
         else => return .bad_evidence,
     }
+    if (!commandPathsOk(cmd)) return .absolute_path;
 
     const project = objOf(obj.get("project").?) orelse return .not_object;
     if (!requireKeys(project, &.{ "name", "root_label", "zig_version", "zentinel_version" })) return .missing_field;
@@ -1256,7 +1523,10 @@ fn stubSurvivorExplain(arena: std.mem.Allocator, case: std.json.Value, patterns:
 pub const SurvivorInput = struct {
     survivor_ref: ?[]const u8,
     provider_override: ?Mode,
+    /// Report bytes; null means the report could not be loaded, for the reason
+    /// in `report_problem` (unset: it is missing).
     report_json: ?[]const u8,
+    report_problem: ?command.ReportProblem = null,
     settings: Settings,
 };
 
@@ -1265,37 +1535,39 @@ pub const SurvivorInput = struct {
 /// prompt, runs the deterministic stub, validates the explain response, and
 /// renders it. Never writes a report, status, snapshot, or documentation.
 pub fn runSurvivor(arena: std.mem.Allocator, input: SurvivorInput, format: Format) RunError!Outcome {
-    const mode = try command.resolveMode(input.settings, input.provider_override);
-    const bytes = input.report_json orelse return error.AiReportNotFound;
-    const report = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.AiReportNotFound;
-    if (objOf(report) == null or get(report, "cases") == null) return error.AiReportNotFound;
+    const mode = try command.resolveProvider(input.settings, input.provider_override);
+    const bytes = try command.reportBytes(input.report_json, input.report_problem);
+    const report = try command.parseReport(arena, bytes, "cases");
     const ref = input.survivor_ref orelse return error.DoctestSurvivorNotFound;
     const case = resolveSurvivor(report, ref) orelse return error.DoctestSurvivorNotFound;
+    try checkSurvivorShape(case);
 
     const ctx = buildSurvivorContextValue(arena, mode, case, input.settings) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        // An out-of-range or non-integer report integer is an invalid report.
-        error.AiReportNotFound => return error.AiReportNotFound,
-        else => return error.AiResponseInvalid,
+        // A missing, ill-typed or out-of-range report value.
+        error.AiReportInvalid => return error.AiReportInvalid,
+        error.DoctestSurvivorNotFound => return error.DoctestSurvivorNotFound,
+        // Redaction could not be applied (fail closed).
+        else => return error.AiContextInvalid,
     };
-    if (validateSurvivorContext(ctx) != .ok) return error.AiResponseInvalid;
+    if (validateSurvivorContext(ctx) != .ok) return error.AiContextInvalid;
     const prompt = buildSurvivorPromptValue(arena, ctx) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.AiResponseInvalid,
+        else => return error.AiContextInvalid,
     };
-    if (validateSurvivorPrompt(prompt) != .ok) return error.AiResponseInvalid;
+    if (validateSurvivorPrompt(prompt) != .ok) return error.AiContextInvalid;
 
     const response = stubSurvivorExplain(arena, case, input.settings.redact_patterns) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.RedactionFailed => return error.AiResponseInvalid,
+        error.RedactionFailed => return error.AiContextInvalid,
     };
     const json = try responseJson(arena, response);
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return error.AiResponseInvalid;
-    if (command.validateResponse(.explain, value) != .ok) return error.AiResponseInvalid;
+    if (command.validateExplainResponse(value, .any) != .ok) return error.AiResponseInvalid;
 
     const body = switch (format) {
         .json => json,
         .text => try renderText(arena, response),
     };
-    return .{ .exit_code = 0, .body = body, .format = format };
+    return .{ .exit_code = 0, .body = body, .format = format, .provider_mode = mode };
 }

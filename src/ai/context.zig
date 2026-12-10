@@ -342,13 +342,16 @@ fn intAtLeast(obj: std.json.ObjectMap, key: []const u8, min: i64) bool {
     };
 }
 
-/// True if `s` is a privacy placeholder produced by redaction/normalization
-/// (`[REDACTED]`, `<path>`, `<project>`, `<tmp>`, ...). Such a value can stand
-/// in for any field whose real value was masked for privacy.
-fn isPrivacyPlaceholder(s: []const u8) bool {
-    if (s.len == 0) return false;
-    if (std.mem.eql(u8, s, redaction.marker)) return true; // [REDACTED]
-    return s[0] == '<'; // <path>, <project>, <tmp>, <duration>, ...
+/// True for a durable mutant id as the context schema defines it:
+/// `^m_[A-Za-z0-9]+$`. A redaction placeholder is NOT an id: an id that needed
+/// redacting is not a real id, so the context is rejected rather than sent with
+/// a value the published schema forbids.
+pub fn isMutantId(id: []const u8) bool {
+    if (id.len < 3 or !std.mem.startsWith(u8, id, "m_")) return false;
+    for (id[2..]) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return false;
+    }
+    return true;
 }
 
 /// True when any string anywhere inside `value` still holds an absolute path
@@ -450,7 +453,8 @@ fn validateCommand(v: std.json.Value) Violation {
 /// gate that backs the schema; it rejects generic objects, legacy single-command
 /// result shapes, empty argv[0], non-`minimal` environment policy, a shell
 /// command, malformed skip reasons, over-long excerpts, `preview` used as a
-/// backend stability, and any absolute path that survived redaction.
+/// backend stability, a mutant id outside the schema pattern, and any absolute
+/// path that survived redaction.
 pub fn validate(value: std.json.Value) Violation {
     const obj = asObject(value) orelse return .not_object;
     // Privacy backstop first: no string anywhere in the context may still hold an
@@ -478,15 +482,11 @@ pub fn validate(value: std.json.Value) Violation {
     if (!enumOk(m, "expected_compile", &.{ "compiles", "may_fail", "must_fail" })) return .bad_enum;
     // Schema constraints the structural gate must enforce so an untrusted
     // --input-report cannot pass locally while violating the published schema:
-    // mutant.id pattern, display_id >= 1, file/operator non-empty. The id check
-    // requires the durable `m_` prefix OR a privacy placeholder: real ids start
-    // with `m_`, and redaction can mask the suffix (e.g. `m_[REDACTED]` when a
-    // token-shaped id is scrubbed) or replace the whole value (`<path>`,
-    // `[REDACTED]`). Privacy takes precedence, so a placeholder is always
-    // accepted; a grossly malformed id (no `m_` prefix, not a placeholder) is
-    // rejected so an untrusted --input-report cannot pass locally.
-    const mutant_id = fieldStr(m, "id") orelse "";
-    if (!std.mem.startsWith(u8, mutant_id, "m_") and !isPrivacyPlaceholder(mutant_id)) return .bad_constraint;
+    // mutant.id pattern, display_id >= 1, file/operator non-empty. The id must
+    // match the schema pattern exactly; a redaction placeholder in its place
+    // (`m_[REDACTED]`, `<path>`) is rejected, not waved through.
+    const mutant_id = fieldStr(m, "id") orelse return .bad_constraint;
+    if (!isMutantId(mutant_id)) return .bad_constraint;
     if (!intAtLeast(m, "display_id", 1)) return .bad_constraint;
     if (!minLengthOk(m, "file", 1)) return .bad_constraint;
     if (tokenHoldsAbsolutePath(m, "file")) return .absolute_path;

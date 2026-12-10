@@ -95,6 +95,23 @@ change between minor versions; breaking changes are called out here.
   surviving absolute path. Redaction is linear in its input (a crafted report
   could make PEM matching quadratic). **Behavior change:** a configured
   pattern no longer masks an arbitrary word outside an assignment.
+- **AI refs resolve to exactly one entry, and report values are validated
+  rather than echoed or defaulted.** `doctest explain` ignored the label of a
+  source ref and picked the first of several matching cases; mutant refs
+  accepted `01`, `+1` and `1_0`. A case `status` from the report was printed
+  verbatim, terminal control characters in a report reached the terminal, and
+  a missing or mistyped number became `0`. Ambiguous or malformed refs now fail
+  with the documented not-found code, and a report with a missing, mistyped,
+  out-of-enum or control-character field is `ZNTL_AI_REPORT_INVALID`.
+- **AI response validation is strict.** Wrongly typed fields are rejected
+  instead of coerced, hidden-instruction markers are matched after whitespace
+  and invisible-character normalization, control characters are rejected,
+  `zentinel explain` no longer accepts doctest-only labels, and prose such as
+  "the type system: ..." is no longer mistaken for a role label.
+  `review-snapshot` no longer calls an empty actual output a wording change,
+  the stub no longer tells you to add a test for a mutant that is already
+  killed, and `privacy.redactions_applied` now records redactions made in
+  `result.skip_reason`.
 
 ### Added
 

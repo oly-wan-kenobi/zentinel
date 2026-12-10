@@ -234,7 +234,7 @@ test "doctest survivor context rejects reports missing runner evidence" {
         \\  }
         \\}
     );
-    try expectError(error.AiReportNotFound, dc.buildSurvivorContextValue(arena, .stub, survivor_case, stubSettings()));
+    try expectError(error.AiReportInvalid, dc.buildSurvivorContextValue(arena, .stub, survivor_case, stubSettings()));
 }
 
 test "doctest survivor context rejects partial runner command evidence" {
@@ -271,7 +271,7 @@ test "doctest survivor context rejects partial runner command evidence" {
         \\  }
         \\}
     );
-    try expectError(error.AiReportNotFound, dc.buildSurvivorContextValue(arena, .stub, survivor_case, stubSettings()));
+    try expectError(error.AiReportInvalid, dc.buildSurvivorContextValue(arena, .stub, survivor_case, stubSettings()));
 }
 
 test "validateContext rejects the deferred survivor flow and survivor evidence" {

@@ -153,19 +153,22 @@ test "schema minimum/minLength/pattern constraints are enforced" {
         parsed.value.object.getPtr("mutant").?.object.getPtr("span").?.object.getPtr("line_start").?.* = .{ .integer = 0 };
         try expectEqual(context.Violation.bad_constraint, context.validate(parsed.value));
     }
-    // mutant.id without the m_ prefix (and not a privacy placeholder) -> rejected.
+    // mutant.id without the m_ prefix -> rejected.
     {
         var parsed = parse(a, base);
         defer parsed.deinit();
         parsed.value.object.getPtr("mutant").?.object.getPtr("id").?.* = .{ .string = "not-a-real-id" };
         try expectEqual(context.Violation.bad_constraint, context.validate(parsed.value));
     }
-    // A privacy placeholder id ([REDACTED] / <path>) is accepted (privacy wins).
-    {
+    // A redaction placeholder is not an id either: the schema pattern is
+    // `^m_[A-Za-z0-9]+$`, so a context whose id had to be redacted is rejected
+    // rather than sent. (This block used to expect `.ok` for `[REDACTED]`, which
+    // let a context pass the local gate while violating the published schema.)
+    inline for (.{ "[REDACTED]", "<path>", "m_[REDACTED]", "m_", "m_a/b" }) |bad_id| {
         var parsed = parse(a, base);
         defer parsed.deinit();
-        parsed.value.object.getPtr("mutant").?.object.getPtr("id").?.* = .{ .string = "[REDACTED]" };
-        try expectEqual(context.Violation.ok, context.validate(parsed.value));
+        parsed.value.object.getPtr("mutant").?.object.getPtr("id").?.* = .{ .string = bad_id };
+        try expectEqual(context.Violation.bad_constraint, context.validate(parsed.value));
     }
 }
 
