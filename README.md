@@ -118,11 +118,14 @@ Full reference: [docs/CONFIG_SPEC.md](docs/CONFIG_SPEC.md).
 
 ## Doctest verification
 
-`zentinel doctest` extracts the code examples from your documentation, compiles
-and runs them, and reports drift — so your README examples can't silently rot.
-It can also run the mutation pipeline against doc examples
-(`zentinel doctest --mutate`) to check that your examples actually assert
-behavior rather than just executing. See [docs/DOCTEST_SPEC.md](docs/DOCTEST_SPEC.md).
+`zentinel doctest --file README.md` extracts the tagged code examples from a
+document, compiles and runs them, and reports drift — so your README examples
+can't silently rot. Without `--file` it checks the default documentation set
+listed in [docs/DOCTEST_POLICY.md](docs/DOCTEST_POLICY.md). It can also run the
+mutation pipeline against one document's examples
+(`zentinel doctest --mutate --file <doc>`) to check that your examples actually
+assert behavior rather than just executing. See
+[docs/DOCTEST_SPEC.md](docs/DOCTEST_SPEC.md).
 
 ## Performance: what to expect
 
@@ -172,12 +175,15 @@ project root (symlink escapes are rejected). Details in
 
 ## AI features (opt-in)
 
-`explain`, `suggest`, and `review-tests` can ask an LLM to explain a surviving
-mutant or draft the missing test. These are advisory only — they never gate a
-run, are disabled by default (`ai.enabled = false`, `remote_allowed = false`),
-and the context sent to a provider passes through a redaction layer
-(secret-pattern and path redaction with an audit trail). The deterministic
-pipeline never requires a network.
+`explain`, `suggest`, and `review-tests` are the advisory interface for
+explaining a surviving mutant or drafting the missing test. These are advisory
+only — they never gate a run, are disabled by default (`ai.enabled = false`,
+`remote_allowed = false`), and the context built for a provider passes through
+a redaction layer (secret-pattern and path redaction with an audit trail). This
+release ships only the deterministic built-in `stub` provider; the `local` and
+`remote` provider modes are reserved and fail with
+`ZNTL_AI_PROVIDER_UNAVAILABLE` rather than answer with stub output. The
+deterministic pipeline never requires a network.
 
 ## Documentation
 

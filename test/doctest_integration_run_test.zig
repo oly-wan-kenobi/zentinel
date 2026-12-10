@@ -655,6 +655,39 @@ test "regression: a documentation file larger than 1 MiB is validated" {
     try expect(std.mem.find(u8, not_a_file.stderr, "not found") == null);
 }
 
+// A doctest command that printed more than the 1 MiB capture bound failed the
+// capture itself and was reported as crashed, whatever its exit status.
+test "regression: a doctest that prints more than the capture bound is judged by its exit status" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const doc =
+        \\# Loud
+        \\
+        \\```zig test
+        \\const std = @import("std");
+        \\test "prints a lot and passes" {
+        \\    var i: usize = 0;
+        \\    while (i < 40000) : (i += 1) std.debug.print("line {d} of noise that fills the capture buffer well past its bound\\n", .{i});
+        \\}
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "loud.md", doc, a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/loud.md", "--format", "json" });
+    try expectExit(result, 0);
+    const cases = try reportCases(a, result);
+    try expectEqual(@as(usize, 1), cases.len);
+    try expectEqualStrings("passed", status(cases[0]));
+}
+
 test "the repository's own documentation passes with the real runner" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

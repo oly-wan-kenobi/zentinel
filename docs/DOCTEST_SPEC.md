@@ -20,6 +20,8 @@ zentinel doctest explain-survivor ds_01hr7p6h0v2fj3drdzt9k2a0xe
 
 `zentinel doctest` validates documentation examples. `--file <path>` selects one document. Without `--file` the command validates the default documentation set, the "Required Docs" of `docs/DOCTEST_POLICY.md`, in a single report: every one of those documents that exists in the project is read, a missing one is skipped, and the command exits `2` when none exists. `--case` resolves against the selected documents, so a source ref into a default document needs no `--file`.
 
+Doctest commands run under the same process policy as mutation test commands (`docs/SANDBOX_SECURITY.md`): `test.timeout_ms` bounds the whole command, and each captured stream is bounded at 1 MiB without failing the command, so a case that prints more is still judged by its exit status and expectations are matched against the bounded capture.
+
 A documentation file is read whole and may be at most 64 MiB, like a source file. A `--file` path that does not exist, one that exists but cannot be read (a directory, a permission error), and one over that bound are three different diagnostics; each exits `2`.
 
 `zentinel doctest` needs no `zentinel.toml`: when there is none at the default path it runs with the config defaults. A config that is there is the project's config whether or not `--config` named it, so one that is invalid or cannot be read stops the command with the same `ZNTL_CONFIG_*` diagnostic and exit code `2` as `zentinel check`, instead of running the documentation under defaults the project did not choose.
