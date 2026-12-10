@@ -310,9 +310,21 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | `provider` | enum | `disabled` | `disabled`, `stub`, `local`, or `remote`. |
 | `remote_allowed` | bool | `false` | Must be `true` before persisted config may select `provider = "remote"`. |
 | `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. |
-| `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Regex patterns to redact. |
+| `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Key-name patterns whose assigned values are redacted from prompt payloads. |
 
 The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to `["(?i)api[_-]?key", "(?i)token"]`; agents must not silently add broader patterns without an explicit docs and snapshot update because redaction changes prompt payloads.
+
+`redact_patterns` entries use a small, fixed subset of regex syntax, not a general regex engine:
+
+```text
+pattern = [ "(?i)" ] part { part }
+part    = literal | "[_-]?"
+literal = one or more of A-Z a-z 0-9 _ -
+```
+
+`(?i)` makes the pattern case-insensitive and `[_-]?` matches an optional `_` or `-`. A pattern must contain at least one literal and must not end in `[_-]?`. Groups, alternation, quantifiers, anchors, character classes other than `[_-]?`, escapes, `.`, and whitespace are not supported. An unsupported entry makes the AI commands fail closed.
+
+A pattern names a secret-bearing key, not a secret value. It redacts the value assigned to any key whose name contains a match (`API_KEY=...`, `token: "..."`, `"authToken": "..."`), keeps the key, and leaves every other occurrence of the word alone, so `src/tokenizer.zig` or a variable named `token` is not rewritten. The exact assignment shapes, the built-in secret-value shapes that need no configuration, and absolute-path normalization are specified in `docs/AI_CONTEXT_SCHEMA.md` (Privacy Requirements).
 
 ## Validation Rules
 

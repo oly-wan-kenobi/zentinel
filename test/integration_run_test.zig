@@ -552,6 +552,51 @@ test "the built binary rejects explicit doctest AI config paths that escape root
     try expect(std.mem.find(u8, result.stderr, "--config must stay within the project root") != null);
 }
 
+// --- CLI diagnostics through the real binary --------------------------------
+
+const CliRun = struct { code: u8, stdout: []const u8, stderr: []const u8 };
+
+/// Run the built binary as `zentinel --root <tmp>/proj <args...>`.
+fn runInProject(a: std.mem.Allocator, tmp: std.testing.TmpDir, args: []const []const u8) !CliRun {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ try exePath(a), "--root", try absTmpPath(a, tmp, "proj") });
+    try argv.appendSlice(a, args);
+    const result = try std.process.run(a, std.testing.io, .{
+        .argv = argv.items,
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    return .{
+        .code = switch (result.term) {
+            .exited => |code| code,
+            else => return error.BinaryCrashed,
+        },
+        .stdout = result.stdout,
+        .stderr = result.stderr,
+    };
+}
+
+test "a CLI diagnostic prints an ordinary path unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+
+    // `token` is a default redact pattern; a path that merely contains the
+    // word is not a secret and must come back as the user typed it.
+    for ([_][]const u8{ "docs/tokenizer-notes.md", "docs/api-key-rotation.md", "docs/task-list.md" }) |path| {
+        const run = try runInProject(a, tmp, &.{ "doctest", "--file", path });
+        errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
+        try expectEqual(@as(u8, 2), run.code);
+        try expect(std.mem.find(u8, run.stderr, path) != null);
+        try expect(std.mem.find(u8, run.stderr, "[REDACTED]") == null);
+    }
+}
+
 test "the built binary accepts a valid absolute root for config loading" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1,28 +1,42 @@
 // Layer: deterministic_core
 //
 // Privacy redaction for AI context (docs/AI_CONTEXT_SCHEMA.md "Privacy
-// Requirements"). Pure and deterministic: it rewrites text by replacing every
-// match of each configured redaction pattern with a fixed marker and reports
-// which patterns matched. Configured patterns mask known secret LABELS
-// (api_key, token); on top of them a fixed set of built-in matchers redacts the
-// secret VALUES themselves by shape so an unlabeled credential, or the value
-// after a label, cannot reach a provider. The built-in matchers (see
-// `matchSecretValue`) cover GitHub tokens, the AWS access-key id (`AKIA`/`ASIA`;
-// the secret access key is intentionally NOT shape-matched -- it is generic
-// base64 and would over-redact), Anthropic (`sk-ant-`) and broader OpenAI
-// (`sk-`) keys, Slack (`xox?-`/`xapp-`) tokens, Google API keys (`AIza`), JWTs,
-// and PEM blocks (the only private-key shape). Redaction FAILS CLOSED -- an
-// unsupported or malformed configured pattern returns `error.RedactionFailed` so
-// the caller can abort the AI flow rather than risk leaking a secret it could not
-// redact. The supported configured-pattern subset is intentionally tiny (an
-// optional `(?i)` case-insensitive flag, literal runs, and the single `[_-]?`
-// optional-separator construct) so redaction stays auditable; anything richer is
-// rejected, never silently ignored.
+// Requirements"). Pure and deterministic. Three mechanisms, all applied to every
+// report-sourced string before it can reach a provider or the rendered output:
+//
+//   1. Configured LABEL patterns (`ai.redact_patterns`, default `(?i)api[_-]?key`
+//      and `(?i)token`). A pattern names a secret-bearing KEY. It redacts the
+//      VALUE assigned to a key that contains a match -- `API_KEY=abc`,
+//      `token: "abc"`, `"apiKey": "abc"` -- and nothing else, so a file called
+//      `src/tokenizer.zig` or a variable called `token` is left alone. See
+//      `assignedValue` for the exact shapes.
+//   2. Built-in secret VALUE shapes (`matchSecretValue`): GitHub tokens, the AWS
+//      access-key id (`AKIA`/`ASIA`; the secret access key is intentionally NOT
+//      shape-matched -- it is generic base64 and would over-redact), Anthropic
+//      (`sk-ant-`) and OpenAI (`sk-`) keys, Slack (`xox?-`/`xapp-`) tokens, Google
+//      API keys (`AIza`), JWTs, and PEM blocks. They match only at a word start so
+//      an ordinary word that merely contains a prefix (`task-scheduler`) is not a
+//      credential.
+//   3. Absolute-path normalization (`normalizeAbsolutePaths`): POSIX, `~`/`~user`
+//      home, Windows drive and UNC paths become the `<path>` placeholder.
+//
+// Redaction FAILS CLOSED -- an unsupported or malformed configured pattern
+// returns `error.RedactionFailed` so the caller aborts the AI flow rather than
+// risk leaking a secret it could not redact. `compilePattern` is the single
+// definition of the supported pattern syntax; config validation calls it so
+// `zentinel check` rejects what the AI commands could not use. The syntax is
+// intentionally tiny (an optional `(?i)` case-insensitive flag, literal runs of
+// key characters, and the single `[_-]?` optional-separator construct) so
+// redaction stays auditable; anything richer is rejected, never silently ignored.
+//
+// Every scan here is linear in the input: a report is untrusted, so no input may
+// make redaction quadratic.
 const std = @import("std");
 
 pub const Error = error{RedactionFailed} || std.mem.Allocator.Error;
 
 pub const marker = "[REDACTED]";
+pub const path_marker = "<path>";
 
 pub const Redacted = struct {
     text: []const u8,
@@ -35,6 +49,25 @@ pub const Redacted = struct {
     /// they are not in `applied`; the caller records them under a synthetic label
     /// so `redactions_applied` stays truthful about value scrubbing.
     builtin_matched: bool = false,
+    /// True when the text ends inside a private-key PEM block whose `-----END`
+    /// marker is missing (a truncated excerpt, or a key split across the elements
+    /// of a line array). The block was redacted to the end of the text; a caller
+    /// that redacts an array line by line must keep redacting the following lines
+    /// until one carries the END marker (see `context.redactStrArray`).
+    open_pem: bool = false,
+};
+
+// --- Absolute-path normalization ---------------------------------------------
+
+/// How much of the input one absolute path may cover.
+pub const PathMode = enum {
+    /// Free text (an excerpt, a diff line, a command line): a path is one
+    /// whitespace-delimited token, or the contents of a quoted string.
+    text,
+    /// The whole input is ONE value (an argv element, `cwd`, a file field): once
+    /// an absolute path starts it runs to the end of the input, spaces included,
+    /// and a single-segment path (`/workspace`) counts.
+    token,
 };
 
 /// True for a byte that can appear inside a filesystem path token.
@@ -42,23 +75,30 @@ fn isPathByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '/' or c == '\\' or c == ':' or c == '.' or c == '_' or c == '-';
 }
 
-fn isPathSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+fn isLineBreak(c: u8) bool {
+    return c == '\n' or c == '\r';
 }
 
-fn pathSpaceContinues(text: []const u8, space_index: usize) bool {
-    if (text[space_index] == '\n' or text[space_index] == '\r') return false;
-    var i = space_index;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    while (i < text.len) : (i += 1) {
-        if (isPathSpace(text[i]) or isQuote(text[i])) return false;
-        if (text[i] == '/' or text[i] == '\\') return true;
-    }
-    return false;
+fn isPathSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or isLineBreak(c);
 }
 
 fn isQuote(c: u8) bool {
     return c == '"' or c == '\'';
+}
+
+fn isSeparator(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+/// A byte of a command-line option name (`-I`, `--cache-dir`).
+fn isOptionByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// A byte of a path segment / host / user name.
+fn isNameByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
 }
 
 fn isWindowsAbsoluteAt(text: []const u8, i: usize) bool {
@@ -79,96 +119,169 @@ fn trimTrailingPathPunctuation(text: []const u8, start: usize, end_in: usize) us
     return end;
 }
 
-/// Normalize absolute-path tokens in `text` to the `<path>` placeholder so an
+/// True when `text[..i]` ends with a command-line option glued to what follows
+/// (`-I/abs`, `-L/abs`, `-isystem/abs`, `-IC:\abs`): one or two dashes, a
+/// letter, then option bytes, starting at a token boundary. The path glued to
+/// such an option is as absolute as one after a space. The backward scan stops at
+/// the first non-option byte, so it never leaves the current path segment.
+fn optionGluedBefore(text: []const u8, i: usize) bool {
+    var t = i;
+    while (t > 0 and isOptionByte(text[t - 1])) t -= 1;
+    if (t == i) return false;
+    if (t > 0 and isPathByte(text[t - 1])) return false;
+    const opt = text[t..i];
+    var dashes: usize = 0;
+    while (dashes < opt.len and opt[dashes] == '-') dashes += 1;
+    if (dashes == 0 or dashes > 2 or dashes >= opt.len) return false;
+    return std.ascii.isAlphabetic(opt[dashes]);
+}
+
+/// True when the path segment `seg` ends in a file extension (`a.zig`,
+/// `main.zig:7:3:`, `lib.so`). A space after such a segment ends the path: what
+/// follows is the next argument, not the rest of a directory name.
+fn hasFileExtension(seg: []const u8) bool {
+    const dot = std.mem.findScalarLast(u8, seg, '.') orelse return false;
+    if (dot == 0) return false;
+    var ext = seg[dot + 1 ..];
+    if (std.mem.findScalar(u8, ext, ':')) |colon| ext = ext[0..colon];
+    if (ext.len == 0 or ext.len > 8) return false;
+    for (ext) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+    return true;
+}
+
+/// Decide whether an unquoted absolute path continues across the whitespace at
+/// `sp`. A path stops at whitespace, with one exception kept for directory names
+/// that contain a space (`/Users/dev/My Project/src/main.zig`): the segment cut
+/// by the space is non-empty and has no file extension, and the next token is a
+/// relative continuation that itself contains a separator. A next token that
+/// starts its own absolute path or an option is a new argument, never a
+/// continuation, so `zig test /abs/a.zig src/b.zig` keeps `src/b.zig`.
+fn pathSpaceContinues(text: []const u8, seg_start: usize, sp: usize) bool {
+    if (isLineBreak(text[sp])) return false;
+    const seg = text[seg_start..sp];
+    if (seg.len == 0 or hasFileExtension(seg)) return false;
+    var i = sp;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+    if (i >= text.len) return false;
+    if (isSeparator(text[i]) or text[i] == '~' or text[i] == '-' or isWindowsAbsoluteAt(text, i)) return false;
+    while (i < text.len) : (i += 1) {
+        if (isPathSpace(text[i]) or isQuote(text[i])) return false;
+        if (isSeparator(text[i])) return true;
+    }
+    return false;
+}
+
+/// End of the absolute path that starts at `start`, scanning from `body` (the
+/// first byte after the root prefix). In `.token` mode the path is the rest of
+/// the input. In `.text` mode it runs to the closing quote when the path is
+/// quoted, otherwise to the next whitespace (see `pathSpaceContinues`).
+fn spanEnd(text: []const u8, start: usize, body: usize, mode: PathMode, stop_at_quote: bool) usize {
+    if (mode == .token) return text.len;
+    const quote: ?u8 = if (start > 0 and isQuote(text[start - 1])) text[start - 1] else null;
+    var seg_start = body;
+    var end = body;
+    while (end < text.len) : (end += 1) {
+        const c = text[end];
+        if (quote) |q| {
+            if (c == q or isLineBreak(c)) break;
+        } else if (isPathSpace(c)) {
+            if (!pathSpaceContinues(text, seg_start, end)) break;
+        } else if (stop_at_quote and isQuote(c)) break;
+        if (isSeparator(c)) seg_start = end + 1;
+    }
+    return trimTrailingPathPunctuation(text, start, end);
+}
+
+/// A `/`-rooted path. A `/` starts one at a token boundary: start of text, after
+/// a non-path byte, after a `:` (`label:/abs`, `scheme://abs`), or glued to an
+/// option (`-I/abs`). A `//`-led run is a Zig comment marker (`//`, `///`,
+/// `//!`), not a path -- unless a segment is glued straight to the slashes and
+/// followed by another separator (`//home/alice/x`), which no comment looks like.
+/// In free text an unquoted path needs a second separator, so the division
+/// operator (`a / b`) is never a path.
+fn posixPathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
+    const prev_is_colon = i > 0 and text[i - 1] == ':';
+    if (i > 0 and isPathByte(text[i - 1]) and !prev_is_colon and !optionGluedBefore(text, i)) return null;
+    var lead: usize = 1;
+    while (i + lead < text.len and text[i + lead] == '/') lead += 1;
+    // A slash followed by whitespace is an operator or a comment marker in every
+    // mode, never the root of a path.
+    if (i + lead < text.len and isPathSpace(text[i + lead])) return null;
+    if (lead >= 2 and !prev_is_colon) {
+        var j = i + lead;
+        if (j >= text.len or !(std.ascii.isAlphanumeric(text[j]) or text[j] == '.' or text[j] == '_')) return null;
+        while (j < text.len and isNameByte(text[j])) j += 1;
+        if (j >= text.len or text[j] != '/') return null;
+    }
+    const end = spanEnd(text, i, i + lead, mode, false);
+    if (end <= i + 1) return null;
+    if (mode == .token) return end;
+    if (i > 0 and isQuote(text[i - 1])) return end;
+    // A scheme separator (`file://`) counts its own second slash, as it always
+    // has; any other root needs a separator after its first segment.
+    const from = if (prev_is_colon) i + 1 else i + lead;
+    if (from < end and std.mem.findScalarPos(u8, text[0..end], from, '/') != null) return end;
+    return null;
+}
+
+/// A home-directory path: `~/...` or `~user/...` at a token boundary.
+fn homePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
+    if (i > 0 and isPathByte(text[i - 1]) and !optionGluedBefore(text, i)) return null;
+    var j = i + 1;
+    while (j < text.len and isNameByte(text[j])) j += 1;
+    if (j >= text.len or text[j] != '/') return null;
+    return spanEnd(text, i, j + 1, mode, false);
+}
+
+/// A Windows drive path: `C:\...` or `C:/...` at a token boundary.
+fn drivePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
+    if (!isWindowsAbsoluteAt(text, i)) return null;
+    if (i > 0 and isPathByte(text[i - 1]) and text[i - 1] != ':' and !optionGluedBefore(text, i)) return null;
+    return spanEnd(text, i, i + 3, mode, true);
+}
+
+/// A Windows UNC path: `\\host\share...`. The host needs two or more name bytes
+/// so a Zig multiline-string line (`\\text`) is not mistaken for one.
+fn uncPathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
+    if (i + 1 >= text.len or text[i + 1] != '\\') return null;
+    if (i > 0 and isPathByte(text[i - 1]) and !optionGluedBefore(text, i)) return null;
+    const host = i + 2;
+    var j = host;
+    while (j < text.len and isNameByte(text[j])) j += 1;
+    if (j - host < 2) return null;
+    if (j + 1 >= text.len or text[j] != '\\' or !isNameByte(text[j + 1])) return null;
+    return spanEnd(text, i, j + 1, mode, true);
+}
+
+/// End index of the absolute path starting at `text[i]`, or null when none does.
+fn absolutePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
+    return switch (text[i]) {
+        '/' => posixPathEnd(text, i, mode),
+        '~' => homePathEnd(text, i, mode),
+        '\\' => uncPathEnd(text, i, mode),
+        else => drivePathEnd(text, i, mode),
+    };
+}
+
+pub const Normalized = struct { text: []const u8, changed: bool };
+
+/// Normalize absolute-path tokens in free text to the `<path>` placeholder so an
 /// absolute developer path (which can itself embed a secret-looking segment)
 /// never reaches a provider or the rendered AI output (docs/AI_CONTEXT_SCHEMA.md).
-/// A token qualifies when a `/` begins a path-byte run at a token boundary (start
-/// of text or after a non-path byte) and that run contains a second `/` -- the
-/// multi-segment requirement keeps a lone division operator (`a / b`) and
-/// in-tree relative paths (`src/x.zig`, `./x.zig`) untouched, so the AI still
-/// sees the mutated code. Pure and deterministic.
-pub fn normalizeAbsolutePaths(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!struct { text: []const u8, changed: bool } {
+/// Relative paths (`src/x.zig`, `./x.zig`) and a lone division operator
+/// (`a / b`) stay untouched, so the AI still sees the mutated code.
+pub fn normalizeAbsolutePaths(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Normalized {
+    return normalizeAbsolutePathsMode(arena, text, .text);
+}
+
+/// `normalizeAbsolutePaths` with an explicit `PathMode`.
+pub fn normalizeAbsolutePathsMode(arena: std.mem.Allocator, text: []const u8, mode: PathMode) std.mem.Allocator.Error!Normalized {
     var out: std.ArrayList(u8) = .empty;
     var changed = false;
     var i: usize = 0;
     while (i < text.len) {
-        // A `~` immediately followed by `/` at a token boundary starts a
-        // home-directory path (e.g. `~/.aws/credentials`). Previously the `~`
-        // was left verbatim while the trailing `/.aws/credentials` collapsed to
-        // `<path>`, producing `~<path>` -- a partial leak signalling "home dir".
-        // Redact from the `~` through the whole run instead.
-        const tilde_home = i + 1 < text.len and text[i] == '~' and text[i + 1] == '/' and
-            (i == 0 or !isPathByte(text[i - 1]));
-        if (tilde_home) {
-            var end = i + 2;
-            const quote: ?u8 = if (i > 0 and isQuote(text[i - 1])) text[i - 1] else null;
-            while (end < text.len) : (end += 1) {
-                if (quote) |q| {
-                    if (text[end] == q) break;
-                } else if (isPathSpace(text[end])) {
-                    if (!pathSpaceContinues(text, end)) break;
-                }
-            }
-            end = trimTrailingPathPunctuation(text, i, end);
-            try out.appendSlice(arena, "<path>");
-            changed = true;
-            i = end;
-            continue;
-        }
-        // A `/` begins an absolute path at a token boundary: start of text, after
-        // a non-path byte, OR after a `:`. The `:` case catches `label:/abs` and
-        // `scheme://abs` URIs (e.g. file://) whose path the old rule -- which
-        // counted `:` as a path byte -- left verbatim, leaking developer/home
-        // paths to the AI provider.
-        const prev_is_colon = i > 0 and text[i - 1] == ':';
-        const at_boundary = i == 0 or !isPathByte(text[i - 1]) or prev_is_colon;
-        // A `//`-led run is a Zig comment marker (`//`, `///`, `//!`), not an
-        // absolute path, so preserve it -- EXCEPT when the `//` is glued to a
-        // preceding `:` as a `scheme://` separator, where it introduces a URI path
-        // to redact.
-        const comment_marker = i + 1 < text.len and text[i + 1] == '/' and !prev_is_colon;
-        if (text[i] == '/' and at_boundary and !comment_marker) {
-            var end = i + 1;
-            var inner_slashes: usize = 0;
-            const quote: ?u8 = if (i > 0 and isQuote(text[i - 1])) text[i - 1] else null;
-            while (end < text.len) : (end += 1) {
-                if (quote) |q| {
-                    if (text[end] == q) break;
-                } else if (isPathSpace(text[end])) {
-                    if (!pathSpaceContinues(text, end)) break;
-                }
-                if (text[end] == '/') inner_slashes += 1;
-            }
-            end = trimTrailingPathPunctuation(text, i, end);
-            // Redact a multi-segment absolute path (the original rule), OR a
-            // single-segment absolute path when it appears INSIDE quotes (e.g.
-            // `"cwd": "/root"`, `"file": "/tmp"`). The multi-segment requirement
-            // alone left short single-segment absolute paths (`/root`, `/tmp`,
-            // `/etc`) verbatim when they were quoted string values -- a real leak
-            // vector for fields like command.cwd / mutant.file. Inside quotes a
-            // `/word` is unambiguously a string literal, so redacting it cannot
-            // collide with the unquoted division operator `a / b` (which is not
-            // quoted and stays preserved). Require `end > i + 1` so a bare `"/"`
-            // is not flipped.
-            if (inner_slashes >= 1 or (quote != null and end > i + 1)) {
-                try out.appendSlice(arena, "<path>");
-                changed = true;
-                i = end;
-                continue;
-            }
-        }
-        if (isWindowsAbsoluteAt(text, i) and at_boundary) {
-            var end = i + 3;
-            const quote: ?u8 = if (i > 0 and isQuote(text[i - 1])) text[i - 1] else null;
-            while (end < text.len) : (end += 1) {
-                if (quote) |q| {
-                    if (text[end] == q) break;
-                } else if (isPathSpace(text[end])) {
-                    if (!pathSpaceContinues(text, end)) break;
-                } else if (text[end] == '"' or text[end] == '\'') break;
-            }
-            end = trimTrailingPathPunctuation(text, i, end);
-            try out.appendSlice(arena, "<path>");
+        if (absolutePathEnd(text, i, mode)) |end| {
+            try out.appendSlice(arena, path_marker);
             changed = true;
             i = end;
             continue;
@@ -179,6 +292,19 @@ pub fn normalizeAbsolutePaths(arena: std.mem.Allocator, text: []const u8) std.me
     return .{ .text = try out.toOwnedSlice(arena), .changed = changed };
 }
 
+/// True when `text` still holds an absolute path `normalizeAbsolutePathsMode`
+/// would rewrite. The context validators use it to reject a path that survived
+/// redaction (a field that skipped it, or a new bypass), failing closed.
+pub fn containsAbsolutePath(text: []const u8, mode: PathMode) bool {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (absolutePathEnd(text, i, mode) != null) return true;
+    }
+    return false;
+}
+
+// --- Configured label patterns -----------------------------------------------
+
 const Segment = struct {
     literal: []const u8,
     /// True when an optional `_` or `-` separator may precede this segment.
@@ -187,22 +313,29 @@ const Segment = struct {
 
 /// A compiled redaction pattern: an optional case-insensitive flag and a list of
 /// literal segments joined by optional `[_-]?` separators.
-const Pattern = struct {
+pub const Pattern = struct {
     case_insensitive: bool,
     segments: []const Segment,
 };
 
-fn isMeta(c: u8) bool {
-    return switch (c) {
-        '.', '*', '+', '?', '(', ')', '|', '^', '$', '{', '}', '\\' => true,
-        else => false,
-    };
+/// A byte of a key name: what a label pattern can match and what a key run is
+/// made of.
+fn isKeyByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
 }
 
 /// Compile one configured pattern, or fail closed on anything outside the
-/// supported subset.
-fn compile(arena: std.mem.Allocator, pattern: []const u8) Error!Pattern {
-    if (pattern.len == 0) return error.RedactionFailed;
+/// supported syntax:
+///
+///     pattern  = [ "(?i)" ] part { part }
+///     part     = literal | "[_-]?"
+///     literal  = one or more of A-Z a-z 0-9 _ -
+///
+/// A pattern must contain at least one literal and must not end in `[_-]?`. A
+/// pattern names a key, so a byte that cannot appear in a key name (a space, a
+/// dot, any other regex operator) can never match and is rejected rather than
+/// accepted and ignored.
+pub fn compilePattern(arena: std.mem.Allocator, pattern: []const u8) Error!Pattern {
     var rest = pattern;
     var ci = false;
     if (std.mem.startsWith(u8, rest, "(?i)")) {
@@ -227,7 +360,7 @@ fn compile(arena: std.mem.Allocator, pattern: []const u8) Error!Pattern {
             i += "[_-]?".len;
             continue;
         }
-        if (isMeta(rest[i]) or rest[i] == '[' or rest[i] == ']') return error.RedactionFailed;
+        if (!isKeyByte(rest[i])) return error.RedactionFailed;
         try lit.append(arena, rest[i]);
         i += 1;
     }
@@ -263,17 +396,124 @@ fn matchAt(pat: Pattern, text: []const u8, start: usize) ?usize {
     return pos;
 }
 
+/// True when `pat` matches anywhere inside the key run `key`.
+fn matchesInKey(pat: Pattern, key: []const u8) bool {
+    var i: usize = 0;
+    while (i < key.len) : (i += 1) {
+        if (matchAt(pat, key, i) != null) return true;
+    }
+    return false;
+}
+
+const Span = struct { start: usize, end: usize };
+
+/// A quote at `text[i]`, optionally backslash-escaped (`\"`, as JSON embedded in
+/// a string prints it). Returns the index just past it.
+fn quoteAt(text: []const u8, i: usize) ?struct { char: u8, after: usize, escaped: bool } {
+    if (i < text.len and isQuote(text[i])) return .{ .char = text[i], .after = i + 1, .escaped = false };
+    if (i + 1 < text.len and text[i] == '\\' and isQuote(text[i + 1])) return .{ .char = text[i + 1], .after = i + 2, .escaped = true };
+    return null;
+}
+
+/// The contents of the quoted string whose opening quote ends at `open_after`:
+/// up to the matching closing quote, or to the end of the line when it is
+/// unterminated (fail closed).
+fn quotedContents(text: []const u8, open_after: usize, char: u8, escaped: bool) Span {
+    var j = open_after;
+    while (j < text.len and !isLineBreak(text[j])) : (j += 1) {
+        if (text[j] == '\\' and j + 1 < text.len and !isLineBreak(text[j + 1])) {
+            // An escaped opening quote closes on the next escaped quote; inside a
+            // plain string a backslash escapes the byte after it.
+            if (escaped and text[j + 1] == char) break;
+            j += 1;
+            continue;
+        }
+        if (text[j] == char) break;
+    }
+    return .{ .start = open_after, .end = j };
+}
+
+/// The value assigned to the key run that ends at `key_end`, or null when the
+/// run is not the key of an assignment. Three shapes count -- the ones a secret
+/// is actually written in:
+///
+///   * `key=value`   -- `=` with no space on either side (shell, env, URL query,
+///                      `--flag=value`). The value is quoted, or the bytes up to
+///                      the next whitespace, quote or `&`.
+///   * `key = "v"`, `key: "v"`, `"key": "v"` -- `=` or `:` with optional spaces
+///                      and a QUOTED value (source, JSON, TOML, YAML).
+///   * `key: value`  -- `:`, a space, and one bare token that ends the line
+///                      (YAML, an HTTP header, a log line).
+///
+/// Everything else is left alone: `token == other`, `const token = next();`,
+/// `token: Token,`, `expected token ';'`.
+fn assignedValue(text: []const u8, key_start: usize, key_end: usize) ?Span {
+    var j = key_end;
+    // A quoted key (`"token": ...`) closes its quote before the separator.
+    if (key_start > 0) {
+        if (quoteAt(text, j)) |q| {
+            if (text[key_start - 1] == q.char) j = q.after;
+        }
+    }
+    const tight = j == key_end;
+    while (j < text.len and (text[j] == ' ' or text[j] == '\t')) j += 1;
+    if (j >= text.len) return null;
+    const sep = text[j];
+    if (sep != '=' and sep != ':') return null;
+    const spaced_before = !(tight and j == key_end);
+    var v = j + 1;
+    if (v >= text.len) return null;
+    // `==`, `=>`, `::` are operators, not assignments.
+    if (text[v] == '=' or text[v] == '>' or text[v] == ':') return null;
+    const sep_end = v;
+    while (v < text.len and (text[v] == ' ' or text[v] == '\t')) v += 1;
+    if (v >= text.len) return null;
+
+    if (quoteAt(text, v)) |q| {
+        const contents = quotedContents(text, q.after, q.char, q.escaped);
+        return if (contents.end > contents.start) contents else null;
+    }
+    if (isLineBreak(text[v])) return null;
+
+    if (sep == '=') {
+        if (spaced_before or v != sep_end) return null;
+        var end = v;
+        while (end < text.len and !isPathSpace(text[end]) and !isQuote(text[end]) and text[end] != '&') end += 1;
+        return if (end > v) .{ .start = v, .end = end } else null;
+    }
+
+    // `key: value` -- a bare token that ends the line.
+    if (v == sep_end) return null;
+    var end = v;
+    while (end < text.len and !isPathSpace(text[end])) : (end += 1) {
+        switch (text[end]) {
+            ',', ';', '(', ')', '{', '}', '[', ']', '"', '\'' => return null,
+            else => {},
+        }
+    }
+    if (end < text.len and !isLineBreak(text[end])) return null;
+    return .{ .start = v, .end = end };
+}
+
 // --- Built-in secret VALUE shapes ------------------------------------------
 //
-// Configured patterns (above) mask known secret LABELS (api_key, token). They
-// do not mask the VALUE that follows a label, and they cannot catch a secret
-// that appears with no label at all. These built-in matchers close that gap:
-// each recognizes the *shape* of a common credential and redacts the value
-// itself, regardless of any surrounding label. They are hardcoded, not user
-// input, so they have no compile step and cannot be malformed -- the fail-closed
-// contract applies only to the configured patterns. A built-in match emits the
-// same `marker`; it is not added to `Redacted.applied`, which records only the
+// Configured patterns (above) redact a value by the NAME it is assigned to. They
+// cannot catch a secret that appears with no key at all. These built-in matchers
+// close that gap: each recognizes the *shape* of a common credential and redacts
+// the value itself, wherever it stands. They are hardcoded, not user input, so
+// they have no compile step and cannot be malformed -- the fail-closed contract
+// applies only to the configured patterns. A built-in match emits the same
+// `marker`; it is not added to `Redacted.applied`, which records only the
 // configured patterns that matched.
+//
+// Every prefix-keyed matcher requires a word start (`atWordStart`): the byte
+// before the prefix is not alphanumeric. A credential is always its own token --
+// after `=`, `:`, a quote, a slash, whitespace -- while an ordinary word that
+// merely contains a prefix (`task-scheduler-…`, `desk-…`) is not one.
+
+fn atWordStart(text: []const u8, start: usize) bool {
+    return start == 0 or !std.ascii.isAlphanumeric(text[start - 1]);
+}
 
 fn isUpperAlnum(c: u8) bool {
     return (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
@@ -289,6 +529,15 @@ fn runLen(text: []const u8, start: usize, comptime pred: fn (u8) bool) usize {
     var n: usize = 0;
     while (start + n < text.len and pred(text[start + n])) n += 1;
     return n;
+}
+
+/// True when `body` holds a digit or an uppercase letter. A generated key always
+/// does; a hyphenated run of lowercase words (`sk-learn-contrib-…`) never does.
+fn hasDigitOrUpper(body: []const u8) bool {
+    for (body) |c| {
+        if (std.ascii.isDigit(c) or std.ascii.isUpper(c)) return true;
+    }
+    return false;
 }
 
 const github_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_" };
@@ -319,25 +568,26 @@ fn matchAws(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-/// An Anthropic API key: `sk-ant-` and >= 8 token-body bytes.
+/// An Anthropic API key: `sk-ant-` and >= 8 token-body bytes holding a digit or
+/// an uppercase letter.
 fn matchAnthropic(text: []const u8, start: usize) ?usize {
     const pfx = "sk-ant-";
     if (!std.mem.startsWith(u8, text[start..], pfx)) return null;
     const body = start + pfx.len;
     const n = runLen(text, body, isTokenBody);
-    return if (n >= 8) body + n else null;
+    return if (n >= 8 and hasDigitOrUpper(text[body .. body + n])) body + n else null;
 }
 
-/// An OpenAI-style key: `sk-` and >= 20 token-body bytes. Broader than
-/// `matchAnthropic` (which keys on `sk-ant-`) so `sk-`, `sk-proj-`, and other
-/// OpenAI shapes are scrubbed too; the longest-match rule in `matchSecretValue`
-/// keeps overlap with the Anthropic matcher harmless.
+/// An OpenAI-style key: `sk-` and >= 20 token-body bytes holding a digit or an
+/// uppercase letter. Broader than `matchAnthropic` (which keys on `sk-ant-`) so
+/// `sk-`, `sk-proj-`, and other OpenAI shapes are scrubbed too; the longest-match
+/// rule in `matchSecretValue` keeps overlap with the Anthropic matcher harmless.
 fn matchOpenai(text: []const u8, start: usize) ?usize {
     const pfx = "sk-";
     if (!std.mem.startsWith(u8, text[start..], pfx)) return null;
     const body = start + pfx.len;
     const n = runLen(text, body, isTokenBody);
-    return if (n >= 20) body + n else null;
+    return if (n >= 20 and hasDigitOrUpper(text[body .. body + n])) body + n else null;
 }
 
 const slack_prefixes = [_][]const u8{ "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "xapp-" };
@@ -379,23 +629,86 @@ fn matchJwt(text: []const u8, start: usize) ?usize {
     return pos;
 }
 
-/// A PEM block: `-----BEGIN` ... `-----END` ... `-----`, redacted as one unit.
-fn matchPem(text: []const u8, start: usize) ?usize {
-    const begin = "-----BEGIN";
-    if (!std.mem.startsWith(u8, text[start..], begin)) return null;
-    const end_marker = "-----END";
-    const end_at = std.mem.findPos(u8, text, start + begin.len, end_marker) orelse return null;
-    const closing = std.mem.findPos(u8, text, end_at + end_marker.len, "-----") orelse return null;
-    return closing + "-----".len;
+const pem_begin = "-----BEGIN";
+const pem_end = "-----END";
+const pem_dashes = "-----";
+/// Longest PEM header/footer label scanned. Bounding it keeps `matchPem`
+/// constant-time per candidate even on a line made only of `-----BEGIN`.
+const pem_label_window: usize = 64;
+
+/// Where the last `-----END` in a text starts, computed once per `redact` call
+/// so a text with many `-----BEGIN` and no END answers each candidate in O(1)
+/// instead of rescanning to the end every time.
+const PemScan = struct {
+    computed: bool = false,
+    last_end: ?usize = null,
+
+    fn endExistsAfter(self: *PemScan, text: []const u8, from: usize) bool {
+        if (!self.computed) {
+            self.last_end = std.mem.findLast(u8, text, pem_end);
+            self.computed = true;
+        }
+        const last = self.last_end orelse return false;
+        return last >= from;
+    }
+};
+
+const PemMatch = struct { end: usize, open: bool };
+
+/// A PEM block: `-----BEGIN <label>-----` ... `-----END <label>-----`, redacted
+/// as one unit. When the END marker is missing, a block whose label names a KEY
+/// (or whose header is itself cut off) is redacted to the end of the text and
+/// reported as open: a truncated private key must not leak its body. Any other
+/// unterminated `-----BEGIN` (a certificate, a log banner) is left alone.
+fn matchPem(text: []const u8, start: usize, scan: *PemScan) ?PemMatch {
+    if (!std.mem.startsWith(u8, text[start..], pem_begin)) return null;
+    const label_start = start + pem_begin.len;
+    const window = text[label_start..@min(text.len, label_start + pem_label_window)];
+    const label_len = std.mem.find(u8, window, pem_dashes);
+    const header_cut = label_len == null and window.len < pem_label_window and std.mem.findAny(u8, window, "\r\n") == null;
+    const label = window[0..(label_len orelse window.len)];
+    const is_key = header_cut or std.mem.find(u8, label, "KEY") != null;
+
+    if (!scan.endExistsAfter(text, label_start)) {
+        return if (is_key) .{ .end = text.len, .open = true } else null;
+    }
+    const end_at = std.mem.findPos(u8, text, label_start, pem_end).?;
+    const footer_start = end_at + pem_end.len;
+    const footer = text[footer_start..@min(text.len, footer_start + pem_label_window)];
+    if (std.mem.find(u8, footer, pem_dashes)) |closing| {
+        return .{ .end = footer_start + closing + pem_dashes.len, .open = false };
+    }
+    // A footer with no closing dashes: the block ends with the footer line.
+    const line_end = std.mem.findAny(u8, footer, "\r\n") orelse footer.len;
+    return .{ .end = footer_start + line_end, .open = false };
+}
+
+/// The index just past a PEM `-----END <label>-----` footer in `text`, or null
+/// when it has none. Lets a line-array caller close a block opened by an earlier
+/// line.
+pub fn pemFooterEnd(text: []const u8) ?usize {
+    const end_at = std.mem.find(u8, text, pem_end) orelse return null;
+    const footer_start = end_at + pem_end.len;
+    const footer = text[footer_start..@min(text.len, footer_start + pem_label_window)];
+    if (std.mem.find(u8, footer, pem_dashes)) |closing| return footer_start + closing + pem_dashes.len;
+    return footer_start + (std.mem.findAny(u8, footer, "\r\n") orelse footer.len);
 }
 
 /// Try every built-in secret-value matcher at `text[start..]`; return the end
 /// index of the longest match, or null when none match.
-fn matchSecretValue(text: []const u8, start: usize) ?usize {
+fn matchSecretValue(text: []const u8, start: usize, scan: *PemScan, open_pem: *bool) ?usize {
     var best: ?usize = null;
-    inline for (.{ matchGithub, matchAws, matchAnthropic, matchOpenai, matchSlack, matchGoogleApiKey, matchJwt, matchPem }) |m| {
-        if (m(text, start)) |end| {
-            if (best == null or end > best.?) best = end;
+    if (atWordStart(text, start)) {
+        inline for (.{ matchGithub, matchAws, matchAnthropic, matchOpenai, matchSlack, matchGoogleApiKey, matchJwt }) |m| {
+            if (m(text, start)) |end| {
+                if (best == null or end > best.?) best = end;
+            }
+        }
+    }
+    if (matchPem(text, start, scan)) |pem| {
+        if (best == null or pem.end > best.?) {
+            best = pem.end;
+            open_pem.* = pem.open;
         }
     }
     return best;
@@ -407,49 +720,77 @@ fn matchSecretValue(text: []const u8, start: usize) ?usize {
 /// pattern is unsupported or malformed.
 pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8) Error!Redacted {
     var compiled: std.ArrayList(Pattern) = .empty;
-    for (patterns) |p| try compiled.append(arena, try compile(arena, p));
+    for (patterns) |p| try compiled.append(arena, try compilePattern(arena, p));
 
     var applied_flags = try arena.alloc(bool, patterns.len);
     @memset(applied_flags, false);
 
     var out: std.ArrayList(u8) = .empty;
     var builtin_matched = false;
+    var open_pem = false;
+    var scan: PemScan = .{};
+    // The value span of the labeled assignment being scanned, if any. The key
+    // and separator before it are still emitted byte by byte, so a built-in
+    // shape inside them is redacted as usual.
+    var pending: ?Span = null;
+    // Every key run is analyzed once, at its first byte, so a long run with many
+    // label matches stays linear.
+    var analyzed_until: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
-        var matched = false;
-        for (compiled.items, 0..) |pat, pi| {
-            if (matchAt(pat, text, i)) |end| {
-                if (end > i) {
-                    try out.appendSlice(arena, marker);
-                    applied_flags[pi] = true;
-                    i = end;
-                    matched = true;
+        if (pending) |span| {
+            if (i >= span.end) {
+                pending = null;
+            } else if (i >= span.start) {
+                try out.appendSlice(arena, marker);
+                i = span.end;
+                pending = null;
+                continue;
+            }
+        }
+        if (compiled.items.len > 0 and i >= analyzed_until and isKeyByte(text[i])) {
+            var key_end = i;
+            while (key_end < text.len and isKeyByte(text[key_end])) key_end += 1;
+            analyzed_until = key_end;
+            const key = text[i..key_end];
+            var labeled = false;
+            for (compiled.items) |pat| {
+                if (matchesInKey(pat, key)) {
+                    labeled = true;
                     break;
                 }
             }
-        }
-        if (!matched) {
-            // No configured label matched here; redact a built-in secret value
-            // shape if one starts at this position so the value itself never
-            // survives into the context.
-            if (matchSecretValue(text, i)) |end| {
-                if (end > i) {
-                    try out.appendSlice(arena, marker);
-                    i = end;
-                    matched = true;
-                    builtin_matched = true;
+            if (labeled) {
+                if (assignedValue(text, i, key_end)) |span| {
+                    pending = span;
+                    for (compiled.items, 0..) |pat, pi| {
+                        if (matchesInKey(pat, key)) applied_flags[pi] = true;
+                    }
                 }
             }
         }
-        if (!matched) {
-            try out.append(arena, text[i]);
-            i += 1;
+        var pem_open_here = false;
+        if (matchSecretValue(text, i, &scan, &pem_open_here)) |end| {
+            if (end > i) {
+                try out.appendSlice(arena, marker);
+                i = end;
+                builtin_matched = true;
+                if (pem_open_here) open_pem = true;
+                continue;
+            }
         }
+        try out.append(arena, text[i]);
+        i += 1;
     }
 
     var applied: std.ArrayList([]const u8) = .empty;
     for (patterns, 0..) |p, pi| {
         if (applied_flags[pi]) try applied.append(arena, p);
     }
-    return .{ .text = try out.toOwnedSlice(arena), .applied = try applied.toOwnedSlice(arena), .builtin_matched = builtin_matched };
+    return .{
+        .text = try out.toOwnedSlice(arena),
+        .applied = try applied.toOwnedSlice(arena),
+        .builtin_matched = builtin_matched,
+        .open_pem = open_pem,
+    };
 }

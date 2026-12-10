@@ -82,6 +82,19 @@ change between minor versions; breaking changes are called out here.
   (deletes) old entries there. An absolute or `..` cache directory is now
   rejected with `ZNTL_CONFIG_INVALID_VALUE`. One that leaves the project
   through a symlink gets no result cache for that run.
+- **AI redaction no longer rewrites ordinary paths and code, and its bypasses
+  are closed.** The default patterns masked the word wherever it appeared, so
+  `src/tokenizer.zig` became `src/[REDACTED]izer.zig` (in AI output and in
+  ordinary CLI diagnostics), `sk-` matched inside words, and an absolute path
+  swallowed the argument after it. Absolute paths written as `//home/...`,
+  `-I/abs`, `~user/...`, a single segment such as `/workspace`, or a UNC path
+  were not normalized, and a PEM private key leaked when it was truncated or
+  split across diff lines. A `redact_patterns` entry now redacts the value
+  assigned to a matching key (`API_KEY=...`, `"token": "..."`) and keeps the
+  key; built-in secret shapes need a word start; the context gate rejects any
+  surviving absolute path. Redaction is linear in its input (a crafted report
+  could make PEM matching quadratic). **Behavior change:** a configured
+  pattern no longer masks an arbitrary word outside an assignment.
 
 ### Added
 

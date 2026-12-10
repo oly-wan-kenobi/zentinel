@@ -306,12 +306,13 @@ test "redaction redacts default patterns and fails closed on an unsupported patt
     defer arena.deinit();
     const a = arena.allocator();
 
+    // A configured pattern names a secret's LABEL; what is redacted is the value
+    // assigned to a key carrying that label, and the key stays readable. (This
+    // test used to assert the opposite -- label masked, value `secret` left in
+    // the text -- which hid nothing and corrupted ordinary identifiers.)
     const patterns = [_][]const u8{ "(?i)api[_-]?key", "(?i)token" };
     const r = try redaction.redact(a, "set API_KEY=secret and token=abc here", &patterns);
-    try expect(std.mem.find(u8, r.text, "secret") != null); // only the secret name is redacted, not values
-    try expect(std.mem.find(u8, r.text, "API_KEY") == null);
-    try expect(std.mem.find(u8, r.text, "token") == null);
-    try expect(std.mem.find(u8, r.text, redaction.marker) != null);
+    try expectEqualStrings("set API_KEY=[REDACTED] and token=[REDACTED] here", r.text);
     try expectEqual(@as(usize, 2), r.applied.len);
 
     // An unsupported regex construct fails closed so the AI flow aborts.
