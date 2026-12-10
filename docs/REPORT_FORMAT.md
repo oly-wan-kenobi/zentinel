@@ -197,6 +197,8 @@ JSON Schema validation checks report shape, required fields, closed objects, enu
 }
 ```
 
+`diff` is an array of lines: every source line the mutated span touches, each prefixed `- `, followed by the same lines with the replacement applied, each prefixed `+ `. One element is exactly one line and never contains a newline, so a span or replacement that crosses lines (for example a multi-line `errdefer` block) produces several `- ` or `+ ` elements. `original` and `replacement` carry the exact, possibly multi-line, text.
+
 ## Result Status
 
 | Status | Meaning |
@@ -283,6 +285,12 @@ Summary should be compact:
 
 ```text
 1 mutant: 0 killed, 1 survived
+```
+
+The summary line always states `killed` and `survived`, then names every other status that decided at least one mutant, in the fixed order `compile_error`, `compiler_crash`, `timeout`, `skipped`, `invalid`, so the parts add up to the total:
+
+```text
+18 mutants: 8 killed, 7 survived, 3 compile_error
 ```
 
 Avoid making percentage score the headline.

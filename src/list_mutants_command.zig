@@ -120,6 +120,16 @@ pub fn generate(
     return mutant.sortAndDedupe(arena, kept.items);
 }
 
+/// The text listing is one line per mutant. A span (or replacement) that
+/// crosses lines is shown as its first line plus a count of the lines left out;
+/// the exact text is in the JSON listing (`--format json`).
+fn oneLine(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    const first_end = std.mem.findScalar(u8, text, '\n') orelse return text;
+    const more = std.mem.count(u8, text[first_end..], "\n");
+    const first = std.mem.trimEnd(u8, text[0..first_end], " \t\r");
+    return arena.print("{s} ... (+{d} {s})", .{ first, more, if (more == 1) "line" else "lines" });
+}
+
 /// Compact, deterministic text listing: one line per candidate plus a count.
 pub fn renderText(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -130,8 +140,8 @@ pub fn renderText(arena: std.mem.Allocator, candidates: []const mutant.Mutant) s
             m.file,
             m.span.line_start,
             m.span.column_start,
-            m.original,
-            m.replacement,
+            try oneLine(arena, m.original),
+            try oneLine(arena, m.replacement),
         });
     }
     try out.print(arena, "{d} mutants\n", .{candidates.len});

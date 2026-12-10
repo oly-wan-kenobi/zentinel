@@ -75,6 +75,12 @@ Global options parse before command dispatch. Unknown options fail with exit cod
 | `3` | Baseline tests failed. |
 | `4` | Internal zentinel error or invalid mutant generation. |
 
+For `zentinel run`, a completed run's exit code is decided by the report summary alone:
+
+- `4` when at least one mutant is `invalid` (zentinel could not generate or apply it). This applies with or without `--fail-on-survivors` and outranks `1`: a run that could not judge every mutant must not read as a clean result. The report is still written, and one `error:` line on stderr names the count.
+- `1` when `--fail-on-survivors` is set and at least one mutant `survived`.
+- `0` otherwise. `timeout`, `compile_error`, `compiler_crash`, and `skipped` mutants never change the exit code: a timeout is a detected mutant, and a mutant that does not compile is not evidence about the tests either way. They are counted in the JSON `summary` and named in the text summary line.
+
 AI-only commands never have their own exit code. An AI failure is a
 usage/advisory failure — it never alters a deterministic report — so it exits `2`
 (the CLI usage code) and is distinguished only by its `ZNTL_AI_*` stderr token
@@ -199,6 +205,8 @@ Useful options:
 
 Experimental backends require explicit opt-in.
 
+The `text` listing is one line per mutant (`<id> <operator> <file>:<line>:<column> <original> -> <replacement>`) followed by a `<n> mutants` count line. An `original` or `replacement` that spans several lines is shown as its first line followed by ` ... (+N lines)`; the exact text is in the `json` listing.
+
 `list-mutants --backend zir` selects the experimental ZIR backend; `--backend ast` remains the stable path. (The `air` backend was retired: AIR-level mutation mapping is infeasible without Zig's `Sema` stage.)
 
 `--backend` is **`list-mutants`-only**. `--backend zir` does **real ZIR lowering for every binary-operator mutation** (task 056, Phases 1-3): it lowers each source file to ZIR via `std.zig.AstGen` and recognizes `equality_swap`/`comparison_boundary` (from `cmp_*`), `logical_and_or` (from `bool_br_and`/`bool_br_or`), and `arithmetic_add_sub`/`arithmetic_mul_div` (from `add`/`sub`/`mul`/`div`) sites, in exact differential parity with the AST recognizers; every other operator and every AstGen-injected operator is an out-of-report diagnostic, never a mutant. The remaining operators are AST-only **by principle**: literal mutations (`boolean_literal`, `integer_literal_boundary`) lower to operand refs (no instruction), and control-flow ones (`error_catch_unreachable`, `optional_orelse_unreachable`, `errdefer_remove`, `loop_boundary`) desugar into multi-instruction patterns the AST node recognizes more cleanly. ZIR is `experimental`, opt-in, and affects only the `list-mutants` listing — never `run`.
@@ -255,7 +263,7 @@ A documented option must not be silently ignored; command dispatch must reject u
 | `--config <path>` | Reuses the shared config-path parser. |
 | `--operator <name>` | Filters candidates to one documented operator. |
 | `--mutant <id>` | Runs one durable mutant ID after candidate generation. |
-| `--fail-on-survivors` | Changes the run command exit code to `1` when survivors are present. |
+| `--fail-on-survivors` | Changes the run command exit code to `1` when survivors are present. Only `survived` mutants count; see "Exit Codes" for the other statuses. |
 | `--report <text|json|jsonl|junit>` | Selects the stdout report rendering. |
 | `--output <path>` | Writes the **canonical JSON** report to the configured or explicit output path (this is the durable machine artifact that `--input-report` consumers read back). `--report` selects only the **stdout** rendering; it does not change the format written to `--output`. So `--output ci.json --report junit` writes canonical JSON to `ci.json` and prints JUnit to stdout. |
 | `--no-cache` | Disables zentinel result-cache reads and writes for the invocation; Zig build-cache isolation is handled by the runner and worker pool. |

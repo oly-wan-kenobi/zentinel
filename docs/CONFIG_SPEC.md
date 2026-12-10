@@ -169,6 +169,8 @@ ZNTL_CONFIG_UNKNOWN_KEY
 
 Paths are interpreted relative to project root and normalized to `/`.
 
+Each eligible source file is read whole. One file may be at most 64 MiB; `run` and `list-mutants` reject a larger one with `ZNTL_SOURCE_READ_FAILED` and exit `2`. Large generated sources below that bound are mutated like any other file; list a file under `exclude` to keep it out.
+
 The default exclude list is exact for v1. Agents must not silently add or remove defaults such as `.git/**` without an explicit task or ADR, because exclude expansion changes candidate discovery and cache keys.
 
 ## Zig Section

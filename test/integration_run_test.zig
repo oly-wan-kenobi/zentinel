@@ -1392,3 +1392,70 @@ test "regression: the baseline runs in an unmutated copy and leaves the project 
     var it = workspaces.iterate();
     try expect((try it.next(io)) == null);
 }
+
+// `run.duration_ms` was written as a literal 0 when the run started and never
+// updated, so every report claimed the run took no time.
+test "regression: run.duration_ms covers the baseline and every mutant" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const run = try runScriptProject(a, io,
+        \\sleep 0.3
+        \\exit 0
+        \\
+    , 30000);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+
+    const run_ms = run.report.object.get("run").?.object.get("duration_ms").?.integer;
+    const baseline_ms = baselineCommand(run.report).get("duration_ms").?.integer;
+    const mutant_ms = run.report.object.get("mutants").?.array.items[0].object.get("result").?.object.get("duration_ms").?.integer;
+    // One baseline command and one mutant command, each sleeping 300 ms.
+    try expect(baseline_ms >= 300 and mutant_ms >= 300);
+    try expect(run_ms >= baseline_ms + mutant_ms);
+    // The run cannot have taken longer than the process that performed it.
+    try expect(run_ms <= run.took_ms);
+}
+
+// Source files were read with the 1 MiB limit meant for config files, so one
+// large (typically generated) source aborted `run` and `list-mutants` with
+// `ZNTL_SOURCE_READ_FAILED ... StreamTooLong` while `check` reported the project
+// as fine.
+test "regression: a valid source file larger than 1 MiB is mutated, not rejected" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+
+    // One mutable function followed by a generated table of about 1.5 MiB.
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(a, "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n\npub const table = [_]u32{\n");
+    var i: u32 = 0;
+    while (big.items.len < 3 * (1 << 19)) : (i += 1) try big.print(a, "    0x{x:0>8},\n", .{i});
+    try big.appendSlice(a, "};\n");
+    try expect(big.items.len > 1 << 20);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data = big.items });
+
+    const listed = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "list-mutants" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectEqualStrings("", listed.stderr);
+    try expectExit(listed, 0);
+    try expect(std.mem.endsWith(u8, listed.stdout, " arithmetic_add_sub src/calc.zig:2:14 + -> -\n1 mutants\n"));
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expect(std.mem.find(u8, run.stderr, "error") == null);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+}

@@ -48,7 +48,7 @@ INTERNAL
 | `ZNTL_ZIR_UNSUPPORTED` | ZIR backend | Experimental ZIR backend cannot map an operator site to a ZIR instruction; emitted as an out-of-report diagnostic, never a mutant. |
 | `ZNTL_DIFF_SCOPE_FAILED` | Diff scope | Changed files could not be derived from git (e.g. not a git repository); pass `--scope-files` to supply an explicit list. |
 | `ZNTL_DIFF_SCOPE_EMPTY` | Diff scope | Diff scope matched no eligible source files; the run proceeds with 0 mutants. Advisory note, not a failure. |
-| `ZNTL_SOURCE_READ_FAILED` | Source | A source path could not be read or escapes the project root. |
+| `ZNTL_SOURCE_READ_FAILED` | Source | A source path could not be read, escapes the project root, or is larger than the 64 MiB per-file source limit. |
 | `ZNTL_PROJECT_NO_SOURCES` | Project model | _(reserved — not yet emitted)_ Include/exclude rules produce no source files. |
 | `ZNTL_BACKEND_PARSE_ERROR` | Backend | Source could not be parsed or tokenized. |
 | `ZNTL_BACKEND_SOURCE_MAPPING_FAILED` | Backend | _(reserved — not yet emitted)_ Backend candidate lacks exact source mapping. |

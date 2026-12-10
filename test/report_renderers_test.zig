@@ -463,3 +463,49 @@ test "regression: junit shows why the baseline failed, not only that it did" {
     try expect(!contains(xml, "formatted"));
     try expect(!contains(xml, "zig fmt"));
 }
+
+// The compact summary used to print only `killed` and `survived`, so a run with
+// three compile errors read `18 mutants: 8 killed, 7 survived` and a run whose
+// only mutant crashed the compiler read `1 mutant: 0 killed, 0 survived`.
+test "regression: the text summary accounts for every mutant, not only killed and survived" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mutants = [_]report.Mutant{
+        mutant(1, .killed, "src/a.zig", true),
+        mutant(2, .survived, "src/a.zig", true),
+        mutant(3, .compile_error, "src/a.zig", true),
+        mutant(4, .compile_error, "src/a.zig", true),
+        mutant(5, .compiler_crash, "src/a.zig", true),
+        mutant(6, .timeout, "src/a.zig", true),
+        mutant(7, .skipped, "src/a.zig", false),
+        mutant(8, .invalid, "src/a.zig", false),
+    };
+    const text = try report_text.render(a, completedReport(&mutants), .quiet);
+    try expectEqualStrings(
+        "8 mutants: 1 killed, 1 survived, 2 compile_error, 1 compiler_crash, 1 timeout, 1 skipped, 1 invalid\n",
+        text,
+    );
+
+    const crash_only = [_]report.Mutant{mutant(1, .compiler_crash, "src/a.zig", true)};
+    try expectEqualStrings(
+        "1 mutant: 0 killed, 0 survived, 1 compiler_crash\n",
+        try report_text.render(a, completedReport(&crash_only), .quiet),
+    );
+}
+
+test "the text summary stays two-part when every mutant was killed or survived" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mutants = [_]report.Mutant{
+        mutant(1, .killed, "src/a.zig", true),
+        mutant(2, .survived, "src/a.zig", true),
+    };
+    try expectEqualStrings(
+        "2 mutants: 1 killed, 1 survived\n",
+        try report_text.render(a, completedReport(&mutants), .quiet),
+    );
+}

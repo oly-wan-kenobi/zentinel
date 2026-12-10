@@ -13,6 +13,28 @@ const exec = @import("zentinel_exec");
 const config_path = zentinel.config_default_path;
 const read_limit = std.Io.Limit.limited(1 << 20);
 
+/// Upper bound for ONE project source file read into memory. Deliberately far
+/// above `read_limit` (which sizes config and manifest reads): generated tables
+/// and amalgamated sources of several MiB are ordinary Zig, and a file that
+/// `check` accepts must not abort `run`/`list-mutants`. The bound only keeps a
+/// pathological input from exhausting memory.
+const source_read_limit_bytes: usize = 64 << 20;
+const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes);
+
+/// Read one discovered source file, or print `ZNTL_SOURCE_READ_FAILED` and
+/// return null. A file over the bound is named as such instead of surfacing the
+/// reader's `StreamTooLong`.
+fn readSourceFile(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, rel: []const u8, stderr: *std.Io.Writer) !?[]u8 {
+    return root_dir.readFileAlloc(io, rel, gpa, source_read_limit) catch |err| {
+        if (err == error.StreamTooLong) {
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source file {s} is larger than the {d} MiB limit; list it under `project.exclude` in zentinel.toml\n", .{ rel, source_read_limit_bytes >> 20 });
+        } else {
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ rel, @errorName(err) });
+        }
+        return null;
+    };
+}
+
 /// Thin presentation adapter. Pure decision logic lives in the zentinel core:
 /// `zentinel.route` decides how to handle argv, `zentinel.dispatch` owns the
 /// frozen Phase 0 commands, and `zentinel.check_command`/`zentinel.zig_version`
@@ -661,6 +683,7 @@ fn buildObservation(gpa: std.mem.Allocator, io: std.Io, cfg_bytes: []const u8, z
         // Normalized Zig cache namespace label: per-mutant workspaces are
         // isolated under this controlled location (docs/SANDBOX_SECURITY.md).
         .zig_cache_namespace = ".zig-cache/zentinel/workspaces",
+        // Unknown until the run ends; `runRun` fills in the measured value.
         .duration_ms = 0,
     };
 }
@@ -986,10 +1009,7 @@ fn runRun(
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
             return 2;
         }
-        const bytes = root_dir.readFileAlloc(io, rel, gpa, read_limit) catch |err| {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ rel, @errorName(err) });
-            return 2;
-        };
+        const bytes = (try readSourceFile(gpa, io, root_dir, rel, stderr)) orelse return 2;
         try files.append(gpa, .{ .path = rel, .source = bytes });
     }
 
@@ -1012,6 +1032,9 @@ fn runRun(
     // spawns is restricted to it (docs/SANDBOX_SECURITY.md).
     var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
+    // `run.duration_ms` is measured from here -- the instant `started_at` is
+    // taken -- until the run has produced its report data.
+    const run_start_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
     var obs = try buildObservation(gpa, io, cfg_bytes, zig_label, "<project>");
     obs.environment_hash = try zentinel.cache.environmentHash(gpa, &minimal_env);
     // The result-cache key must cover everything a mutant's workspace can observe,
@@ -1107,7 +1130,7 @@ fn runRun(
     var baseline_dir_open = true;
     defer if (baseline_dir_open) baseline_ws.dir.close(io);
 
-    const outcome = zentinel.run_command.run(gpa, cfg, files.items, options, baseline_executor, mutant_executor, obs) catch |err| switch (err) {
+    var outcome = zentinel.run_command.run(gpa, cfg, files.items, options, baseline_executor, mutant_executor, obs) catch |err| switch (err) {
         error.OutputOutsideRoot => {
             try stderr.writeAll("error: --output must stay within the project root\n");
             return 2;
@@ -1134,6 +1157,9 @@ fn runRun(
         },
         error.OutOfMemory => return err,
     };
+    // Observation metadata, like the per-command durations: real in the report,
+    // normalized before any comparison (docs/REPORT_FORMAT.md).
+    outcome.report.run.duration_ms = elapsedMs(io, run_start_ms);
 
     if (outcome.report.run.status == .baseline_failed and !options.quiet) {
         const executed = outcome.report.baseline.commands;
@@ -1225,6 +1251,16 @@ fn runRun(
     try stdout.writeAll(rendered);
     // Canonical JSON has no trailing newline; the other renderers already end in one.
     if (options.report_format == .json) try stdout.writeAll("\n");
+    // An `invalid` mutant is zentinel's own failure and exits 4 (CLI_SPEC "Exit
+    // Codes"). Say so on stderr -- also under --quiet, which must not hide
+    // errors -- because nothing else explains a non-zero exit after a report
+    // that lists kills and survivors.
+    if (outcome.report.summary.invalid > 0) {
+        try stderr.print("error: {d} of {d} mutants could not be generated or applied (status `invalid`); see each one's `failure_summary` in {s}\n", .{
+            outcome.report.summary.invalid, outcome.report.summary.total, out_path,
+        });
+        try stderr.flush();
+    }
     return outcome.exit_code;
 }
 
@@ -1304,10 +1340,7 @@ fn runListMutants(
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
             return 2;
         }
-        const bytes = root_dir.readFileAlloc(io, rel, gpa, read_limit) catch |err| {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ rel, @errorName(err) });
-            return 2;
-        };
+        const bytes = (try readSourceFile(gpa, io, root_dir, rel, stderr)) orelse return 2;
         try files.append(gpa, .{ .path = rel, .source = bytes });
     }
 

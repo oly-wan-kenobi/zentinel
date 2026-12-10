@@ -487,7 +487,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
 }
 
 /// Run the Phase 1 flow and produce a deterministic report plus a process exit
-/// code (0 ok, 1 survivors under --fail-on-survivors, 3 baseline failure).
+/// code (0 ok, 1 survivors under --fail-on-survivors, 3 baseline failure,
+/// 4 when a mutant is `invalid`; see `exitCodeFor`).
 pub fn run(
     arena: std.mem.Allocator,
     cfg: config.Config,
@@ -761,8 +762,7 @@ pub fn run(
     report.sortAndAssignDisplayIds(mutants);
     const summary = report.summarize(mutants);
 
-    var exit_code: u8 = 0;
-    if (options.fail_on_survivors and summary.survived > 0) exit_code = 1;
+    const exit_code = exitCodeFor(summary, options.fail_on_survivors);
 
     const cache_meta = buildCacheMetadata(try result_keys.toOwnedSlice(arena), no_cache, obs.zig_cache_namespace, reuse_enabled, hit_count);
     return .{
@@ -776,6 +776,19 @@ pub fn run(
         },
         .cache = cache_meta,
     };
+}
+
+/// Exit code of a completed run (docs/CLI_SPEC.md "Exit Codes"). An `invalid`
+/// mutant is one zentinel could not generate or apply -- its own failure, not
+/// evidence about the project -- so it is exit `4` whatever else happened, and
+/// it outranks survivors: a run that could not judge every mutant must not read
+/// as a clean or merely "has survivors" result. Otherwise only `survived`
+/// mutants fail a strict run; `timeout`, `compile_error`, `compiler_crash` and
+/// `skipped` never change the exit code (they are named in the text summary).
+pub fn exitCodeFor(summary: report.Summary, fail_on_survivors: bool) u8 {
+    if (summary.invalid > 0) return 4;
+    if (fail_on_survivors and summary.survived > 0) return 1;
+    return 0;
 }
 
 /// Whether a mutant's outcome is deterministic enough to key a reusable cache
@@ -1327,20 +1340,30 @@ fn buildEntry(
     };
 }
 
-/// Line-level diff for one mutant: the original line and the patched line.
+/// Line-level diff for one mutant: every source line the span touches, each
+/// prefixed `- `, followed by the same lines with the replacement applied, each
+/// prefixed `+ `. One array element is exactly one line (never an embedded
+/// newline), so a span or replacement that crosses lines yields several
+/// elements and every renderer can indent and prefix them uniformly.
 fn computeDiff(arena: std.mem.Allocator, source: []const u8, candidate: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
     const start: usize = candidate.span.byte_start;
     const end: usize = candidate.span.byte_end;
     const line_start = if (std.mem.findScalarLast(u8, source[0..start], '\n')) |i| i + 1 else 0;
     const line_end = if (std.mem.findScalarPos(u8, source, end, '\n')) |i| i else source.len;
-    const original_line = source[line_start..line_end];
+    const original_lines = source[line_start..line_end];
 
     var patched: std.ArrayList(u8) = .empty;
     try patched.appendSlice(arena, source[line_start..start]);
     try patched.appendSlice(arena, candidate.replacement);
     try patched.appendSlice(arena, source[end..line_end]);
 
-    const minus = try arena.print("- {s}", .{original_line});
-    const plus = try arena.print("+ {s}", .{patched.items});
-    return try arena.dupe([]const u8, &.{ minus, plus });
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendDiffLines(arena, &lines, "- ", original_lines);
+    try appendDiffLines(arena, &lines, "+ ", patched.items);
+    return lines.toOwnedSlice(arena);
+}
+
+fn appendDiffLines(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), prefix: []const u8, text: []const u8) std.mem.Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| try lines.append(arena, try arena.print("{s}{s}", .{ prefix, line }));
 }

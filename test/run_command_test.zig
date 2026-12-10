@@ -643,6 +643,124 @@ test "--fail-on-survivors exits 1 when a mutant survives" {
     try expectEqual(report.RunStatus.completed, outcome.report.run.status);
 }
 
+/// A mutant runner whose workspace could never be created: the real
+/// `mutant_runner.run` classifies every mutant `invalid` (F-010).
+fn invalidRunFn(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, commands: []const []const u8, mode: report.Mode) mutant_runner.MutationResult {
+    const env: *Env = @ptrCast(@alignCast(ctx));
+    spinLock(&env.lock);
+    defer spinUnlock(&env.lock);
+    const ex = runner.Executor{ .ctx = env, .runFn = mutantCmd };
+    return mutant_runner.run(env.arena, m, source, .create_failed, commands, env.cwd, ex, mode) catch @panic("mutant run failed");
+}
+
+// docs/CLI_SPEC.md "Exit Codes": `4` is "internal zentinel error or invalid
+// mutant generation". The run used to look only at `summary.survived`, so a run
+// in which zentinel could not judge a single mutant exited 0.
+test "regression: a run with invalid mutants exits 4, with or without --fail-on-survivors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const invalid_runner = rc.MutantRunner{ .ctx = &env, .runFn = invalidRunFn };
+
+    for ([_]bool{ false, true }) |strict| {
+        const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .fail_on_survivors = strict }, baselineExecutor(&env), invalid_runner, observation());
+        try expectEqual(@as(u64, 1), outcome.report.summary.invalid);
+        try expectEqual(@as(u8, 4), outcome.exit_code);
+        // The run still completed and still reports every mutant.
+        try expectEqual(report.RunStatus.completed, outcome.report.run.status);
+        try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    }
+}
+
+// The explicit decision for the other non-verdict statuses: only `survived`
+// fails a strict run. A timeout is a detected mutant, and a compile error or
+// compiler crash is not test evidence either way; they are named in the text
+// summary instead of changing the exit code.
+test "--fail-on-survivors is decided by survivors only: timeouts and kills exit 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    for ([_]runner.RawOutcome{ timedOut(), failure() }) |mutant_outcome| {
+        var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = mutant_outcome };
+        const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .fail_on_survivors = true }, baselineExecutor(&env), mutantRunner(&env), observation());
+        try expectEqual(@as(u64, 0), outcome.report.summary.survived);
+        try expectEqual(@as(u8, 0), outcome.exit_code);
+    }
+}
+
+const multiline_src =
+    \\const std = @import("std");
+    \\
+    \\pub fn make(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    \\    const buf = try gpa.alloc(u8, n);
+    \\    errdefer {
+    \\        gpa.free(buf);
+    \\    }
+    \\    if (n == 0) return error.Empty;
+    \\    return buf;
+    \\}
+    \\
+;
+
+const multiline_cfg =
+    \\[project]
+    \\name = "sample"
+    \\
+    \\[mutators]
+    \\enabled = ["errdefer_remove"]
+    \\
+    \\[test]
+    \\commands = ["zig build test"]
+    \\
+;
+
+// `diff` is documented as an array of lines. A span that crosses lines used to
+// put the whole original into ONE element with only its first line prefixed:
+// `"- errdefer {\n        gpa.free(buf);\n    }"`, which the text report then
+// printed as unprefixed, unindented source lines.
+test "regression: a multi-line mutation produces one prefixed diff element per line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/make.zig", .source = multiline_src }};
+    const outcome = try rc.run(a, loadCfg(a, multiline_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 4), diff.len);
+    try expectEqualStrings("-     errdefer {", diff[0]);
+    try expectEqualStrings("-         gpa.free(buf);", diff[1]);
+    try expectEqualStrings("-     }", diff[2]);
+    try expectEqualStrings("+     errdefer {}", diff[3]);
+    for (diff) |line| try expect(std.mem.findScalar(u8, line, '\n') == null);
+
+    // Rendered text: every diff line is indented and prefixed.
+    const text = try zentinel.report_text.render(a, outcome.report, .normal);
+    try expect(std.mem.find(u8, text, "  -     errdefer {\n  -         gpa.free(buf);\n  -     }\n  +     errdefer {}\n") != null);
+}
+
+test "a single-line mutation keeps the two-element diff" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 2), diff.len);
+    try expectEqualStrings("-     return a + b;", diff[0]);
+    try expectEqualStrings("+     return a - b;", diff[1]);
+}
+
 test "--operator filter narrows candidates to one operator" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -236,3 +236,52 @@ test "config rejects enabling a preview operator that has no collector" {
     const stable = try config.load(a, "[mutators]\nenabled = [\"optional_orelse_unreachable\"]\n", &diag_ok);
     try expectEqual(@as(usize, 1), stable.mutators_enabled.len);
 }
+
+const multiline_src =
+    \\const std = @import("std");
+    \\
+    \\pub fn make(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    \\    const buf = try gpa.alloc(u8, n);
+    \\    errdefer {
+    \\        gpa.free(buf);
+    \\    }
+    \\    if (n == 0) return error.Empty;
+    \\    return buf;
+    \\}
+    \\
+;
+
+const multiline_cfg =
+    \\[project]
+    \\name = "sample"
+    \\
+    \\[mutators]
+    \\enabled = ["errdefer_remove"]
+    \\
+    \\[test]
+    \\commands = ["zig build test"]
+    \\
+;
+
+// A mutated span that crosses lines used to be printed verbatim, so one mutant
+// took three lines of the listing and line-oriented consumers (`wc -l`, `grep
+// ^m_`, `cut`) saw fragments of source as mutants.
+test "regression: the text listing stays one line per mutant when the original spans lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fs = [_]lm.FileSource{.{ .path = "src/make.zig", .source = multiline_src }};
+    const candidates = try lm.generate(a, loadCfg(a, multiline_cfg), &fs, null);
+    try expectEqual(@as(usize, 1), candidates.len);
+    // The candidate itself keeps the exact multi-line original.
+    try expectEqualStrings("errdefer {\n        gpa.free(buf);\n    }", candidates[0].original);
+
+    const text = try lm.renderText(a, candidates);
+    const expected = try std.fmt.allocPrint(a, "{s} errdefer_remove src/make.zig:5:5 errdefer {{ ... (+2 lines) -> errdefer {{}}\n1 mutants\n", .{candidates[0].id});
+    try expectEqualStrings(expected, text);
+
+    // The JSON listing is the lossless form and is unchanged.
+    const json = try lm.renderJson(a, candidates);
+    try expect(std.mem.find(u8, json, "\"original\": \"errdefer {\\n        gpa.free(buf);\\n    }\"") != null);
+}
