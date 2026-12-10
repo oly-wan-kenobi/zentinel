@@ -72,10 +72,13 @@ fn childEnv(a: std.mem.Allocator, first: ?[]const u8) !std.process.Environ.Map {
     var env = try std.testing.environ.createMap(a);
     const exe_dir = std.Io.Dir.path.dirname(try exePath(a)) orelse ".";
     const old = env.get("PATH") orelse "/usr/bin:/bin";
+    // The platform's own list separator: joined with ':' on Windows, the binary's
+    // directory and the first inherited entry would read as one nonexistent path.
+    const sep = [_]u8{std.Io.Dir.path.delimiter};
     const path = if (first) |f|
-        try a.print("{s}:{s}:{s}", .{ f, exe_dir, old })
+        try std.mem.join(a, &sep, &.{ f, exe_dir, old })
     else
-        try a.print("{s}:{s}", .{ exe_dir, old });
+        try std.mem.join(a, &sep, &.{ exe_dir, old });
     try env.put("PATH", path);
     return env;
 }
