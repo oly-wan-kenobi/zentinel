@@ -1288,8 +1288,6 @@ fn runListMutants(
 
 // --- `zentinel doctest` (Phase 1, normal doctests) -------------------------
 
-const default_doctest_file = "docs/CLI_SPEC.md";
-
 const DoctestCtx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1786,7 +1784,7 @@ fn runDoctest(
     };
 
     // One spelling per file: the path feeds every durable `dt_...` id.
-    const doc_file = try zentinel.doctest_command.normalizeDocPath(gpa, options.file orelse default_doctest_file);
+    const explicit_file: ?[]const u8 = if (options.file) |f| try zentinel.doctest_command.normalizeDocPath(gpa, f) else null;
     const cfg = (try doctestConfigOrDefault(gpa, io, dir, inv.globals, stderr)) orelse return 2;
 
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
@@ -1803,15 +1801,44 @@ fn runDoctest(
     }
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
-    if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
-        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
-        return 2;
+    var docs: std.ArrayList(zentinel.doctest_command.Doc) = .empty;
+    if (explicit_file) |doc_file| {
+        if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
+            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
+            return 2;
+        }
+        const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch {
+            try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
+            return 2;
+        };
+        try docs.append(gpa, .{ .file = doc_file, .source = source });
+    } else {
+        // No `--file`: the default documentation set (docs/DOCTEST_POLICY.md
+        // "Required Docs"). A project need not hold every one of them, so a
+        // missing document is skipped; one that cannot be read safely is an
+        // error, never a silent gap in what the run covers.
+        for (zentinel.doctest_command.default_doc_files) |doc_file| {
+            if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
+                try stderr.print("error: documentation file {s} must stay within the project root\n", .{doc_file});
+                return 2;
+            }
+            const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try stderr.print("error: could not read documentation file {s}: {s}\n", .{ doc_file, @errorName(err) });
+                    return 2;
+                },
+            };
+            try docs.append(gpa, .{ .file = doc_file, .source = source });
+        }
+        if (docs.items.len == 0) {
+            try stderr.writeAll("error: no documentation file found; the default set is");
+            for (zentinel.doctest_command.default_doc_files) |doc_file| try stderr.print(" {s}", .{doc_file});
+            try stderr.writeAll(" (pass --file <path> to validate another document)\n");
+            return 2;
+        }
     }
-
-    const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch {
-        try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
-        return 2;
-    };
 
     const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
     // Same collision guard as the mutation run id: append a random nonce so two
@@ -1822,7 +1849,10 @@ fn runDoctest(
         .text => "text",
         .json => "json",
     };
-    const command = try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label });
+    const command = if (explicit_file) |doc_file|
+        try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label })
+    else
+        try gpa.print("zentinel doctest --format {s}", .{fmt_label});
 
     var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
@@ -1865,7 +1895,7 @@ fn runDoctest(
     const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
     defer doctestDeleteGenerated(io, root_dir, run_dir);
 
-    const out = zentinel.doctest_command.run(gpa, options, doc_file, source, obs, deps) catch |err| switch (err) {
+    const out = zentinel.doctest_command.runDocs(gpa, options, docs.items, obs, deps) catch |err| switch (err) {
         error.CaseNotFound => {
             try stderr.print("error[ZNTL_DOCTEST_CASE_NOT_FOUND]: --case did not resolve to exactly one case\n", .{});
             return 2;

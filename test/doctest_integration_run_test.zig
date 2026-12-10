@@ -496,3 +496,128 @@ test "a CLI doctest runs the binary under test, not the zentinel on PATH" {
     try expect(std.mem.find(u8, out, "impostor") == null);
     try expect(std.mem.startsWith(u8, out, "zentinel "));
 }
+
+test "a bare doctest run covers every default document the project has" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const passing =
+        \\# CLI
+        \\
+        \\```zig test
+        \\test "holds" {}
+        \\```
+        \\
+    ;
+    const failing =
+        \\# Report
+        \\
+        \\```zig test
+        \\test "does not hold" {
+        \\    return error.Documented;
+        \\}
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "CLI_SPEC.md", passing, a);
+    defer proj.close(io);
+    // Only two of the default documents exist; the run used to stop at the
+    // first one and exit 0 without ever reading the second.
+    try proj.writeFile(io, .{ .sub_path = "docs/REPORT_FORMAT.md", .data = failing });
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--format", "json" });
+    try expectExit(result, 1);
+    const cases = try reportCases(a, result);
+    try expectEqual(@as(usize, 2), cases.len);
+    try expectEqualStrings("docs/CLI_SPEC.md", cases[0].object.get("file").?.string);
+    try expectEqualStrings("passed", status(cases[0]));
+    try expectEqualStrings("docs/REPORT_FORMAT.md", cases[1].object.get("file").?.string);
+    try expectEqualStrings("failed", status(cases[1]));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
+    try expectEqualStrings("zentinel doctest --format json", parsed.object.get("run").?.object.get("command").?.string);
+
+    // A source ref into a default document still needs no --file.
+    const one = try runDoctest(a, io, proj, &env, &.{ "--case", "docs/REPORT_FORMAT.md:3", "--format", "json" });
+    try expectExit(one, 1);
+    try expectEqual(@as(usize, 1), (try reportCases(a, one)).len);
+}
+
+test "a bare doctest run in a project without any default document is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var proj = try writeProject(io, tmp, "guide.md", "# Guide\n", a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{});
+    try expectExit(result, 2);
+    try expectEqual(@as(usize, 0), result.stdout.len);
+    try expect(std.mem.find(u8, result.stderr, "no documentation file found") != null);
+    try expect(std.mem.find(u8, result.stderr, "--file") != null);
+}
+
+/// Run the built binary in the repository itself and return its JSON report.
+fn runInRepository(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !std.json.Value {
+    var repo = try std.Io.Dir.cwd().openDir(io, try rootDir(a), .{ .iterate = true });
+    defer repo.close(io);
+    const result = try runDoctest(a, io, repo, env, args);
+    try expectExit(result, 0);
+    return std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
+}
+
+test "the repository's own documentation passes with the real runner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var env = try childEnv(a, null);
+
+    // The mock-driven public-docs tests passed while four of these documents
+    // failed for real, so this goes through the binary. A bare run covers the
+    // documents docs/DOCTEST_POLICY.md requires doctests for.
+    const bare = try runInRepository(a, io, &env, &.{ "--format", "json" });
+    var covered = std.StringHashMap(void).init(a);
+    for (bare.object.get("cases").?.array.items) |c| {
+        try covered.put(c.object.get("file").?.string, {});
+        const s = status(c);
+        try expect(std.mem.eql(u8, s, "passed") or std.mem.eql(u8, s, "skipped") or std.mem.eql(u8, s, "expected_compile_error"));
+    }
+    for ([_][]const u8{ "docs/CLI_SPEC.md", "docs/CONFIG_SPEC.md", "docs/DOCTEST_AI_INTEGRATION.md", "docs/MUTATOR_SPEC.md", "docs/REPORT_FORMAT.md" }) |file| {
+        try expect(covered.contains(file));
+    }
+    try expect(bare.object.get("summary").?.object.get("passed").?.integer >= 7);
+
+    // Every other document under docs/ is held to the same bar through --file.
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var repo = try std.Io.Dir.cwd().openDir(io, try rootDir(a), .{});
+        defer repo.close(io);
+        var docs = try repo.openDir(io, "docs", .{ .iterate = true });
+        defer docs.close(io);
+        var it = docs.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".md")) continue;
+            const file = try a.print("docs/{s}", .{entry.name});
+            for (zentinel.doctest_command.default_doc_files) |default_file| {
+                if (std.mem.eql(u8, default_file, file)) break;
+            } else try names.append(a, file);
+        }
+    }
+    try expect(names.items.len > 0);
+    for (names.items) |file| {
+        _ = runInRepository(a, io, &env, &.{ "--file", file, "--format", "json" }) catch |err| {
+            std.debug.print("doctest failed for {s}\n", .{file});
+            return err;
+        };
+    }
+}

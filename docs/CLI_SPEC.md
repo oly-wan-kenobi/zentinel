@@ -331,7 +331,8 @@ Useful options:
 
 Default behavior:
 
-- extract doctest blocks from configured docs
+- extract doctest blocks from the selected documentation: the file named by `--file`, or, without `--file`, every document of the default set that exists in the project. The default set is the "Required Docs" list of `docs/DOCTEST_POLICY.md`; a missing document is skipped, and the command exits `2` when none of them exists
+- resolve `--case` against the selected documentation
 - run normal executable documentation cases
 - normalize output before matching
 - fail on invalid or failing doctests

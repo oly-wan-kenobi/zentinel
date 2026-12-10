@@ -72,9 +72,9 @@ INTERNAL
 | `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND` | Doctest | Doctest mutation survivor ref does not resolve in the selected mutation-aware doctest report. |
 | `ZNTL_DOCTEST_INVALID_BLOCK` | Doctest | Doctest block grouping or metadata is invalid. |
 | `ZNTL_DOCTEST_UNSUPPORTED_TAG` | Doctest | Executable doctest fence uses an unsupported tag. |
-| `ZNTL_DOCTEST_COMMAND_REJECTED` | Doctest | CLI doctest command is not allowed by doctest policy. |
-| `ZNTL_DOCTEST_SNAPSHOT_MISMATCH` | Doctest | Actual doctest output did not match expected output. |
-| `ZNTL_DOCTEST_WORKSPACE_FAILED` | Doctest | Doctest mutation workspace could not be created or prepared. |
+| `ZNTL_DOCTEST_COMMAND_REJECTED` | Doctest | CLI doctest command is not allowed by doctest policy, or `zentinel doctest` was started from inside a doctest. |
+| `ZNTL_DOCTEST_SNAPSHOT_MISMATCH` | Doctest | Actual doctest output did not match expected output, or a documented mutation example is not produced by a stable mutator. |
+| `ZNTL_DOCTEST_WORKSPACE_FAILED` | Doctest | Doctest workspace could not be created or prepared. |
 | `ZNTL_INTERNAL_INVARIANT` | Internal | zentinel violated an internal invariant. |
 
 Codes marked _(reserved — not yet emitted)_ are defined in the taxonomy for

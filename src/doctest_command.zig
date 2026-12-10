@@ -176,6 +176,28 @@ pub fn nestedRunRejected(r: Route, active: bool) bool {
     };
 }
 
+/// One documentation file of a run: its normalized project-relative path and
+/// its bytes.
+pub const Doc = struct {
+    file: []const u8,
+    source: []const u8,
+};
+
+/// The documents a bare `zentinel doctest` (no `--file`) validates: the public
+/// contract docs that docs/DOCTEST_POLICY.md "Required Docs" lists. Kept sorted
+/// so it reads in report order. A project need not have all of them; the CLI
+/// validates the ones that exist.
+pub const default_doc_files = [_][]const u8{
+    "docs/AI_CONTEXT_SCHEMA.md",
+    "docs/AI_PROMPT_CONTRACTS.md",
+    "docs/CLI_SPEC.md",
+    "docs/CONFIG_SPEC.md",
+    "docs/DOCTEST_AI_INTEGRATION.md",
+    "docs/DOCTEST_SPEC.md",
+    "docs/MUTATOR_SPEC.md",
+    "docs/REPORT_FORMAT.md",
+};
+
 /// Execute normal doctests over `doc_source` and assemble the report. Malformed
 /// blocks and invalid groupings are part of the result: each becomes a
 /// `status = "invalid"` case, which makes the run exit non-zero.
@@ -187,7 +209,19 @@ pub fn run(
     obs: Observation,
     deps: Deps,
 ) RunError!Output {
-    return runPass(arena, options, doc_file, doc_source, obs, deps, .normal);
+    return runPass(arena, options, &.{.{ .file = doc_file, .source = doc_source }}, obs, deps, .normal);
+}
+
+/// `run` over several documents: one report whose cases are ordered by file and
+/// line. A `--case` selector resolves against all of them.
+pub fn runDocs(
+    arena: std.mem.Allocator,
+    options: Options,
+    docs: []const Doc,
+    obs: Observation,
+    deps: Deps,
+) RunError!Output {
+    return runPass(arena, options, docs, obs, deps, .normal);
 }
 
 /// `normal` leaves `zig before`/`zig after` pairs `skipped`; `mutate` (the
@@ -198,23 +232,11 @@ const Pass = enum { normal, mutate };
 fn runPass(
     arena: std.mem.Allocator,
     options: Options,
-    doc_file: []const u8,
-    doc_source: []const u8,
+    docs: []const Doc,
     obs: Observation,
     deps: Deps,
     pass: Pass,
 ) RunError!Output {
-    const parsed = try parser.parse(arena, doc_file, doc_source);
-    const extracted = try extractor.extract(arena, doc_file, parsed.blocks, parsed.diagnostics);
-
-    var selected: []const case_mod.Case = extracted.cases;
-    var invalid: []const extractor.InvalidCase = extracted.invalid;
-    if (options.case_ref) |ref| {
-        const picked = try selectByRef(extracted, ref);
-        selected = if (picked.valid) |c| try arena.dupe(case_mod.Case, &.{c}) else &.{};
-        invalid = if (picked.invalid) |ic| try arena.dupe(extractor.InvalidCase, &.{ic}) else &.{};
-    }
-
     // `run.project_root` is a label (`<project>` from the CLI); only an absolute
     // path can be normalized out of command output.
     const project_root_abs = if (obs.project_root_abs.len > 0)
@@ -225,14 +247,36 @@ fn runPass(
         "";
 
     var cases: std.ArrayList(doc_report.Case) = .empty;
-    for (selected) |c| {
-        if (pass == .mutate and c.kind == .mutation) {
-            try cases.append(arena, try pairCase(arena, c, parsed.blocks));
-            continue;
+    var selector_resolved = false;
+    for (docs) |doc| {
+        const parsed = try parser.parse(arena, doc.file, doc.source);
+        const extracted = try extractor.extract(arena, doc.file, parsed.blocks, parsed.diagnostics);
+
+        var selected: []const case_mod.Case = extracted.cases;
+        var invalid: []const extractor.InvalidCase = extracted.invalid;
+        if (options.case_ref) |ref| {
+            // The selector names exactly one case: look for it document by
+            // document and run nothing from a document that does not hold it.
+            const picked = selectByRef(extracted, ref) catch |err| switch (err) {
+                error.CaseNotFound => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            selector_resolved = true;
+            selected = if (picked.valid) |c| try arena.dupe(case_mod.Case, &.{c}) else &.{};
+            invalid = if (picked.invalid) |ic| try arena.dupe(extractor.InvalidCase, &.{ic}) else &.{};
         }
-        try cases.append(arena, try runCase(arena, c, parsed.blocks, deps, project_root_abs, obs));
+
+        for (selected) |c| {
+            if (pass == .mutate and c.kind == .mutation) {
+                try cases.append(arena, try pairCase(arena, c, parsed.blocks));
+                continue;
+            }
+            try cases.append(arena, try runCase(arena, c, parsed.blocks, deps, project_root_abs, obs));
+        }
+        for (invalid) |ic| try cases.append(arena, try invalidCase(arena, ic));
+        if (selector_resolved) break;
     }
-    for (invalid) |ic| try cases.append(arena, try invalidCase(arena, ic));
+    if (options.case_ref != null and !selector_resolved) return error.CaseNotFound;
     const case_slice = try cases.toOwnedSlice(arena);
     doc_report.sortCases(case_slice);
 
@@ -406,7 +450,7 @@ pub fn runMutate(
     deps: Deps,
     snippet_runner: mutation.SnippetRunner,
 ) std.mem.Allocator.Error!MutateOutput {
-    const normal = runPass(arena, .{ .file = doc_file, .format = .json }, doc_file, doc_source, obs, deps, .mutate) catch |err| switch (err) {
+    const normal = runPass(arena, .{ .file = doc_file, .format = .json }, &.{.{ .file = doc_file, .source = doc_source }}, obs, deps, .mutate) catch |err| switch (err) {
         error.CaseNotFound => unreachable, // no --case selector on this path
         error.OutOfMemory => return error.OutOfMemory,
     };

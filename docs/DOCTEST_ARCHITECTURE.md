@@ -37,6 +37,8 @@ Markdown docs
 
 Doctests are not separate from zentinel's architecture. They use the same config, runner, reporting, cache, and AI boundary principles as mutation testing.
 
+The Markdown input is one document (`--file`) or, when none is named, the default documentation set defined in `docs/DOCTEST_POLICY.md` ("Required Docs"). Each document is parsed and planned on its own; the cases of all selected documents are executed in one run and reported in one report, ordered by file and line.
+
 ```mermaid
 flowchart TD
     A["Markdown Files"] --> B["Doctest Extractor"]
