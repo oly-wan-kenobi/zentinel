@@ -63,10 +63,23 @@ pub fn parseVersion(s: []const u8) ?Version {
     const min = it.next() orelse return null;
     const pat = it.next() orelse return null;
     if (it.next() != null) return null;
-    const major = std.fmt.parseInt(u16, maj, 10) catch return null;
-    const minor = std.fmt.parseInt(u16, min, 10) catch return null;
-    const patch = std.fmt.parseInt(u16, pat, 10) catch return null;
+    const major = parseComponent(maj) orelse return null;
+    const minor = parseComponent(min) orelse return null;
+    const patch = parseComponent(pat) orelse return null;
     return .{ .major = major, .minor = minor, .patch = patch, .pre = pre };
+}
+
+/// One numeric version component: ASCII digits only, no leading zero unless it
+/// is exactly `0` (semver). `std.fmt.parseInt` alone also accepts `_`
+/// separators and a sign, so `0.1_7.1` or `00.017.001` would otherwise read as
+/// the pinned release.
+fn parseComponent(text: []const u8) ?u16 {
+    if (text.len == 0) return null;
+    if (text.len > 1 and text[0] == '0') return null;
+    for (text) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return std.fmt.parseInt(u16, text, 10) catch null;
 }
 
 /// `supported_version` parsed at compile time, so the numeric comparison below
@@ -115,13 +128,18 @@ pub fn codeFor(status: Status) Code {
     };
 }
 
-/// Human diagnostic naming the detected version and the required policy.
+/// What to do about a Zig that is missing or not the pinned release
+/// (docs/ZIG_VERSION_POLICY.md: the diagnostic includes remediation text).
+pub const remediation = "install Zig " ++ supported_version ++ " and put `zig` on PATH, or use a zentinel release that supports your compiler";
+
+/// Human diagnostic naming the detected version, the required policy and the
+/// remedy, on one line.
 pub fn message(arena: std.mem.Allocator, status: Status, detected: []const u8) std.mem.Allocator.Error![]const u8 {
     return switch (status) {
         .supported => arena.dupe(u8, ""),
-        .not_found => arena.print("Zig executable not found; zentinel requires Zig {s}", .{supported_version}),
-        .unsupported => arena.print("unsupported Zig version {s}; zentinel requires Zig {s}", .{ detected, supported_version }),
-        .malformed => arena.print("could not parse Zig version '{s}'; zentinel requires Zig {s}", .{ detected, supported_version }),
+        .not_found => arena.print("Zig executable not found; zentinel requires Zig {s}; {s}", .{ supported_version, remediation }),
+        .unsupported => arena.print("unsupported Zig version {s}; zentinel requires Zig {s}; {s}", .{ detected, supported_version, remediation }),
+        .malformed => arena.print("could not parse Zig version '{s}'; zentinel requires Zig {s}; {s}", .{ detected, supported_version, remediation }),
     };
 }
 
