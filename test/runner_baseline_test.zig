@@ -497,6 +497,52 @@ test "minimalEnviron restricts the command environment to the documented allowli
     try expectEqualStrings("./.zig-cache", minimal.get("ZIG_LOCAL_CACHE_DIR").?);
 }
 
+// Regression (Windows CI): a doctest CLI case ran `zentinel run`, and that nested
+// zentinel answered ZNTL_ZIG_NOT_FOUND although `zig.exe` was on its PATH. Windows
+// resolves a bare command name through PATHEXT, read from the environment of the
+// process doing the spawning, and the minimal environment the nested zentinel had
+// been started with carried PATH but no PATHEXT.
+test "the minimal environment keeps PATHEXT on Windows, and only there" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("PATH", "C:\\zig");
+    try parent.put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    try parent.put("ZNTL_SECRET", "leak");
+
+    var windows = try runner.minimalEnvironFor(a, &parent, &.{}, .windows);
+    defer windows.deinit();
+    try expectEqualStrings(".COM;.EXE;.BAT;.CMD", windows.get("PATHEXT").?);
+    try expect(windows.get("ZNTL_SECRET") == null);
+    // PATH, PATHEXT, LC_ALL, LANG, ZIG_LOCAL_CACHE_DIR: nothing else.
+    try expectEqual(@as(usize, 5), windows.keys().len);
+
+    // Elsewhere the name means nothing, so a host that happens to set it does not
+    // get it copied into commands (or into the report's environment hash).
+    for ([_]std.Target.Os.Tag{ .linux, .macos }) |os_tag| {
+        var posix = try runner.minimalEnvironFor(a, &parent, &.{}, os_tag);
+        defer posix.deinit();
+        try expect(posix.get("PATHEXT") == null);
+        try expectEqual(@as(usize, 4), posix.keys().len);
+    }
+
+    // A Windows host without the variable gets none synthesized.
+    var bare = std.process.Environ.Map.init(a);
+    defer bare.deinit();
+    try bare.put("PATH", "C:\\zig");
+    var without = try runner.minimalEnvironFor(a, &bare, &.{}, .windows);
+    defer without.deinit();
+    try expect(without.get("PATHEXT") == null);
+
+    // The host's own builder is the same function for the host's platform.
+    var host = try runner.minimalEnviron(a, &parent);
+    defer host.deinit();
+    try expectEqual(@import("builtin").os.tag == .windows, host.get("PATHEXT") != null);
+}
+
 test "minimalEnviron forces a cwd-relative ZIG_LOCAL_CACHE_DIR, overriding a host absolute value" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

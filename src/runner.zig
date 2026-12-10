@@ -9,6 +9,7 @@
 // a deterministic mock. This keeps classification pure and testable through the
 // deterministic-core hub without depending on machine-specific commands.
 const std = @import("std");
+const builtin = @import("builtin");
 const command = @import("command.zig");
 const report = @import("report.zig");
 const safety_modes = @import("safety_modes.zig");
@@ -22,8 +23,22 @@ pub const excerpt_limit = 4096;
 /// `C` separately, so it is intentionally not in this copy list.
 pub const env_allowlist = [_][]const u8{ "PATH", "HOME", "TMPDIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR" };
 
+/// Keys copied on Windows only, on top of `env_allowlist`. `PATHEXT` is how a bare
+/// command name resolves to a file there (`zig` to `zig.exe`), and the lookup reads
+/// the environment of the process doing the spawning, not the one it hands its
+/// child. A test command that itself starts a program by name (a nested `zentinel`
+/// probing `zig version`, a build step running `git`) therefore finds nothing when
+/// it is started without `PATHEXT`, even with `PATH` intact.
+pub const windows_env_allowlist = [_][]const u8{"PATHEXT"};
+
+/// The keys `os_tag` adds to `env_allowlist` (docs/SANDBOX_SECURITY.md).
+pub fn platformEnvAllowlist(os_tag: std.Target.Os.Tag) []const []const u8 {
+    return if (os_tag == .windows) &windows_env_allowlist else &.{};
+}
+
 /// Build the minimal command environment from a parent environment: copy only the
-/// allowlisted keys that are present (absent keys are omitted, never synthesized),
+/// allowlisted keys that are present (absent keys are omitted, never synthesized;
+/// the host platform's `platformEnvAllowlist` keys count as allowlisted),
 /// force `LC_ALL=C`/`LANG=C` for deterministic, locale-independent tool output, and
 /// force a cwd-relative `ZIG_LOCAL_CACHE_DIR` (docs/SANDBOX_SECURITY.md). This makes
 /// the report's `environment_policy = minimal` label truthful -- the real executor
@@ -44,9 +59,19 @@ pub fn minimalEnviron(gpa: std.mem.Allocator, parent: *const std.process.Environ
 /// `minimalEnviron` plus the `test.env_passthrough` names: each named variable the
 /// parent has is copied into the map, exactly like an allowlisted key.
 pub fn minimalEnvironWith(gpa: std.mem.Allocator, parent: *const std.process.Environ.Map, passthrough: []const []const u8) std.mem.Allocator.Error!std.process.Environ.Map {
+    return minimalEnvironFor(gpa, parent, passthrough, builtin.os.tag);
+}
+
+/// `minimalEnvironWith` for a named platform, which decides the platform keys
+/// alone. The production callers pass the host; a test names each platform, so
+/// the Windows policy is checked on every host.
+pub fn minimalEnvironFor(gpa: std.mem.Allocator, parent: *const std.process.Environ.Map, passthrough: []const []const u8, os_tag: std.Target.Os.Tag) std.mem.Allocator.Error!std.process.Environ.Map {
     var out = std.process.Environ.Map.init(gpa);
     errdefer out.deinit();
     for (env_allowlist) |key| {
+        if (parent.get(key)) |value| try out.put(key, value);
+    }
+    for (platformEnvAllowlist(os_tag)) |key| {
         if (parent.get(key)) |value| try out.put(key, value);
     }
     // `test.env_passthrough`: named keys the project declares its suite needs (a

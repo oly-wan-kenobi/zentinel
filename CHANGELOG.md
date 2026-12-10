@@ -87,6 +87,14 @@ change between minor versions; breaking changes are called out here.
   `.zig-cache`/`zig-out` was therefore hashed, so each run changed the key the
   next run looked up. Paths are now compared and hashed with `/` on every
   platform.
+- **On Windows, test commands can start programs by name again.** The minimal
+  command environment carried `PATH` but not `PATHEXT`, and Windows resolves a
+  bare name (`zig` to `zig.exe`) through `PATHEXT` as the spawning process
+  sees it. A command that itself launched a program by name found nothing: a
+  nested `zentinel` (a CLI doctest running `zentinel run`) reported
+  `ZNTL_ZIG_NOT_FOUND`. `PATHEXT` is now copied on Windows, and only there.
+  The result-cache key covers the command environment, so results cached by
+  earlier builds are not reused on Windows.
 - **`zentinel version` works on macOS.** It probed Zig with the process's
   working directory passed as a directory handle, which macOS's spawn rejects:
   a Debug build panicked and a release build reported
