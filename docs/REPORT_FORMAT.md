@@ -365,10 +365,10 @@ Advisory AI fields may grow under `advisory.ai` without changing deterministic r
 
 ## Executable Example
 
-This contract is executable documentation (`docs/DOCTEST_POLICY.md`). `zentinel doctest` runs the command and validates the documented JSON report fields as a supported subset (`json expected subset`), so the canonical report envelope cannot silently drift from this document.
+This contract is executable documentation (`docs/DOCTEST_POLICY.md`). `zentinel doctest` runs the command and validates the documented JSON report fields as a supported subset (`json expected subset`), so the canonical report envelope cannot silently drift from this document. The command mutates the small committed sample project under `test/fixtures/integration/sample`, in the copy of the repository every CLI doctest runs in.
 
 ```bash cli
-zentinel run --report json
+zentinel --root test/fixtures/integration/sample run --report json
 ```
 
 ```json expected subset

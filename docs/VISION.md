@@ -58,7 +58,10 @@ Mutation score is a secondary signal. The primary signal is the concrete survivi
 Given a source branch:
 
 ```zig
-if (idx >= items.len) return error.OutOfBounds;
+pub fn get(items: []const u8, idx: usize) !u8 {
+    if (idx >= items.len) return error.OutOfBounds;
+    return items[idx];
+}
 ```
 
 zentinel may generate:
