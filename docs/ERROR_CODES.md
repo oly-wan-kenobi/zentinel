@@ -53,7 +53,7 @@ INTERNAL
 | `ZNTL_BACKEND_PARSE_ERROR` | Backend | Source could not be parsed or tokenized. |
 | `ZNTL_BACKEND_SOURCE_MAPPING_FAILED` | Backend | _(reserved — not yet emitted)_ Backend candidate lacks exact source mapping. |
 | `ZNTL_MUTATOR_INVALID_CANDIDATE` | Mutator | Mutator generated a candidate violating its spec. |
-| `ZNTL_SANDBOX_CREATE_FAILED` | Sandbox | Mutation workspace could not be created. |
+| `ZNTL_SANDBOX_CREATE_FAILED` | Sandbox | Mutation workspace could not be created. For the unmutated workspace copy the baseline runs in, this stops the run with exit code `4`. |
 | `ZNTL_SANDBOX_PATCH_MISMATCH` | Sandbox | Source at span does not match mutant original text. |
 | `ZNTL_SANDBOX_PATCH_OUT_OF_RANGE` | Sandbox | Mutant span is outside source bounds. |
 | `ZNTL_RUNNER_BASELINE_FAILED` | Runner | _(reserved — not yet emitted)_ Baseline tests failed before mutation execution; the run currently signals this structurally via `run.status = baseline_failed`. |

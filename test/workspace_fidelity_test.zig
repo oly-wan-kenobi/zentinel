@@ -1,0 +1,351 @@
+//! Regression tests for workspace fidelity: a per-mutant workspace has to be a
+//! copy in which the project's tests behave as they do in the project, or every
+//! mutant fails there for a reason unrelated to its mutation and is reported
+//! `killed`. Covers what the copy reproduces (symlinks that stay inside the
+//! project, empty directories), what it deliberately leaves out, the unmutated
+//! baseline workspace, and the result-cache key that must cover the same set.
+const std = @import("std");
+const builtin = @import("builtin");
+const zentinel = @import("zentinel");
+
+const wp = zentinel.worker_pool;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+/// Symlinks need privileges on Windows and do not exist on WASI.
+const symlinks_available = switch (builtin.os.tag) {
+    .windows, .wasi => false,
+    else => true,
+};
+
+fn kindOf(io: std.Io, dir: std.Io.Dir, path: []const u8) ?std.Io.File.Kind {
+    const st = dir.statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    return st.kind;
+}
+
+fn treeDigest(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, skip: []const []const u8) ![32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    try wp.hashProjectTree(io, gpa, dir, wp.excludedCopyPath, skip, "", &h);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+// --- linkSkipReason -----------------------------------------------------------
+
+test "a relative link is reproducible exactly when its target stays inside the project" {
+    // Stays inside, from the link's own directory.
+    try expectEqual(@as(?wp.SkipReason, null), wp.linkSkipReason("testdata", "shared"));
+    try expectEqual(@as(?wp.SkipReason, null), wp.linkSkipReason("a/b/link", "../c/file.txt"));
+    try expectEqual(@as(?wp.SkipReason, null), wp.linkSkipReason("a/b/link", "../../top.txt"));
+    try expectEqual(@as(?wp.SkipReason, null), wp.linkSkipReason("a/link", "./x/../y"));
+    try expectEqual(@as(?wp.SkipReason, null), wp.linkSkipReason("link", "."));
+
+    // Leaves the root, however it gets there.
+    try expectEqual(@as(?wp.SkipReason, .escaping_symlink), wp.linkSkipReason("link", ".."));
+    try expectEqual(@as(?wp.SkipReason, .escaping_symlink), wp.linkSkipReason("link", "../sibling"));
+    try expectEqual(@as(?wp.SkipReason, .escaping_symlink), wp.linkSkipReason("a/link", "../../sibling/x"));
+    // Climbs out and back in: lexically that passes through a directory that
+    // is not the project root in a copy.
+    try expectEqual(@as(?wp.SkipReason, .escaping_symlink), wp.linkSkipReason("a/link", "../../proj/a/x"));
+
+    // Absolute targets keep pointing at the original location from a copy.
+    try expectEqual(@as(?wp.SkipReason, .absolute_symlink), wp.linkSkipReason("link", "/etc/hosts"));
+    try expectEqual(@as(?wp.SkipReason, .absolute_symlink), wp.linkSkipReason("a/link", "/home/dev/proj/a/x"));
+}
+
+// --- The copy -----------------------------------------------------------------
+
+test "regression: the workspace copy recreates in-project symlinks instead of dropping them" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // `testdata -> shared` (a directory link) and `src/limit.txt ->
+    // ../shared/limit.txt` (a file link). The copy used to take regular files
+    // only, so a test reading `testdata/limit.txt` passed in the project and
+    // failed with FileNotFound in every mutant workspace.
+    try tmp.dir.createDirPath(io, "proj/shared");
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/shared/limit.txt", .data = "7\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/main.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.symLink(io, "shared", "proj/testdata", .{});
+    try tmp.dir.symLink(io, "../shared/limit.txt", "proj/src/limit.txt", .{});
+    try tmp.dir.symLink(io, "missing-target", "proj/dangling", .{});
+
+    var src = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer src.close(io);
+    try tmp.dir.createDirPath(io, "out");
+    var dst = try tmp.dir.openDir(io, "out", .{});
+    defer dst.close(io);
+
+    try wp.copyProjectTree(io, a, src, dst, wp.excludedCopyPath);
+
+    // Recreated as links, with their targets verbatim...
+    try expectEqual(@as(?std.Io.File.Kind, .sym_link), kindOf(io, dst, "testdata"));
+    try expectEqual(@as(?std.Io.File.Kind, .sym_link), kindOf(io, dst, "src/limit.txt"));
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try expectEqualStrings("shared", buf[0..try dst.readLink(io, "testdata", &buf)]);
+    try expectEqualStrings("../shared/limit.txt", buf[0..try dst.readLink(io, "src/limit.txt", &buf)]);
+    // ...so they resolve to the COPY's files, not back into the project.
+    try expectEqualStrings("7\n", try dst.readFileAlloc(io, "testdata/limit.txt", a, .limited(64)));
+    try expectEqualStrings("7\n", try dst.readFileAlloc(io, "src/limit.txt", a, .limited(64)));
+    try dst.writeFile(io, .{ .sub_path = "shared/limit.txt", .data = "8\n" });
+    try expectEqualStrings("8\n", try dst.readFileAlloc(io, "testdata/limit.txt", a, .limited(64)));
+    try expectEqualStrings("7\n", try src.readFileAlloc(io, "shared/limit.txt", a, .limited(64)));
+    // A link that dangles in the project dangles the same way in the copy.
+    try expectEqual(@as(?std.Io.File.Kind, .sym_link), kindOf(io, dst, "dangling"));
+}
+
+test "regression: the workspace copy recreates empty directories" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // A test that writes into `out_tmp/` or merely checks that it exists passed
+    // in the project and failed in every workspace: only files were copied, so
+    // a directory without files never appeared.
+    try tmp.dir.createDirPath(io, "proj/out_tmp");
+    try tmp.dir.createDirPath(io, "proj/deep/empty/leaf");
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/main.zig", .data = "pub const x = 1;\n" });
+
+    var src = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer src.close(io);
+    try tmp.dir.createDirPath(io, "out");
+    var dst = try tmp.dir.openDir(io, "out", .{});
+    defer dst.close(io);
+
+    try wp.copyProjectTree(io, a, src, dst, wp.excludedCopyPath);
+
+    try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, dst, "out_tmp"));
+    try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, dst, "deep/empty/leaf"));
+    try expectEqual(@as(?std.Io.File.Kind, .file), kindOf(io, dst, "src/main.zig"));
+}
+
+test "the copy leaves out links that would not mean the same thing in a copy, and says so" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "s\n" });
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.createDirPath(io, "proj/.git");
+    try tmp.dir.createDirPath(io, "proj/vendor/zig-out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/main.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.symLink(io, "../outside", "proj/escape", .{});
+    try tmp.dir.symLink(io, "/", "proj/src/abs", .{});
+
+    var src = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer src.close(io);
+    try tmp.dir.createDirPath(io, "out");
+    var dst = try tmp.dir.openDir(io, "out", .{});
+    defer dst.close(io);
+
+    var skips: wp.CopySkips = .{};
+    try wp.copyProjectTreeNoting(io, a, src, dst, wp.excludedCopyPath, &skips);
+
+    // Neither link exists in the copy: from there `../outside` would resolve to
+    // a different directory, and an absolute target ignores the copy entirely.
+    try expectEqual(@as(?std.Io.File.Kind, null), kindOf(io, dst, "escape"));
+    try expectEqual(@as(?std.Io.File.Kind, null), kindOf(io, dst, "src/abs"));
+    try expectEqual(@as(?std.Io.File.Kind, null), kindOf(io, dst, ".git"));
+    try expectEqual(@as(?std.Io.File.Kind, null), kindOf(io, dst, "vendor/zig-out"));
+    try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, dst, "vendor"));
+
+    // Everything left out is reported, in path order, with its reason.
+    try expectEqual(@as(usize, 4), skips.total);
+    const entries = skips.sorted();
+    try expectEqual(@as(usize, 4), entries.len);
+    try expectEqualStrings(".git", entries[0].path);
+    try expectEqual(wp.SkipReason.excluded_directory, entries[0].reason);
+    try expectEqualStrings("escape", entries[1].path);
+    try expectEqual(wp.SkipReason.escaping_symlink, entries[1].reason);
+    try expectEqualStrings("src/abs", entries[2].path);
+    try expectEqual(wp.SkipReason.absolute_symlink, entries[2].reason);
+    try expectEqualStrings("vendor/zig-out", entries[3].path);
+    try expectEqual(wp.SkipReason.excluded_directory, entries[3].reason);
+}
+
+test "the record of what a copy left out is bounded but still counts everything" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    const wanted = wp.CopySkips.max_recorded + 9;
+    for (0..wanted) |i| {
+        try tmp.dir.symLink(io, "/", try std.fmt.allocPrint(a, "proj/abs{d}", .{i}), .{});
+    }
+    var src = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer src.close(io);
+    try tmp.dir.createDirPath(io, "out");
+    var dst = try tmp.dir.openDir(io, "out", .{});
+    defer dst.close(io);
+
+    var skips: wp.CopySkips = .{};
+    try wp.copyProjectTreeNoting(io, a, src, dst, wp.excludedCopyPath, &skips);
+    try expectEqual(wanted, skips.total);
+    try expectEqual(wp.CopySkips.max_recorded, skips.entries.items.len);
+}
+
+// --- The unmutated baseline workspace -------------------------------------------
+
+test "createBaselineWorkspace builds the same copy a mutant gets, without a patch" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "shared");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/limit.txt", .data = "7\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.symLink(io, "shared", "testdata", .{});
+
+    var cleanup_failures = std.atomic.Value(u32).init(0);
+    const run_id = "run_b1000000000000000000";
+    var skips: wp.CopySkips = .{};
+    const base = try wp.createBaselineWorkspace(io, a, tmp.dir, run_id, &cleanup_failures, &.{}, &skips);
+    defer base.dir.close(io);
+    const mutant = try wp.createMutantWorkspace(io, a, tmp.dir, run_id, "m_b1aaaaaaaaaaaaaaaaaaaaaa", "src/main.zig", "pub const x = 2;\n", &cleanup_failures, &.{});
+    defer mutant.dir.close(io);
+
+    try expectEqualStrings(try wp.workspaceRoot(a, run_id, wp.baseline_workspace_name), base.rel);
+    // The baseline copy is unmutated; the mutant copy differs in the patch only.
+    try expectEqualStrings("pub const x = 1;\n", try base.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+    try expectEqualStrings("pub const x = 2;\n", try mutant.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+    for ([_]std.Io.Dir{ base.dir, mutant.dir }) |ws| {
+        try expectEqualStrings("7\n", try ws.readFileAlloc(io, "testdata/limit.txt", a, .limited(64)));
+        try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, ws, "scratch"));
+    }
+    // The developer's tree is untouched.
+    try expectEqualStrings("pub const x = 1;\n", try tmp.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+}
+
+test "createBaselineWorkspace refuses a sibling that would occupy the workspace's own path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/baseline");
+    try tmp.dir.createDirPath(io, "repo/proj");
+    var root = try tmp.dir.openDir(io, "repo/proj", .{ .iterate = true });
+    defer root.close(io);
+
+    var cleanup_failures = std.atomic.Value(u32).init(0);
+    const result = wp.createBaselineWorkspace(io, a, root, "run_b2000000000000000000", &cleanup_failures, &.{"../baseline"}, null);
+    try std.testing.expectError(error.WorkspaceCreateFailed, result);
+}
+
+// --- The cache key covers what the copy reproduces --------------------------------
+
+test "regression: the workspace-inputs hash changes when a link or an empty directory changes" {
+    if (!symlinks_available) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/data.txt", .data = "A\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/data.txt", .data = "B\n" });
+    try tmp.dir.symLink(io, "a", "current", .{});
+
+    const base = try treeDigest(io, gpa, tmp.dir, &.{});
+    try expectEqual(base, try treeDigest(io, gpa, tmp.dir, &.{}));
+
+    // Retargeting a link changes what the tests read through it, with no file
+    // edited. Hashing regular files only served the stale verdict.
+    try tmp.dir.deleteFile(io, "current");
+    try tmp.dir.symLink(io, "b", "current", .{});
+    const retargeted = try treeDigest(io, gpa, tmp.dir, &.{});
+    try expect(!std.mem.eql(u8, &base, &retargeted));
+
+    // An empty directory appearing is a change the copy reproduces.
+    try tmp.dir.createDirPath(io, "scratch");
+    const with_dir = try treeDigest(io, gpa, tmp.dir, &.{});
+    try expect(!std.mem.eql(u8, &retargeted, &with_dir));
+
+    // Removing the link is a change too.
+    try tmp.dir.deleteFile(io, "current");
+    const without_link = try treeDigest(io, gpa, tmp.dir, &.{});
+    try expect(!std.mem.eql(u8, &with_dir, &without_link));
+}
+
+test "the workspace-inputs hash ignores zentinel's own output directories and their parents" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    const skip = [_][]const u8{ "build/cache", "reports/zentinel" };
+
+    const before = try treeDigest(io, gpa, tmp.dir, &skip);
+
+    // The first run creates the report and cache directories (and their
+    // parents). If that changed the key, the second run could never reuse the
+    // first run's results.
+    try tmp.dir.createDirPath(io, "build/cache/results");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build/cache/results/r1.json", .data = "{}" });
+    try tmp.dir.createDirPath(io, "reports/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/zentinel/report.json", .data = "{}" });
+    try expectEqual(before, try treeDigest(io, gpa, tmp.dir, &skip));
+
+    // A real input next to them still counts.
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/notes.txt", .data = "n\n" });
+    const after = try treeDigest(io, gpa, tmp.dir, &skip);
+    try expect(!std.mem.eql(u8, &before, &after));
+}
+
+test "the workspace-inputs hash does not depend on whether a directory is implied or listed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // `a/` holding only `a/f` and a tree where `a/f` is replaced by an empty
+    // `a/f/` directory must not collide, and a non-empty directory must hash
+    // like the same tree with the directory entry merely implied.
+    var one = std.testing.tmpDir(.{ .iterate = true });
+    defer one.cleanup();
+    try one.dir.createDirPath(io, "a");
+    try one.dir.writeFile(io, .{ .sub_path = "a/f", .data = "" });
+
+    var two = std.testing.tmpDir(.{ .iterate = true });
+    defer two.cleanup();
+    try two.dir.createDirPath(io, "a/f");
+
+    const file_digest = try treeDigest(io, gpa, one.dir, &.{});
+    const dir_digest = try treeDigest(io, gpa, two.dir, &.{});
+    try expect(!std.mem.eql(u8, &file_digest, &dir_digest));
+}

@@ -683,8 +683,11 @@ test "Ctrl-C (SIGINT to zentinel's process group) also kills the running test co
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
     // The baseline command backgrounds a sleeper that records its own pid, then
-    // waits on it. The generous timeout means only the interrupt can end it.
-    try tmp.dir.writeFile(io, .{ .sub_path = "hang.sh", .data = "sh -c 'echo $$ > sleeper.pid; exec sleep 300' &\nwait\n" });
+    // waits on it. The generous timeout means only the interrupt can end it. The
+    // pid file is named by absolute path: the baseline runs in an unmutated
+    // workspace copy, so a cwd-relative file would land there, not in `tmp`.
+    const pid_file = try absTmpPath(a, tmp, "sleeper.pid");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hang.sh", .data = try std.fmt.allocPrint(a, "sh -c 'echo $$ > \"{s}\"; exec sleep 300' &\nwait\n", .{pid_file}) });
     try tmp.dir.writeFile(io, .{
         .sub_path = "zentinel.toml",
         .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
@@ -1116,14 +1119,12 @@ test "zig discovery runs with the minimal environment, not the parent's" {
 
 const ScriptRun = struct { exit_code: u8, took_ms: i64, report: std.json.Value, stderr: []const u8 };
 
-/// Run the built binary on a one-source project whose only test command is
-/// `sh tools/check.sh` with the given script body and per-command timeout.
-fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeout_ms: u32) !ScriptRun {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.createDirPath(io, "tools");
-    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data = try std.fmt.allocPrint(a,
+/// Write a one-source project whose only test command is `sh tools/check.sh`
+/// with the given script body and per-command timeout.
+fn writeScriptProject(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, script: []const u8, timeout_ms: u32) !void {
+    try dir.createDirPath(io, "src");
+    try dir.createDirPath(io, "tools");
+    try dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data = try std.fmt.allocPrint(a,
         \\[project]
         \\name = "script-bounds"
         \\
@@ -1136,18 +1137,21 @@ fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeou
         \\timeout_ms = {d}
         \\
     , .{timeout_ms}) });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data =
+    try dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data =
         \\pub fn add(a: i32, b: i32) i32 {
         \\    return a + b;
         \\}
         \\
     });
-    try tmp.dir.writeFile(io, .{ .sub_path = "tools/check.sh", .data = script });
+    try dir.writeFile(io, .{ .sub_path = "tools/check.sh", .data = script });
+}
 
+/// Run the built binary (`run --report json`) with `dir` as its project root.
+fn runProjectIn(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !ScriptRun {
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     const result = try std.process.run(a, io, .{
-        .argv = &.{ try exePath(a), "run", "--report", "json", "--quiet" },
-        .cwd = .{ .dir = tmp.dir },
+        .argv = &.{ try exePath(a), "run", "--report", "json" },
+        .cwd = .{ .dir = dir },
         .stdout_limit = read_limit,
         .stderr_limit = read_limit,
     });
@@ -1164,6 +1168,13 @@ fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeou
         return err;
     };
     return .{ .exit_code = exit_code, .took_ms = @intCast(@divTrunc(took_ns, std.time.ns_per_ms)), .report = report, .stderr = result.stderr };
+}
+
+fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeout_ms: u32) !ScriptRun {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, script, timeout_ms);
+    return runProjectIn(a, io, tmp.dir);
 }
 
 fn baselineCommand(report: std.json.Value) std.json.ObjectMap {
@@ -1246,4 +1257,138 @@ test "regression: a timed-out command keeps the output it produced before the de
     const evidence = baseline.get("evidence").?.object;
     try expectEqualStrings("about to hang in step 3\n", evidence.get("stdout_excerpt").?.string);
     try expectEqualStrings("last diagnostic before the hang\n", evidence.get("stderr_excerpt").?.string);
+}
+
+// --- Workspace fidelity (real binary) -----------------------------------------
+
+fn onlyMutantStatus(report: std.json.Value) ![]const u8 {
+    const mutants = report.object.get("mutants").?.array;
+    try expectEqual(@as(usize, 1), mutants.items.len);
+    return mutants.items[0].object.get("result").?.object.get("status").?.string;
+}
+
+test "regression: a test that reads through an in-project symlink does not kill every mutant" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // symlinks, POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The check passes whatever `add` does, so its one mutant must SURVIVE. It
+    // reads a fixture through `testdata -> shared`; workspaces used to lack the
+    // link, the check failed there with "No such file", and the mutant was
+    // reported killed.
+    try writeScriptProject(a, io, tmp.dir,
+        \\test "$(cat testdata/limit.txt)" = 7 || exit 1
+        \\exit 0
+        \\
+    , 30000);
+    try tmp.dir.createDirPath(io, "shared");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/limit.txt", .data = "7\n" });
+    try tmp.dir.symLink(io, "shared", "testdata", .{});
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("completed", run.report.object.get("run").?.object.get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+}
+
+test "regression: a test that needs an empty project directory does not kill every mutant" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir,
+        \\test -d out_tmp || { echo "out_tmp is missing" >&2; exit 1; }
+        \\exit 0
+        \\
+    , 30000);
+    try tmp.dir.createDirPath(io, "out_tmp");
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+}
+
+test "regression: tests that only pass outside a workspace copy stop the run instead of killing mutants" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // `.git` is never copied into a workspace. The baseline used to run in the
+    // project root, where this check passes, and every mutant then "failed" in
+    // its workspace: a 100% mutation score for a check that tests nothing.
+    try writeScriptProject(a, io, tmp.dir,
+        \\test -e .git/HEAD || { echo "not a checkout" >&2; exit 1; }
+        \\exit 0
+        \\
+    , 30000);
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+
+    // Nothing was judged: the unmutated copy already fails.
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expectEqualStrings("baseline_failed", run.report.object.get("run").?.object.get("status").?.string);
+    try expectEqual(@as(usize, 0), run.report.object.get("mutants").?.array.items.len);
+    try expectEqualStrings("not a checkout\n", baselineCommand(run.report).get("evidence").?.object.get("stderr_excerpt").?.string);
+    // And the user is told it is the copy, not their tests, with what was left out.
+    try expect(std.mem.indexOf(u8, run.stderr, "passes in the project root but fails in an unmutated workspace copy") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, ".git (cache, build-output or VCS directory)") != null);
+}
+
+test "a baseline that fails everywhere is reported without blaming the workspace copy" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const run = try runScriptProject(a, std.testing.io,
+        \\echo "assertion failed" >&2
+        \\exit 1
+        \\
+    , 30000);
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expect(std.mem.indexOf(u8, run.stderr, "workspace copy") == null);
+}
+
+test "regression: the baseline runs in an unmutated copy and leaves the project tree alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Every execution of the check drops a marker into its working directory.
+    try writeScriptProject(a, io, tmp.dir,
+        \\echo ran > check-ran-here.txt
+        \\exit 0
+        \\
+    , 30000);
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("passed", baselineCommand(run.report).get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+
+    // Baseline and mutant both ran, but neither in the developer's tree.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "check-ran-here.txt", .{}));
+    // The run container (baseline workspace included) is gone afterwards.
+    var workspaces = try tmp.dir.openDir(io, ".zig-cache/zentinel/workspaces", .{ .iterate = true });
+    defer workspaces.close(io);
+    var it = workspaces.iterate();
+    try expect((try it.next(io)) == null);
 }

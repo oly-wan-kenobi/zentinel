@@ -276,6 +276,9 @@ const RunCtx = struct {
     /// `environment_policy = minimal` label truthful.
     env: *const std.process.Environ.Map,
     cleanup_failures: std.atomic.Value(u32),
+    /// The unmutated workspace copy the baseline and the selection preflight
+    /// run in (worker_pool.createBaselineWorkspace); set before any command runs.
+    baseline_dir: ?std.Io.Dir = null,
 };
 
 /// Run one configured command via direct argv (no shell), honoring the
@@ -345,9 +348,60 @@ fn rawOutcome(result: exec.RunResult, duration_ms: u64) zentinel.runner.RawOutco
     };
 }
 
+/// Baseline and selection-preflight commands run in the unmutated workspace
+/// copy, never in the developer's tree: a mutant is judged in a copy, so "the
+/// tests pass without a mutation" has to be established in a copy too. Otherwise
+/// a test that needs something the copy lacks passes here, fails in every mutant
+/// workspace, and every mutant is reported `killed`.
 fn baselineRunFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawOutcome {
     const rt: *RunCtx = @ptrCast(@alignCast(ctx));
-    return execProcess(rt, argv, .{ .dir = rt.root_dir });
+    return execProcess(rt, argv, .{ .dir = rt.baseline_dir.? });
+}
+
+/// Create the run's unmutated workspace, retrying a transient failure like
+/// `setupWorkspaceRetrying` does for mutant workspaces.
+fn setupBaselineWorkspace(rt: *RunCtx, skips: *zentinel.worker_pool.CopySkips) !Workspace {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        skips.* = .{};
+        return zentinel.worker_pool.createBaselineWorkspace(rt.io, rt.gpa, rt.root_dir, rt.run_id, &rt.cleanup_failures, rt.siblings, skips) catch |err| {
+            if (attempt + 1 >= workspace_setup_attempts) return err;
+            std.Thread.yield() catch {};
+            continue;
+        };
+    }
+}
+
+/// After a baseline failure in the unmutated workspace: run the failing command
+/// once more in the project root itself. If it passes there, the project's tests
+/// are fine and the COPY is what differs, which is worth saying outright -- the
+/// report alone would read as "your tests are broken". Advisory stderr output
+/// only; the report and the exit code are unchanged.
+fn explainWorkspaceOnlyFailure(
+    rt: *RunCtx,
+    failed: zentinel.report.CommandResult,
+    skips: *zentinel.worker_pool.CopySkips,
+    stderr: *std.Io.Writer,
+) !void {
+    const in_root = execProcess(rt, failed.command.argv, .{ .dir = rt.root_dir });
+    const passes_in_root = !in_root.timed_out and !in_root.crashed and in_root.exit_code != null and in_root.exit_code.? == 0;
+    if (!passes_in_root) return;
+    try stderr.print(
+        \\note: `{s}` passes in the project root but fails in an unmutated workspace copy of it.
+        \\note: mutants are tested in such copies, so every one of them would fail for the same reason and be reported as killed; the run stops instead.
+        \\
+    , .{failed.command.original});
+    if (skips.total == 0) {
+        try stderr.writeAll("note: nothing inside the project root was left out of the copy; inputs beside the root need `project.workspace_siblings`, and inputs under `.zig-cache`/`zig-out` are never copied.\n");
+        return;
+    }
+    try stderr.print("note: {d} project {s} not copied into workspaces:\n", .{ skips.total, if (skips.total == 1) "entry is" else "entries are" });
+    for (skips.sorted()) |entry| {
+        try stderr.print("note:   {s} ({s})\n", .{ entry.path, entry.reason.describe() });
+    }
+    if (skips.total > skips.entries.items.len) {
+        try stderr.print("note:   ... and {d} more\n", .{skips.total - skips.entries.items.len});
+    }
 }
 
 /// A placeholder executor for paths where the deterministic runner returns
@@ -555,13 +609,14 @@ fn mutantRunModesFn(
 /// Build the run observation metadata (run id, ISO timestamp, config hash).
 /// Hex SHA-256 of every input a mutant's workspace can observe beyond the
 /// discovered sources (`run_command.Observation.workspace_inputs_hash`): the files
-/// `worker_pool.copyProjectTree` copies into each workspace, plus the contents of
+/// `worker_pool.copyProjectTree` copies into each workspace (and the symlinks and
+/// empty directories it recreates there), plus the contents of
 /// each `project.workspace_siblings` entry, which workspaces reach through a link.
 /// zentinel's own result-cache and report directories are skipped, since they
 /// change on every run and would otherwise defeat all reuse.
 fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, cfg: zentinel.config.Config) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("zentinel.workspace-inputs.v1\n");
+    h.update("zentinel.workspace-inputs.v2\n");
     const skip = [_][]const u8{ cfg.cache_directory, cfg.report_output_dir };
     try zentinel.worker_pool.hashProjectTree(io, gpa, root_dir, zentinel.worker_pool.excludedCopyPath, &skip, "", &h);
     for (cfg.workspace_siblings) |entry| {
@@ -1033,6 +1088,25 @@ fn runRun(
         }
     }
 
+    // The unmutated workspace the baseline runs in. Without it nothing can be
+    // judged, so a failure here stops the run (docs/FAILURE_MODES.md F-010).
+    var copy_skips: zentinel.worker_pool.CopySkips = .{};
+    const baseline_ws = setupBaselineWorkspace(&rt, &copy_skips) catch |err| {
+        if (zentinel.worker_pool.workspaceRunBase(gpa, rt.run_id)) |run_base| {
+            root_dir.deleteTree(io, run_base) catch {};
+        } else |_| {}
+        try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project ({s})\n", .{@errorName(err)});
+        return 4;
+    };
+    rt.baseline_dir = baseline_ws.dir;
+    // Released on every path out of this function: the handle first, then the
+    // run container (the success path below does both itself, with accounting).
+    const run_base_path = try zentinel.worker_pool.workspaceRunBase(gpa, rt.run_id);
+    var run_base_live = true;
+    defer if (run_base_live) root_dir.deleteTree(io, run_base_path) catch {};
+    var baseline_dir_open = true;
+    defer if (baseline_dir_open) baseline_ws.dir.close(io);
+
     const outcome = zentinel.run_command.run(gpa, cfg, files.items, options, baseline_executor, mutant_executor, obs) catch |err| switch (err) {
         error.OutputOutsideRoot => {
             try stderr.writeAll("error: --output must stay within the project root\n");
@@ -1061,15 +1135,23 @@ fn runRun(
         error.OutOfMemory => return err,
     };
 
+    if (outcome.report.run.status == .baseline_failed and !options.quiet) {
+        const executed = outcome.report.baseline.commands;
+        if (executed.len != 0) explainWorkspaceOnlyFailure(&rt, executed[executed.len - 1], &copy_skips, stderr) catch {};
+    }
+
     // Remove the per-run workspace container that setupWorkspace materialized via
     // createDirPath (.zig-cache/zentinel/workspaces/{run_id}). mutantRunSpecsFn
     // deletes each content-addressed per-mutant leaf, but nothing removed the
     // {run_id} parent, so every invocation leaked one stale `run_<x>` dir under
-    // the controlled cache namespace. Best-effort and counted like the per-mutant
-    // cleanup so a failure surfaces in the warning below.
+    // the controlled cache namespace. It also holds the unmutated baseline
+    // workspace. Best-effort and counted like the per-mutant cleanup so a failure
+    // surfaces in the warning below.
     {
-        const run_base = try zentinel.worker_pool.workspaceRunBase(gpa, rt.run_id);
-        rt.root_dir.deleteTree(rt.io, run_base) catch {
+        baseline_ws.dir.close(io);
+        baseline_dir_open = false;
+        run_base_live = false;
+        rt.root_dir.deleteTree(rt.io, run_base_path) catch {
             _ = rt.cleanup_failures.fetchAdd(1, .monotonic);
         };
     }

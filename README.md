@@ -87,7 +87,7 @@ zentinel run --fail-on-survivors --report junit
 
 - Exit code `0` when all mutants are killed, `1` with `--fail-on-survivors` when any survive.
 - `--report <text|json|jsonl|junit>` writes machine-readable reports (default output dir: `zig-out/zentinel`). Schemas are documented in [docs/REPORT_FORMAT.md](docs/REPORT_FORMAT.md).
-- A baseline (unmutated) test run is required before mutants execute, so a broken suite fails fast instead of producing nonsense scores.
+- A baseline (unmutated) test run is required before mutants execute, so a broken suite fails fast instead of producing nonsense scores. It runs in a copy of the project, like every mutant, so your working tree is not touched and a suite that only passes outside a copy is reported instead of "killing" every mutant.
 
 ## Configuration
 

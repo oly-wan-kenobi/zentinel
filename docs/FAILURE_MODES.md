@@ -83,7 +83,7 @@ Each failure mode has:
 
 **F-010. Sandbox creation failed**
 - *Phase.* Sandbox.
-- *Expected outcome.* Run stops before applying mutants.
+- *Expected outcome.* Run stops before applying mutants. This covers the unmutated workspace copy the baseline runs in: when it cannot be created nothing can be judged, and the run exits `4` before any command is executed. A per-mutant workspace that cannot be created classifies that one mutant `invalid`.
 - *Code/status.* `ZNTL_SANDBOX_CREATE_FAILED`.
 - *Invariants stressed.* I-007.
 - *Required test surface.* Sandbox error-path test.
@@ -104,10 +104,10 @@ Each failure mode has:
 
 **F-013. Baseline failed**
 - *Phase.* Runner.
-- *Expected outcome.* Mutation execution stops and report records baseline failure.
+- *Expected outcome.* Mutation execution stops and report records baseline failure. The baseline runs in an unmutated workspace copy, so this includes a suite that passes in the project root but not in a copy of it (it depends on something a copy leaves out, see `docs/SANDBOX_SECURITY.md` Workspace Policy); stderr then states that the command passes in the project root and lists what was not copied, because otherwise every mutant would fail for that reason and be counted as killed.
 - *Code/status.* `ZNTL_RUNNER_BASELINE_FAILED`, run-level `baseline_failed`.
 - *Invariants stressed.* I-001.
-- *Required test surface.* Runner baseline-failure fixture.
+- *Required test surface.* Runner baseline-failure fixture; real-binary test of a suite that passes only outside a workspace copy.
 
 **F-014. Mutant killed**
 - *Phase.* Runner.

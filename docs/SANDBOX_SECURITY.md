@@ -79,6 +79,10 @@ Rules:
 - cleanup failures are warnings unless they risk source corruption
 - patch application validates original text before replacement
 - workspace, scratch, report, cache, config, and documentation paths are checked with the shared project-root containment guard before filesystem access; `cache.directory` is rejected at config load when absolute or containing `..`, and a cache directory reached through an escaping symlink gets no result store, because the store prunes (deletes) entries there
+- a workspace copy reproduces the project's regular files, its directories (an empty directory exists in the copy too) and every symlink whose target is relative and, resolved from the link's own directory, stays inside the project root; such a link is recreated verbatim and so points at the corresponding entry of the copy
+- a workspace copy leaves out: directories named `.zig-cache`, `zig-out` or `.git` at any depth; symlinks with an absolute target (from a copy they would still point at the original location, which for a target inside the project is the developer's working tree); relative symlinks whose target lies outside the project root (from the copy's location they would resolve elsewhere); and entries that are not regular files, directories or symlinks
+- the baseline and the selection preflight run in an unmutated workspace copy (`.zig-cache/zentinel/workspaces/<run_id>/baseline`), never in the project root, so the developer's tree receives no test side effects and a test that depends on something a copy lacks fails the baseline instead of failing in every mutant workspace and being counted as a kill. When a baseline command fails in the copy, zentinel runs that one command once more in the project root; if it passes there, stderr says so and lists what the copy left out. The report and the exit code (`3`) are those of a failed baseline either way
+- the result-cache key covers exactly what a copy reproduces: file contents, symlink targets and empty directories
 - a workspace is a copy of the project root alone; a build input the package reads from `..` (a `build.zig.zon` path dependency, a `b.path("../x")`) reaches it only through `project.workspace_siblings`, as a relative symlink placed in the run container beside the workspaces, never by copying the sibling and never by widening the copy to the parent tree. The sibling is read through the link; the workspace's own `.zig-cache` and `zig-out` stay inside the workspace. `check` and `run` refuse an entry that is not present beside the project root
 
 No two workers may write the same local cache, output, or temporary build artifact path. This includes `.zig-cache/`, `zig-out/`, generated doctest workspaces, and mutation runner scratch files.
@@ -102,6 +106,7 @@ Mutation targets must resolve inside the project root.
 Allowed:
 
 - ordinary in-tree files and directories
+- recreating, inside a workspace copy, an in-tree symlink that stays inside the project (see Workspace Policy); the patched write still refuses any symlinked path component, so such a link can never redirect a mutation
 
 Forbidden:
 
@@ -158,3 +163,5 @@ Future tasks must add tests for:
 - output excerpts are bounded
 - secret-like environment content is not included in AI context
 - original source tree remains unchanged after mutant execution
+- the baseline runs in an unmutated workspace copy and leaves no test side effects in the project root
+- a workspace copy reproduces in-project symlinks and empty directories, and a test that passes only outside a copy stops the run instead of killing every mutant
