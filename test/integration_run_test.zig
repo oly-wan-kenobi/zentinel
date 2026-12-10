@@ -552,7 +552,27 @@ test "the built binary rejects explicit doctest AI config paths that escape root
     try expect(std.mem.find(u8, result.stderr, "--config must stay within the project root") != null);
 }
 
-// --- CLI diagnostics through the real binary --------------------------------
+// --- Advisory AI commands through the real binary ---------------------------
+//
+// The AI engine is unit-tested in test/ai_*_test.zig; these cover what only the
+// presentation adapter in src/cli.zig does: loading the report and the config
+// from disk, validating command-local options, and choosing the stream each
+// line goes to.
+
+const ai_mutation_report = @embedFile("fixtures/ai/commands/report.json");
+const ai_doctest_report = @embedFile("fixtures/ai/doctest/report.json");
+const ai_failed_case_id = "dt_01hr7p6h0v2fj3drdzt9k2a0xe";
+const ai_provider_note = "note: advisory AI provider: stub\n";
+const ai_stub_config =
+    \\[project]
+    \\name = "example"
+    \\[test]
+    \\commands = ["zig build test"]
+    \\[ai]
+    \\enabled = true
+    \\provider = "stub"
+    \\
+;
 
 const CliRun = struct { code: u8, stdout: []const u8, stderr: []const u8 };
 
@@ -574,6 +594,316 @@ fn runInProject(a: std.mem.Allocator, tmp: std.testing.TmpDir, args: []const []c
         .stdout = result.stdout,
         .stderr = result.stderr,
     };
+}
+
+/// A usage failure: exit 2, the code on stderr, and nothing on stdout.
+fn expectAiFailure(run: CliRun, code_token: []const u8) !void {
+    errdefer std.debug.print("expected {s}, got exit {d}\nstderr: {s}\nstdout: {s}\n", .{ code_token, run.code, run.stderr, run.stdout });
+    try expectEqual(@as(u8, 2), run.code);
+    try expect(std.mem.find(u8, run.stderr, code_token) != null);
+    try expectEqual(@as(usize, 0), run.stdout.len);
+}
+
+test "an AI command reads a mutation report larger than 1 MiB" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+
+    // A real report passes 1 MiB at a few hundred mutants. Pad the fixture with
+    // an extra top-level key the reader ignores so it stays a valid report.
+    const padding = try a.alloc(u8, (1 << 20) + (1 << 19));
+    @memset(padding, 'a');
+    const prefix = "{\n  \"schema_version\"";
+    try expect(std.mem.startsWith(u8, ai_mutation_report, prefix));
+    const big = try a.print("{{\n  \"x_padding\": \"{s}\",\n  \"schema_version\"{s}", .{ padding, ai_mutation_report[prefix.len..] });
+    try expect(big.len > 1 << 20);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = big });
+
+    const run = try runInProject(a, tmp, &.{ "explain", "1", "--ai-provider", "stub", "--format", "json" });
+    errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
+    try expectEqual(@as(u8, 0), run.code);
+    try expect(std.mem.find(u8, run.stdout, "\"schema_version\": \"zentinel.ai.explain.response.v1\"") != null);
+    try expect(std.mem.find(u8, run.stdout, "m_01hr7p6h0v2fj3drdzt9k2a0xe") != null);
+}
+
+test "AI commands tell a missing, an unreadable and a malformed report apart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/reports/a_directory.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/reports/garbage.json", .data = "not json" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/reports/wrong_shape.json", .data = "{\"mutants\": 3, \"cases\": 3}" });
+
+    const cases = [_]struct { report: []const u8, code_token: []const u8 }{
+        .{ .report = "reports/missing.json", .code_token = "error[ZNTL_AI_REPORT_NOT_FOUND]" },
+        .{ .report = "reports/a_directory.json", .code_token = "error[ZNTL_AI_REPORT_UNREADABLE]" },
+        .{ .report = "reports/garbage.json", .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+        .{ .report = "reports/wrong_shape.json", .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+    };
+    for (cases) |c| {
+        const commands = [_][]const []const u8{
+            &.{ "explain", "1", "--ai-provider", "stub", "--input-report", c.report },
+            &.{ "review-tests", "--ai-provider", "stub", "--input-report", c.report },
+            &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "stub", "--input-report", c.report },
+            &.{ "doctest", "explain-survivor", "ds_r9qfctqhapf725ygw81ma0k074", "--ai-provider", "stub", "--input-report", c.report },
+        };
+        for (commands) |argv| {
+            const run = try runInProject(a, tmp, argv);
+            try expectAiFailure(run, c.code_token);
+            // A report problem is never blamed on the provider.
+            try expect(std.mem.find(u8, run.stderr, "ZNTL_AI_RESPONSE_INVALID") == null);
+        }
+    }
+}
+
+test "a report that carries terminal control characters is rejected, not printed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    const needle = "\"operator\": \"comparison_boundary\"";
+    try expect(std.mem.find(u8, ai_mutation_report, needle) != null);
+    const hostile = try std.mem.replaceOwned(u8, a, ai_mutation_report, needle, "\"operator\": \"x\\u001b[2J\\u001b[31mowned\"");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = hostile });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "stub" },
+        &.{ "suggest", "1", "--ai-provider", "stub" },
+        &.{ "review-tests", "--ai-provider", "stub" },
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        try expectAiFailure(run, "error[ZNTL_AI_REPORT_INVALID]");
+        try expect(std.mem.findScalar(u8, run.stderr, 0x1b) == null);
+    }
+}
+
+test "an invalid implicit zentinel.toml is a config error for AI commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel/doctest");
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/doctest/report.json", .data = ai_doctest_report });
+    // The project configured its own redaction pattern; a typo elsewhere in the
+    // file must not make the AI commands run without it.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/zentinel.toml",
+        .data = ai_stub_config ++ "redact_patterns = [\"(?i)acme[_-]?internal\"]\n[report]\noutput_dirr = \"x\"\n",
+    });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "stub" },
+        &.{ "explain", "1" },
+        &.{ "suggest", "1", "--ai-provider", "stub" },
+        &.{ "review-tests", "--ai-provider", "stub" },
+        &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "stub" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub" },
+        &.{ "doctest", "explain-survivor", "ds_r9qfctqhapf725ygw81ma0k074", "--ai-provider", "stub" },
+    }) |argv| {
+        try expectAiFailure(try runInProject(a, tmp, argv), "error[ZNTL_CONFIG_UNKNOWN_KEY]");
+    }
+
+    // The same file is what `check` rejects: the commands agree.
+    const check = try runInProject(a, tmp, &.{"check"});
+    try expectEqual(@as(u8, 2), check.code);
+    try expect(std.mem.find(u8, check.stderr, "ZNTL_CONFIG_UNKNOWN_KEY") != null);
+}
+
+test "an implicit zentinel.toml that exists but cannot be read is a config error for AI commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    // A directory at the config path: present, but not readable as a file.
+    try tmp.dir.createDirPath(io, "proj/zentinel.toml");
+
+    // The config loader owns the exact code; what matters here is that the AI
+    // command stops with a config error instead of running on defaults.
+    const run = try runInProject(a, tmp, &.{ "explain", "1", "--ai-provider", "stub" });
+    try expectAiFailure(run, "error[ZNTL_CONFIG_");
+    try expect(std.mem.find(u8, run.stderr, "zentinel.toml") != null);
+}
+
+test "without any zentinel.toml AI stays disabled and says how to enable it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+
+    const run = try runInProject(a, tmp, &.{ "explain", "1" });
+    try expectAiFailure(run, "error[ZNTL_AI_DISABLED]");
+    // The message docs/CLI_SPEC.md documents, word for word.
+    try expectEqualStrings(
+        "error[ZNTL_AI_DISABLED]: AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit provider.\n",
+        run.stderr,
+    );
+}
+
+test "a provider mode with no adapter fails instead of answering as the stub" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel/doctest");
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/doctest/report.json", .data = ai_doctest_report });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "local" },
+        &.{ "suggest", "1", "--ai-provider", "local" },
+        &.{ "review-tests", "--ai-provider", "local" },
+        &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "local" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "local" },
+        &.{ "doctest", "suggest-missing", "--ai-provider", "local" },
+    }) |argv| {
+        try expectAiFailure(try runInProject(a, tmp, argv), "error[ZNTL_AI_PROVIDER_UNAVAILABLE]");
+    }
+
+    // `remote` selected and allowed in config has no adapter either.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/zentinel.toml",
+        .data = "[project]\nname = \"example\"\n[test]\ncommands = [\"zig build test\"]\n[ai]\nenabled = true\nprovider = \"remote\"\nremote_allowed = true\n",
+    });
+    try expectAiFailure(try runInProject(a, tmp, &.{ "explain", "1" }), "error[ZNTL_AI_PROVIDER_UNAVAILABLE]");
+}
+
+test "AI commands name the active provider mode on stderr and keep stdout to the advisory body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel/doctest");
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/doctest/report.json", .data = ai_doctest_report });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "stub" },
+        &.{ "review-tests", "--ai-provider", "stub", "--format", "json" },
+        &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "stub" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--format", "json" },
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("stderr: {s}\nstdout: {s}\n", .{ run.stderr, run.stdout });
+        try expectEqual(@as(u8, 0), run.code);
+        try expectEqualStrings(ai_provider_note, run.stderr);
+        try expect(run.stdout.len > 0);
+        try expect(std.mem.find(u8, run.stdout, "advisory AI provider") == null);
+    }
+}
+
+test "doctest AI subcommands reject targets and options they cannot use" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.createDirPath(io, "proj/reports");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/reports/doctest.json", .data = ai_doctest_report });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/reports/garbage.json", .data = "not json" });
+
+    const cases = [_]struct { argv: []const []const u8, code_token: []const u8 }{
+        // A directory is not a documentation file.
+        .{ .argv = &.{ "doctest", "suggest", "src", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--file", "docs", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        // `suggest-missing` takes its target as `--file`, never positionally.
+        .{ .argv = &.{ "doctest", "suggest-missing", "docs/x.md", "--ai-provider", "stub" }, .code_token = "error[ZNTL_CLI_INVALID_OPTION]" },
+        // `--file` belongs to `suggest-missing` only.
+        .{ .argv = &.{ "doctest", "suggest", "--file", "docs/x.md", "--ai-provider", "stub" }, .code_token = "error[ZNTL_CLI_INVALID_OPTION]" },
+        .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--file", "docs/x.md", "--ai-provider", "stub" }, .code_token = "error[ZNTL_CLI_INVALID_OPTION]" },
+        .{ .argv = &.{ "doctest", "explain", ai_failed_case_id, "--file", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/doctest.json" }, .code_token = "error[ZNTL_CLI_INVALID_OPTION]" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--file", "docs/x.md", "--file", "docs/x.md", "--ai-provider", "stub" }, .code_token = "error[ZNTL_CLI_INVALID_OPTION]" },
+        // A report the user named for `suggest` must load; it is not dropped.
+        .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/missing.json" }, .code_token = "error[ZNTL_AI_REPORT_NOT_FOUND]" },
+        .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+    };
+    for (cases) |c| try expectAiFailure(try runInProject(a, tmp, c.argv), c.code_token);
+
+    // The valid forms still work, with and without the optional report.
+    for ([_][]const []const u8{
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/doctest.json" },
+        &.{ "doctest", "suggest-missing", "--file", "docs/x.md", "--ai-provider", "stub" },
+        &.{ "doctest", "suggest-missing", "--ai-provider", "stub" },
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
+        try expectEqual(@as(u8, 0), run.code);
+    }
+}
+
+test "doctest explain without a saved report says how to produce one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/reports");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/reports/doctest.json", .data = ai_doctest_report });
+
+    for ([_][]const u8{ "explain", "review-snapshot" }) |sub| {
+        // Nothing at the default path: the error comes with the working route.
+        const missing = try runInProject(a, tmp, &.{ "doctest", sub, ai_failed_case_id, "--ai-provider", "stub" });
+        try expectAiFailure(missing, "error[ZNTL_AI_REPORT_NOT_FOUND]");
+        try expect(std.mem.find(u8, missing.stderr, "hint: ") != null);
+        try expect(std.mem.find(u8, missing.stderr, "zentinel doctest --format json") != null);
+        try expect(std.mem.find(u8, missing.stderr, "--input-report") != null);
+
+        // A path the user named gets the plain error, without the hint.
+        const named = try runInProject(a, tmp, &.{ "doctest", sub, ai_failed_case_id, "--ai-provider", "stub", "--input-report", "reports/missing.json" });
+        try expectAiFailure(named, "error[ZNTL_AI_REPORT_NOT_FOUND]");
+        try expect(std.mem.find(u8, named.stderr, "hint: ") == null);
+
+        // The route the hint names works.
+        const ok = try runInProject(a, tmp, &.{ "doctest", sub, ai_failed_case_id, "--ai-provider", "stub", "--input-report", "reports/doctest.json" });
+        try expectEqual(@as(u8, 0), ok.code);
+    }
 }
 
 test "a CLI diagnostic prints an ordinary path unchanged" {

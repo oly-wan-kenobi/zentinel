@@ -1402,25 +1402,26 @@ fn runAiCommand(
     if (zentinel.config.pathEscapesRoot(io, root_dir, report_path)) {
         return aiOptionError(stderr, "--input-report must stay within the project root");
     }
-    const report_json: ?[]const u8 = root_dir.readFileAlloc(io, report_path, arena, read_limit) catch null;
+    const report = try loadAiReport(arena, io, root_dir, report_path);
 
     const input = zentinel.ai.command.Input{
         .flow = flow,
         .mutant_ref = mutant_ref,
         .provider_override = provider_override,
-        .report_json = report_json,
+        .report_json = report.bytes,
+        .report_problem = report.problem,
         .settings = ai_cfg.settings,
     };
 
     const out = zentinel.ai.command.run(arena, input, format) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => |f| {
-            try stderr.print("error[{s}]: advisory AI command failed\n", .{zentinel.ai.command.failureToken(f)});
+            try stderr.print("error[{s}]: {s}\n", .{ zentinel.ai.command.failureToken(f), zentinel.ai.command.failureMessage(f) });
             return zentinel.ai.command.failureExit(f);
         },
     };
 
-    return emitAiOutput(stdout, out);
+    return emitAiOutput(arena, stdout, stderr, out);
 }
 
 fn aiOptionError(stderr: *std.Io.Writer, detail: []const u8) !u8 {
@@ -1428,11 +1429,36 @@ fn aiOptionError(stderr: *std.Io.Writer, detail: []const u8) !u8 {
     return 2;
 }
 
+/// Read limit for the report an advisory AI command loads. Separate from
+/// `read_limit` (config and source files): a real mutation report is a few KiB
+/// per mutant and passes 1 MiB at a few hundred mutants.
+const ai_report_read_limit = std.Io.Limit.limited(zentinel.ai.command.report_size_limit);
+
+/// The report an advisory AI command selected: its bytes, or why they could not
+/// be loaded. The engine turns `problem` into the matching diagnostic, so a
+/// missing report, an unreadable one and an over-limit one are never confused.
+const AiReport = struct {
+    bytes: ?[]const u8 = null,
+    problem: ?zentinel.ai.command.ReportProblem = null,
+};
+
+fn loadAiReport(arena: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!AiReport {
+    const bytes = root_dir.readFileAlloc(io, path, arena, ai_report_read_limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return .{ .problem = zentinel.ai.command.reportProblemFromReadError(e) },
+    };
+    return .{ .bytes = bytes };
+}
+
 /// Emit an advisory-AI command result and return its exit code. The doctest-AI
 /// `Outcome` is an alias of `ai.command.Outcome`, so this single helper serves
-/// `runAiCommand`, `runDoctestAi`, and `runDoctestSurvivorAi` identically: write
-/// the body, then the JSON renderings' single trailing newline.
-fn emitAiOutput(stdout: *std.Io.Writer, out: zentinel.ai.command.Outcome) !u8 {
+/// `runAiCommand`, `runDoctestAi`, and `runDoctestSurvivorAi` identically: name
+/// the active provider mode on stderr (docs/AI_ASSISTED_UX.md, Privacy
+/// Guarantees), write the body to stdout, then the JSON renderings' single
+/// trailing newline. The notice goes to stderr so stdout stays exactly the
+/// advisory body in both formats.
+fn emitAiOutput(arena: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.Io.Writer, out: zentinel.ai.command.Outcome) !u8 {
+    try stderr.writeAll(try zentinel.ai.command.providerNotice(arena, out.provider_mode));
     try stdout.writeAll(out.body);
     if (out.format == .json) try stdout.writeAll("\n");
     return out.exit_code;
@@ -1443,9 +1469,13 @@ const AiCliSettings = struct {
     project_root: []const u8,
 };
 
-/// Build advisory AI settings from normalized config. An omitted or invalid
-/// implicit config keeps AI disabled; an explicit missing/invalid config is a
-/// usage error and never falls through to provider execution.
+/// Build advisory AI settings from normalized config. Only a config that does not
+/// exist at the implicit default path keeps the defaults (AI disabled). A config
+/// that exists but is invalid or unreadable is a config error whether the path
+/// was implicit or passed with `--config`, exactly as for `check` and `run`: the
+/// config carries the privacy controls (`ai.redact_patterns`,
+/// `ai.remote_allowed`), so ignoring a broken one would run the command with the
+/// project's redaction rules silently dropped. It fails closed instead.
 fn aiSettings(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -1473,16 +1503,19 @@ fn aiSettings(
             try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config not found at {s}\n", .{resolved});
             return null;
         }
+        // No config at the default path is the documented "AI disabled"
+        // default. One that is there but could not be read is not.
+        if (dir.access(io, resolved, .{})) |_| {
+            try stderr.print("error[ZNTL_CONFIG_NOT_FOUND]: config at {s} exists but could not be read\n", .{resolved});
+            return null;
+        } else |_| {}
         return .{ .settings = settings, .project_root = "." };
     };
     var diag: zentinel.config.Diagnostic = .{};
     const cfg = zentinel.config.load(arena, bytes, &diag) catch |err| switch (err) {
         error.Invalid => {
-            if (globals.config_explicit) {
-                try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
-                return null;
-            }
-            return .{ .settings = settings, .project_root = "." };
+            try stderr.print("error[{s}]: {s}\n", .{ diag.code.token(), diag.message });
+            return null;
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -1527,6 +1560,7 @@ fn runDoctestAi(
         if (std.mem.eql(u8, a, "--file")) {
             i += 1;
             if (i >= inv.args.len) return aiOptionError(stderr, "--file requires a value");
+            if (file_opt != null) return aiOptionError(stderr, "--file may be given only once");
             file_opt = inv.args[i];
             continue;
         }
@@ -1572,6 +1606,11 @@ fn runDoctestAi(
     // `missing <mutant-ref>`/`missing <survivor-ref>` guards instead of being
     // forwarded as a null ref the engine reports as an opaque DOC/CASE_NOT_FOUND.
     // Checked after config/--config validation so a bad --config still wins.
+    // An argument the subcommand does not take is rejected first: it explains a
+    // missing positional better than "missing <doc-path>" does (`suggest --file`).
+    if (zentinel.ai.doctest_command.unexpectedArgument(flow, positional, file_opt)) |detail| {
+        return aiOptionError(stderr, detail);
+    }
     if (zentinel.ai.doctest_command.missingPositional(flow, positional)) |detail| {
         return aiOptionError(stderr, detail);
     }
@@ -1584,21 +1623,21 @@ fn runDoctestAi(
         if (zentinel.config.pathEscapesRoot(io, root_dir, d)) return aiOptionError(stderr, "documentation path must stay within the project root");
     }
 
+    // The documentation target must be an existing regular FILE: a directory
+    // (or any other non-file) is not a documentation file (F-031).
     const doc_exists = blk: {
         const d = doc_path orelse break :blk false;
-        root_dir.access(io, d, .{}) catch break :blk false;
-        break :blk true;
+        const st = root_dir.statFile(io, d, .{}) catch break :blk false;
+        break :blk st.kind == .file;
     };
-    const report_json: ?[]const u8 = blk: {
-        if (flow_is_case) {
-            const rp = input_report orelse zentinel.ai.doctest_command.default_report_path;
-            if (zentinel.config.pathEscapesRoot(io, root_dir, rp)) return aiOptionError(stderr, "--input-report must stay within the project root");
-            break :blk root_dir.readFileAlloc(io, rp, arena, read_limit) catch null;
-        } else if (input_report) |rp| {
-            if (zentinel.config.pathEscapesRoot(io, root_dir, rp)) return aiOptionError(stderr, "--input-report must stay within the project root");
-            break :blk root_dir.readFileAlloc(io, rp, arena, read_limit) catch null;
-        }
-        break :blk null;
+    // `explain` / `review-snapshot` require the report and default its path.
+    // `suggest` / `suggest-missing` take one only as optional context, but a
+    // report the user named must load: it is never silently dropped.
+    const report_path: ?[]const u8 = if (flow_is_case) (input_report orelse zentinel.ai.doctest_command.default_report_path) else input_report;
+    const report: AiReport = blk: {
+        const rp = report_path orelse break :blk .{};
+        if (zentinel.config.pathEscapesRoot(io, root_dir, rp)) return aiOptionError(stderr, "--input-report must stay within the project root");
+        break :blk try loadAiReport(arena, io, root_dir, rp);
     };
 
     const out = zentinel.ai.doctest_command.run(arena, .{
@@ -1607,17 +1646,24 @@ fn runDoctestAi(
         .doc_path = doc_path,
         .doc_exists = doc_exists,
         .provider_override = provider_override,
-        .report_json = report_json,
+        .report_json = report.bytes,
+        .report_problem = report.problem,
         .settings = ai_cfg.settings,
     }, format) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => |f| {
-            try stderr.print("error[{s}]: advisory doctest AI command failed\n", .{zentinel.ai.doctest_command.failureToken(f)});
+            try stderr.print("error[{s}]: {s}\n", .{ zentinel.ai.doctest_command.failureToken(f), zentinel.ai.doctest_command.failureMessage(f) });
+            // A plain `zentinel doctest` run prints its report and persists
+            // nothing, so the default path is empty unless `doctest --mutate`
+            // wrote it. Say how to get a report instead of leaving a dead end.
+            if (f == error.AiReportNotFound and flow_is_case and input_report == null) {
+                try stderr.writeAll(zentinel.ai.doctest_command.missing_default_report_hint);
+            }
             return zentinel.ai.doctest_command.failureExit(f);
         },
     };
 
-    return emitAiOutput(stdout, out);
+    return emitAiOutput(arena, stdout, stderr, out);
 }
 
 /// Adapter for `zentinel doctest explain-survivor <survivor-ref>`.
@@ -1674,22 +1720,23 @@ fn runDoctestSurvivorAi(
     if (zentinel.config.pathEscapesRoot(io, root_dir, report_path)) {
         return aiOptionError(stderr, "--input-report must stay within the project root");
     }
-    const report_json: ?[]const u8 = root_dir.readFileAlloc(io, report_path, arena, read_limit) catch null;
+    const report = try loadAiReport(arena, io, root_dir, report_path);
 
     const out = zentinel.ai.doctest_command.runSurvivor(arena, .{
         .survivor_ref = survivor_ref,
         .provider_override = provider_override,
-        .report_json = report_json,
+        .report_json = report.bytes,
+        .report_problem = report.problem,
         .settings = ai_cfg.settings,
     }, format) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => |f| {
-            try stderr.print("error[{s}]: advisory doctest AI command failed\n", .{zentinel.ai.doctest_command.failureToken(f)});
+            try stderr.print("error[{s}]: {s}\n", .{ zentinel.ai.doctest_command.failureToken(f), zentinel.ai.doctest_command.failureMessage(f) });
             return zentinel.ai.doctest_command.failureExit(f);
         },
     };
 
-    return emitAiOutput(stdout, out);
+    return emitAiOutput(arena, stdout, stderr, out);
 }
 
 fn runDoctest(

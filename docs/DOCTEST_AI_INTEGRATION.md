@@ -24,17 +24,32 @@ zentinel doctest suggest-missing [--file <doc-path>] [--input-report <path>] [--
 zentinel doctest explain-survivor <survivor-ref> [--input-report <path>] [--ai-provider <disabled|stub|local|remote>]
 ```
 
-`explain` resolves `<case-ref>` against the selected deterministic doctest report, defaulting to `zig-out/zentinel/doctest/report.json` when `--input-report` is omitted. `<case-ref>` may be a durable `dt_...` doctest case ID or a source ref such as `docs/CLI_SPEC.md:47[:help-output]`; source refs are selectors only, resolve against the case anchor line, and must resolve to one case in the selected report.
+`explain` resolves `<case-ref>` against the selected deterministic doctest report, defaulting to `zig-out/zentinel/doctest/report.json` when `--input-report` is omitted. `<case-ref>` may be a durable `dt_...` doctest case ID or a source ref such as `docs/CLI_SPEC.md:47[:help-output]`; source refs are selectors only, resolve against the case anchor line, and must resolve to exactly one case in the selected report. A label in the ref must match: `docs/CLI_SPEC.md:47:help-output` selects only the case whose `source_ref` is exactly that string, and `docs/CLI_SPEC.md:47` selects the case anchored at line 47 whatever its label. A ref that matches no case, a ref with the wrong label, and a ref that matches more than one case (duplicate IDs, or two cases anchored at the same line) all fail with `ZNTL_DOCTEST_CASE_NOT_FOUND`; the first match is never chosen.
 
-`suggest` accepts a project-relative documentation path and does not require a report. When `--input-report` is provided, the report is optional context and must be validated before use. `suggest-missing` scans deterministic public-docs metadata and optionally narrows candidates with `--file <doc-path>`. These commands are advisory-only and must not edit documentation, snapshots, or deterministic doctest reports.
+An ordinary `zentinel doctest` run prints its report and does not write the default report path; only `zentinel doctest --mutate` persists a report there. To explain or review an ordinary case, save the JSON report and name it:
+
+```text
+zentinel doctest --format json > doctest-report.json
+zentinel doctest explain <case-ref> --input-report doctest-report.json
+```
+
+When `explain` or `review-snapshot` finds nothing at the default path, the `ZNTL_AI_REPORT_NOT_FOUND` error is followed by a `hint:` line on stderr naming this route.
+
+`suggest` accepts a project-relative documentation path and does not require a report. When `--input-report` is provided, the report is optional context and must be validated before use: a named report that is missing, unreadable, or malformed fails the command instead of being ignored. `suggest-missing` scans deterministic public-docs metadata and optionally narrows candidates with `--file <doc-path>`. These commands are advisory-only and must not edit documentation, snapshots, or deterministic doctest reports.
+
+The documentation target of `suggest <doc-path>` and `suggest-missing --file <doc-path>` must be an existing regular file inside the project root; a directory or a missing path fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`. `--file` is valid only with `suggest-missing`, at most once; `suggest-missing` takes no positional argument, and `suggest`, `explain`, and `review-snapshot` reject `--file`. Each is a `ZNTL_CLI_INVALID_OPTION` usage error, never a silently ignored argument.
+
+Report and provider failures use the shared AI codes (`docs/ERROR_CODES.md`): `ZNTL_AI_REPORT_NOT_FOUND` (missing), `ZNTL_AI_REPORT_UNREADABLE` (exists but cannot be read), `ZNTL_AI_REPORT_TOO_LARGE` (over the 256 MiB advisory read limit), `ZNTL_AI_REPORT_INVALID` (not a well-formed doctest report, including a case whose `status` or `kind` is missing or outside the report enum, a mistyped evidence field, or control characters in an echoed field), `ZNTL_AI_CONTEXT_INVALID` (the built context failed its validation gate), and `ZNTL_AI_PROVIDER_UNAVAILABLE` (`local` / `remote` have no adapter). `ZNTL_AI_RESPONSE_INVALID` is reserved for provider output.
 
 `review-snapshot` resolves `<case-ref>` like `explain` and requires the selected report. It is valid only for a case whose report entry contains exact `case.result.snapshot` evidence. It returns `zentinel.ai.doctest.snapshot_review.response.v1` and must not approve or apply snapshot updates.
 
 `explain-survivor` resolves `<survivor-ref>` against a mutation-aware doctest report produced by `zentinel doctest --mutate`. `doctest --mutate` persists that stable report to the default `zig-out/zentinel/doctest/report.json` path, so `explain-survivor` resolves a real survivor end-to-end without `--input-report`. It resolves only a non-null `case.mutation.survivor_ref` (`ds_...`) on a `survived` documentation mutant and never resolves killed, skipped, invalid, compile-error, compiler-crash, or timeout mutants. It returns an advisory `zentinel.ai.explain.response.v1` and never changes a survivor's status, the report, snapshots, or documentation. Missing reports use `ZNTL_AI_REPORT_NOT_FOUND` and unresolved refs use `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND`.
 
-An unresolved `<survivor-ref>` fails with `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND`.
+An unresolved `<survivor-ref>` fails with `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND`. So does a ref that more than one survived entry in the report carries: a survivor ref must select exactly one entry.
 
 `zentinel doctest explain` reuses `zentinel.ai.explain.response.v1` for provider responses. That schema includes doctest-specific classification labels, while doctest-specific evidence belongs in the doctest AI context packet rather than a separate explain response schema.
+
+Every successful doctest AI command names the active provider mode in one stderr line, `note: advisory AI provider: <mode>`; stdout carries only the advisory body.
 
 ## Forbidden AI Behavior
 
@@ -118,11 +133,11 @@ Required top-level fields:
 | --- | --- |
 | `id` | Durable `dt_...` case ID from the selected report or extraction. Required for case-based flows. |
 | `file` | Project-relative docs path. |
-| `line_start`, `line_end` | Display-only line evidence, both one-based integers. |
+| `line_start`, `line_end` | Display-only line evidence, both one-based integers. A report value that is present must be an integer of at least `1`; `0`, a negative number, or a non-integer is `ZNTL_AI_REPORT_INVALID`, never coerced. |
 | `source_ref` | Anchor-line source ref, never a secondary expectation block. |
 | `block_refs` | Secondary block refs retained for diagnostics and display. |
 | `kind` | Exact doctest report case kind: `zig_compile_pass`, `zig_test`, `zig_compile_fail`, `cli`, `config`, `config_fail`, or `mutation`. Expectation-only blocks do not appear as doctest `kind` values. |
-| `status` | Deterministic status from the report or extraction. |
+| `status` | Deterministic status from the report or extraction, validated against the report enum: `passed`, `failed`, `compile_error`, `expected_compile_error`, `timeout`, `skipped`, `invalid`, `killed`, `survived`, or `compiler_crash`. A case whose `status` is missing or outside the enum is rejected with `ZNTL_AI_REPORT_INVALID`; the value is never defaulted or echoed. |
 
 For `explain_doctest_survivor`, the top-level `doctest` object is the selected mutation-aware report case and must have `kind = "mutation"` and `status = "survived"`. Metadata for the original preflight doctest case lives in `evidence.source_case`; agents must not overload one `case` object to mean both the original passing doctest and the survived mutation entry.
 
@@ -324,6 +339,8 @@ Additional doctest rules:
 - do not send entire documentation files by default
 - send only the failing case and nearby heading context
 - redact command output, command evidence (`original`, `argv`, `cwd`), runner skip reasons, and absolute paths before prompt construction
+- treat `file`, `cwd`, and each `argv` element as single values: an absolute path in one is normalized to its end, spaces included
+- reject, in the context validation gate, a packet in which an absolute path survived, a `status` is outside its enum, or a line number is below `1`
 - never send generated temp workspace paths without normalization
 
 ## Executable Example

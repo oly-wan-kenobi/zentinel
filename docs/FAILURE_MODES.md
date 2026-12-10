@@ -160,10 +160,10 @@ Each failure mode has:
 
 **F-021. AI response invalid**
 - *Phase.* AI.
-- *Expected outcome.* Advisory output is rejected; deterministic evidence remains unchanged.
-- *Code/status.* `ZNTL_AI_RESPONSE_INVALID`.
+- *Expected outcome.* Advisory output is rejected; deterministic evidence remains unchanged. A response field of the wrong JSON type, a label outside the command's label family, control characters, and hidden-instruction text (matched after whitespace and invisible-character normalization) are all rejected. The code is used only for provider output: a context that fails zentinel's own validation gate (for example an absolute path that survived redaction) fails with `ZNTL_AI_CONTEXT_INVALID` before any provider is called, and a malformed report is F-027 / F-029.
+- *Code/status.* `ZNTL_AI_RESPONSE_INVALID`; `ZNTL_AI_CONTEXT_INVALID` for a rejected context.
 - *Invariants stressed.* I-004, I-014.
-- *Required test surface.* Stub provider malformed response test.
+- *Required test surface.* Stub provider malformed response test; context-gate rejection test.
 
 **F-022. Doctest block invalid**
 - *Phase.* Doctest.
@@ -186,44 +186,44 @@ Each failure mode has:
 - *Invariants stressed.* I-002, I-003, I-015.
 - *Required test surface.* Repeat-run comparison fixture.
 
-**F-026. AI provider not allowed**
+**F-026. AI provider not allowed or not available**
 - *Phase.* AI.
-- *Expected outcome.* Advisory command fails before prompt construction and does not call the provider.
-- *Code/status.* `ZNTL_AI_PROVIDER_NOT_ALLOWED`.
+- *Expected outcome.* Advisory command fails before prompt construction and does not call the provider. A mode that policy allows but that has no adapter in this version (`local`, `remote`) also fails, before the report is read; it is never answered with stub output.
+- *Code/status.* `ZNTL_AI_PROVIDER_NOT_ALLOWED`; `ZNTL_AI_PROVIDER_UNAVAILABLE` for a mode without an adapter.
 - *Invariants stressed.* I-004.
-- *Required test surface.* AI CLI provider override test.
+- *Required test surface.* AI CLI provider override test; binary-level test that `--ai-provider local` fails and prints nothing on stdout.
 
-**F-027. Mutation AI report missing**
+**F-027. Mutation AI report missing, unreadable, too large, or malformed**
 - *Phase.* AI.
-- *Expected outcome.* Mutation advisory command that requires a deterministic report fails as a usage error.
-- *Code/status.* `ZNTL_AI_REPORT_NOT_FOUND`.
+- *Expected outcome.* Mutation advisory command that requires a deterministic report fails as a usage error, with a distinct code for each cause: the path does not exist; it exists but cannot be read; it exceeds the 256 MiB advisory read limit (a report of realistic size, well past 1 MiB, loads); or it is not a well-formed report (not JSON, no `mutants` list, or a field the command reads is missing, mistyped, outside its enum, a non-conforming ID, or carries control characters). Report values are validated, never defaulted.
+- *Code/status.* `ZNTL_AI_REPORT_NOT_FOUND`, `ZNTL_AI_REPORT_UNREADABLE`, `ZNTL_AI_REPORT_TOO_LARGE`, `ZNTL_AI_REPORT_INVALID`.
 - *Invariants stressed.* I-004, I-014.
-- *Required test surface.* AI CLI report-path test.
+- *Required test surface.* AI CLI report-path test covering each cause, including a report larger than 1 MiB.
 
 **F-028. Mutation AI target missing**
 - *Phase.* AI.
-- *Expected outcome.* Mutation advisory command fails when the requested durable mutant ID or report-local display ID does not resolve in the selected report.
+- *Expected outcome.* Mutation advisory command fails when the requested durable mutant ID or report-local display ID does not resolve to exactly one mutant in the selected report. A display ID is plain decimal digits (no sign, leading zero, or separator); a ref matched by two mutants is ambiguous and fails rather than selecting the first.
 - *Code/status.* `ZNTL_AI_TARGET_NOT_FOUND`.
 - *Invariants stressed.* I-003, I-004.
 - *Required test surface.* AI CLI mutant-ref resolution test.
 
-**F-029. Doctest AI report missing**
+**F-029. Doctest AI report missing, unreadable, too large, or malformed**
 - *Phase.* Doctest AI.
-- *Expected outcome.* `zentinel doctest explain` fails as a usage error when its selected deterministic doctest report is missing.
-- *Code/status.* `ZNTL_AI_REPORT_NOT_FOUND`.
+- *Expected outcome.* `zentinel doctest explain` fails as a usage error when its selected deterministic doctest report is missing; when nothing is at the default path the error is followed by a hint naming how to save a report. The unreadable, too-large, and malformed causes use the same distinct codes as F-027, for every doctest AI command, including a report named with `--input-report` for `doctest suggest` / `suggest-missing`. A case whose `status` or `kind` is missing or outside the report enum makes the report malformed; the value is never echoed.
+- *Code/status.* `ZNTL_AI_REPORT_NOT_FOUND`, `ZNTL_AI_REPORT_UNREADABLE`, `ZNTL_AI_REPORT_TOO_LARGE`, `ZNTL_AI_REPORT_INVALID`.
 - *Invariants stressed.* I-004, I-014, I-016.
-- *Required test surface.* Doctest AI CLI report-path test.
+- *Required test surface.* Doctest AI CLI report-path test covering each cause.
 
 **F-030. Doctest case ref missing or ambiguous**
 - *Phase.* Doctest AI.
-- *Expected outcome.* Doctest command fails when a durable `dt_...` ID or anchor-line source ref does not resolve to exactly one case.
+- *Expected outcome.* Doctest command fails when a durable `dt_...` ID or anchor-line source ref does not resolve to exactly one case. A source ref with a label must match the case's label; a ref matched by more than one case is ambiguous and fails rather than selecting the first.
 - *Code/status.* `ZNTL_DOCTEST_CASE_NOT_FOUND`.
 - *Invariants stressed.* I-016.
 - *Required test surface.* Doctest CLI and doctest AI case-ref resolution tests.
 
 **F-031. Doctest suggestion doc path missing**
 - *Phase.* Doctest AI.
-- *Expected outcome.* `zentinel doctest suggest` fails before provider invocation when the target docs path is not an existing project-relative documentation file.
+- *Expected outcome.* `zentinel doctest suggest` and `zentinel doctest suggest-missing --file` fail before provider invocation when the target docs path is not an existing project-relative documentation file; a directory is not a documentation file.
 - *Code/status.* `ZNTL_DOCTEST_DOC_NOT_FOUND`.
 - *Invariants stressed.* I-004.
 - *Required test surface.* Doctest AI CLI docs-path test.
@@ -244,7 +244,7 @@ Each failure mode has:
 
 **F-034. Doctest survivor ref missing**
 - *Phase.* Doctest AI.
-- *Expected outcome.* `zentinel doctest explain-survivor` fails when the survivor ref does not resolve in the selected mutation-aware doctest report.
+- *Expected outcome.* `zentinel doctest explain-survivor` fails when the survivor ref does not resolve to exactly one survived entry in the selected mutation-aware doctest report.
 - *Code/status.* `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND`.
 - *Invariants stressed.* I-004, I-016.
 - *Required test surface.* Doctest survivor AI CLI survivor-ref resolution test.

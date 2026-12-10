@@ -82,6 +82,15 @@ change between minor versions; breaking changes are called out here.
   (deletes) old entries there. An absolute or `..` cache directory is now
   rejected with `ZNTL_CONFIG_INVALID_VALUE`. One that leaves the project
   through a symlink gets no result cache for that run.
+- **Advisory AI commands load real reports and name the real problem.** The
+  report an AI command reads was capped at 1 MiB, which a few hundred mutants
+  exceed, and every load failure, including a report that was merely too
+  large or not JSON, was reported as `ZNTL_AI_REPORT_NOT_FOUND` or blamed on
+  the provider as `ZNTL_AI_RESPONSE_INVALID`. The limit is now 256 MiB and
+  each cause has its own code: `ZNTL_AI_REPORT_NOT_FOUND`,
+  `ZNTL_AI_REPORT_UNREADABLE`, `ZNTL_AI_REPORT_TOO_LARGE`,
+  `ZNTL_AI_REPORT_INVALID`, and `ZNTL_AI_CONTEXT_INVALID` for a context that
+  fails zentinel's own gate. Failures print `error[<CODE>]: <message>`.
 - **AI redaction no longer rewrites ordinary paths and code, and its bypasses
   are closed.** The default patterns masked the word wherever it appeared, so
   `src/tokenizer.zig` became `src/[REDACTED]izer.zig` (in AI output and in
@@ -95,6 +104,15 @@ change between minor versions; breaking changes are called out here.
   surviving absolute path. Redaction is linear in its input (a crafted report
   could make PEM matching quadratic). **Behavior change:** a configured
   pattern no longer masks an arbitrary word outside an assignment.
+- **A broken `zentinel.toml` is a config error for AI commands.** Without
+  `--config`, an invalid or unreadable `zentinel.toml` was silently ignored,
+  so the command ran with the project's `redact_patterns` dropped. It now
+  fails like `check` and `run` do.
+- **`--ai-provider local` and `remote` no longer answer with stub output.**
+  No adapter exists for them yet, and the stub answered silently in their
+  place. They now fail with `ZNTL_AI_PROVIDER_UNAVAILABLE`, and every
+  successful AI command names the active provider mode on stderr
+  (`note: advisory AI provider: stub`). stdout is unchanged.
 - **AI refs resolve to exactly one entry, and report values are validated
   rather than echoed or defaulted.** `doctest explain` ignored the label of a
   source ref and picked the first of several matching cases; mutant refs
@@ -103,6 +121,11 @@ change between minor versions; breaking changes are called out here.
   a missing or mistyped number became `0`. Ambiguous or malformed refs now fail
   with the documented not-found code, and a report with a missing, mistyped,
   out-of-enum or control-character field is `ZNTL_AI_REPORT_INVALID`.
+- **Doctest AI subcommands validate their arguments.** `doctest suggest <dir>`
+  was accepted, `suggest-missing <path>` and `--file` on `suggest` / `explain`
+  were silently ignored, and a missing or non-JSON `--input-report` for
+  `suggest` was dropped. Each is now an error. `doctest explain` with no saved
+  report says how to produce one.
 - **AI response validation is strict.** Wrongly typed fields are rejected
   instead of coerced, hidden-instruction markers are matched after whitespace
   and invisible-character normalization, control characters are rejected,
