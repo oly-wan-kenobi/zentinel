@@ -1111,3 +1111,139 @@ test "zig discovery runs with the minimal environment, not the parent's" {
     });
     try expectExit(result, 0);
 }
+
+// --- Command execution bounds (real binary) ---------------------------------
+
+const ScriptRun = struct { exit_code: u8, took_ms: i64, report: std.json.Value, stderr: []const u8 };
+
+/// Run the built binary on a one-source project whose only test command is
+/// `sh tools/check.sh` with the given script body and per-command timeout.
+fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeout_ms: u32) !ScriptRun {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data = try std.fmt.allocPrint(a,
+        \\[project]
+        \\name = "script-bounds"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh tools/check.sh"]
+        \\selection = "all"
+        \\timeout_ms = {d}
+        \\
+    , .{timeout_ms}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data =
+        \\pub fn add(a: i32, b: i32) i32 {
+        \\    return a + b;
+        \\}
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/check.sh", .data = script });
+
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run", "--report", "json", "--quiet" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    const took_ns = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+    const exit_code: u8 = switch (result.term) {
+        .exited => |code| code,
+        else => {
+            std.debug.print("integration: binary did not exit normally; stderr:\n{s}\n", .{result.stderr});
+            return error.BinaryCrashed;
+        },
+    };
+    const report = std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{}) catch |err| {
+        std.debug.print("integration: report was not valid JSON ({s}); stdout:\n{s}\nstderr:\n{s}\n", .{ @errorName(err), result.stdout, result.stderr });
+        return err;
+    };
+    return .{ .exit_code = exit_code, .took_ms = @intCast(@divTrunc(took_ns, std.time.ns_per_ms)), .report = report, .stderr = result.stderr };
+}
+
+fn baselineCommand(report: std.json.Value) std.json.ObjectMap {
+    return report.object.get("baseline").?.object.get("commands").?.array.items[0].object;
+}
+
+test "regression: a test command that prints more than the capture limit is judged by its exit status" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // ~1.6 MiB on each stream, above the 1 MiB capture bound. This used to abort
+    // the capture, which reported a passing baseline as `compiler_crash` and the
+    // whole run as `baseline_failed` (exit 3) with empty evidence.
+    const run = try runScriptProject(a, std.testing.io,
+        \\i=0
+        \\while [ $i -lt 30000 ]; do
+        \\  echo "stdout noise $i ........................................"
+        \\  echo "stderr noise $i ........................................" >&2
+        \\  i=$((i+1))
+        \\done
+        \\exit 0
+        \\
+    , 60000);
+
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("completed", run.report.object.get("run").?.object.get("status").?.string);
+    const baseline = baselineCommand(run.report);
+    try expectEqualStrings("passed", baseline.get("status").?.string);
+    try expectEqual(@as(i64, 0), baseline.get("exit_code").?.integer);
+    try expect(std.mem.startsWith(u8, baseline.get("evidence").?.object.get("stdout_excerpt").?.string, "stdout noise 0 "));
+
+    // The mutant ran the same noisy command to completion and was judged on it.
+    const summary = run.report.object.get("summary").?.object;
+    try expectEqual(@as(i64, 1), summary.get("total").?.integer);
+    try expectEqual(@as(i64, 1), summary.get("survived").?.integer);
+}
+
+test "regression: timeout_ms bounds a test command that closes its output and keeps running" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // With both pipes closed the old executor stopped reading at once and then
+    // waited, unbounded, for the full 20s; the hung command was recorded as
+    // `passed`.
+    const run = try runScriptProject(a, std.testing.io,
+        \\exec >/dev/null 2>&1
+        \\sleep 20
+        \\exit 0
+        \\
+    , 500);
+
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expectEqualStrings("baseline_failed", run.report.object.get("run").?.object.get("status").?.string);
+    const baseline = baselineCommand(run.report);
+    try expectEqualStrings("timeout", baseline.get("status").?.string);
+    try expect(baseline.get("timed_out").?.bool);
+    try expect(run.took_ms < 10_000);
+}
+
+test "regression: a timed-out command keeps the output it produced before the deadline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const run = try runScriptProject(a, std.testing.io,
+        \\echo "about to hang in step 3"
+        \\echo "last diagnostic before the hang" >&2
+        \\sleep 20
+        \\
+    , 500);
+
+    try expectEqual(@as(u8, 3), run.exit_code);
+    const baseline = baselineCommand(run.report);
+    try expectEqualStrings("timeout", baseline.get("status").?.string);
+    const evidence = baseline.get("evidence").?.object;
+    try expectEqualStrings("about to hang in step 3\n", evidence.get("stdout_excerpt").?.string);
+    try expectEqualStrings("last diagnostic before the hang\n", evidence.get("stderr_excerpt").?.string);
+}

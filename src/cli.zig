@@ -304,20 +304,32 @@ fn execProcess(rt: *RunCtx, argv: []const []const u8, cwd: std.process.Child.Cwd
         // `environment_policy = minimal` label is truthful
         // (docs/SANDBOX_SECURITY.md). Phase 1 still cannot fully OS-sandbox.
         .environ_map = rt.env,
-    }) catch |err| {
-        const dur = elapsedMs(rt.io, start_ms);
-        if (err == error.Timeout) {
-            return .{ .exit_code = null, .timed_out = true, .crashed = false, .duration_ms = dur, .stdout = "", .stderr = "" };
-        }
-        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = dur, .stdout = "", .stderr = "" };
+    }) catch {
+        // The command could not be started or its output could not be read.
+        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = elapsedMs(rt.io, start_ms), .stdout = "", .stderr = "" };
     };
-    const dur = elapsedMs(rt.io, start_ms);
+    return rawOutcome(result, elapsedMs(rt.io, start_ms));
+}
+
+/// Map a finished `exec.run` onto the runner's raw-outcome contract. Output
+/// beyond `run_output_limit` was truncated by `exec.run`, never treated as a
+/// failure, and a timeout keeps the output captured before the deadline, so both
+/// reach the report's evidence excerpts.
+fn rawOutcome(result: exec.RunResult, duration_ms: u64) zentinel.runner.RawOutcome {
+    if (result.timed_out) return .{
+        .exit_code = null,
+        .timed_out = true,
+        .crashed = false,
+        .duration_ms = duration_ms,
+        .stdout = result.stdout,
+        .stderr = result.stderr,
+    };
     return switch (result.term) {
         .exited => |code| .{
             .exit_code = @as(i64, code),
             .timed_out = false,
             .crashed = false,
-            .duration_ms = dur,
+            .duration_ms = duration_ms,
             .stdout = result.stdout,
             .stderr = result.stderr,
         },
@@ -326,7 +338,7 @@ fn execProcess(rt: *RunCtx, argv: []const []const u8, cwd: std.process.Child.Cwd
             .exit_code = null,
             .timed_out = false,
             .crashed = true,
-            .duration_ms = dur,
+            .duration_ms = duration_ms,
             .stdout = result.stdout,
             .stderr = result.stderr,
         },
@@ -774,6 +786,9 @@ fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, bas
         .stderr_limit = run_output_limit,
         .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(10000), .clock = .awake } },
     }) catch return error.GitUnavailable;
+    // A list cut short by the timeout or by the output limit would silently
+    // narrow the mutation scope, so neither is accepted as an answer.
+    if (result.timed_out or result.stdout_omitted != 0) return error.GitFailed;
     switch (result.term) {
         .exited => |code| if (code != 0) return error.GitFailed,
         else => return error.GitFailed,
@@ -1310,16 +1325,10 @@ fn doctestExecFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawO
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
         .environ_map = rt.env,
-    }) catch |err| {
-        const dur = elapsedMs(rt.io, start_ms);
-        if (err == error.Timeout) return .{ .exit_code = null, .timed_out = true, .crashed = false, .duration_ms = dur, .stdout = "", .stderr = "" };
-        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = dur, .stdout = "", .stderr = "" };
+    }) catch {
+        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = elapsedMs(rt.io, start_ms), .stdout = "", .stderr = "" };
     };
-    const dur = elapsedMs(rt.io, start_ms);
-    return switch (result.term) {
-        .exited => |code| .{ .exit_code = @as(i64, code), .timed_out = false, .crashed = false, .duration_ms = dur, .stdout = result.stdout, .stderr = result.stderr },
-        else => .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = dur, .stdout = result.stdout, .stderr = result.stderr },
-    };
+    return rawOutcome(result, elapsedMs(rt.io, start_ms));
 }
 
 const DoctestWsCtx = struct { gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir };
@@ -1861,16 +1870,8 @@ fn doctestMutateRunFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.runn
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
         .environ_map = rt.env,
-    }) catch |err| {
-        const dur = elapsedMs(rt.io, start_ms);
-        if (err == error.Timeout) return .{ .exit_code = null, .timed_out = true, .crashed = false, .duration_ms = dur, .stdout = "", .stderr = "" };
-        return crash;
-    };
-    const dur = elapsedMs(rt.io, start_ms);
-    return switch (result.term) {
-        .exited => |code| .{ .exit_code = @as(i64, code), .timed_out = false, .crashed = false, .duration_ms = dur, .stdout = result.stdout, .stderr = result.stderr },
-        else => .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = dur, .stdout = result.stdout, .stderr = result.stderr },
-    };
+    }) catch return crash;
+    return rawOutcome(result, elapsedMs(rt.io, start_ms));
 }
 
 fn runDoctestMutate(

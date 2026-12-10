@@ -243,7 +243,7 @@ The source line the compiler echoes under a diagnostic is free to contain `passe
 
 A baseline compiler crash uses `status = "compiler_crash"`, `failure_kind = "compiler_crash"`, and `run.status = "baseline_failed"`. zentinel treats abnormal Zig termination during baseline as deterministic baseline failure evidence, not as an internal zentinel error.
 
-Command output excerpts are bounded by `docs/SANDBOX_SECURITY.md`: stdout and stderr excerpts are each limited to 4096 bytes after normalization. Normalization (hex pointer addresses and absolute paths replaced with stable placeholders) is applied at capture so excerpts are deterministic across runs and machines; see [Repeated-Run Comparison](#repeated-run-comparison).
+Command output excerpts are bounded by `docs/SANDBOX_SECURITY.md`: stdout and stderr excerpts are each limited to 4096 bytes after normalization. A timed-out command's excerpts hold the output it produced before the deadline. A command that writes more than the capture bound is not failed for it: its status comes from its exit status, and the captured stream carries one `[zentinel: <n> bytes of output omitted]` line where the middle was dropped. Normalization (hex pointer addresses and absolute paths replaced with stable placeholders) is applied at capture so excerpts are deterministic across runs and machines; see [Repeated-Run Comparison](#repeated-run-comparison).
 
 ## Selection Preflight Evidence
 

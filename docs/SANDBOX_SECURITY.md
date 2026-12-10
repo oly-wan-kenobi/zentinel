@@ -22,10 +22,11 @@ The runner must:
 - use a controlled current working directory
 - apply one mutant per isolated workspace
 - avoid modifying the developer working tree
-- enforce timeouts as a bound on each command's total wall time, not on the gap between reads of its output (a command that keeps printing must still time out)
+- enforce timeouts as a bound on each command's total wall time, not on the gap between reads of its output (a command that keeps printing must still time out) and not only while it holds its output open (a command that closes or redirects stdout/stderr and keeps running must still time out)
+- end a command when its direct process exits: a descendant that still holds the output pipes is read for a short grace period and then terminated with the group, not waited for until the timeout
 - run each command as the leader of its own process group, and on timeout or teardown terminate the whole group, so descendants (`zig` -> build runner -> test binary) never outlive the command
 - forward an interrupt (SIGINT, SIGTERM, SIGHUP) delivered to zentinel to every running command's process group before exiting, since a separate process group no longer receives the terminal's Ctrl-C
-- bound captured stdout and stderr
+- bound captured stdout and stderr without failing the command: each stream is drained to its end, at most 1 MiB of it is held in memory (its start and its end, cut on line boundaries), and the dropped middle is replaced by one `[zentinel: <n> bytes of output omitted]` line; the command's real exit status still decides its result
 - record commands in reports
 - not pass secret environment variables to AI prompts
 
@@ -152,7 +153,8 @@ Future tasks must add tests for:
 - patch cannot write outside project root
 - symlink escape is rejected
 - read-side symlink escape is rejected for docs, config, and AI report inputs
-- command timeout is enforced
+- command timeout is enforced, including for a command that closes its output pipes
+- output beyond the capture bound truncates the capture and never changes the command's status
 - output excerpts are bounded
 - secret-like environment content is not included in AI context
 - original source tree remains unchanged after mutant execution

@@ -132,10 +132,10 @@ Each failure mode has:
 
 **F-017. Mutant timeout**
 - *Phase.* Runner.
-- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence.
+- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence, including the output captured before the deadline. The deadline bounds the command's total wall time even when it has closed its output pipes.
 - *Code/status.* `ZNTL_RUNNER_TIMEOUT`, `timeout`.
 - *Invariants stressed.* I-001, I-014.
-- *Required test surface.* Runner timeout test with controlled command.
+- *Required test surface.* Runner timeout test with controlled command; executor tests for a command that keeps writing, one that closes its pipes, and one whose descendant outlives it.
 
 **F-018. Report schema violation**
 - *Phase.* Report.
