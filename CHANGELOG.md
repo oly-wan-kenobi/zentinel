@@ -22,6 +22,28 @@ change between minor versions; breaking changes are called out here.
   (`-Ofast`, `-Doptimize=safe`, ...) instead of the deprecated
   `-OReleaseFast`/`-Doptimize=ReleaseSafe` aliases. zentinel's own mode
   names in config and reports are unchanged.
+- **Config validation is stricter**, so a config that loaded before may now be
+  rejected with a line-numbered diagnostic: a table header must stand alone on
+  its line and may appear once, an unknown table is rejected even when empty,
+  integers take no leading zeros and strings no raw control bytes;
+  `include`/`exclude` patterns may not use `?`, `[`, `]`, `{`, `}` (they were
+  matched literally); `report.output_dir` and `cache.directory` may not be
+  empty or `.`; `project.root` and `report.formats` may not be empty.
+- **Test commands follow the documented grammar exactly**: a field is one bare
+  or one quoted token (`bu"il"d` and `"it's"` are rejected; write `"it\'s"`),
+  and control bytes are rejected.
+- **`report.formats` now does what it says.** `run` writes one file per listed
+  format to `report.output_dir` (`report.txt`, `report.jsonl`,
+  `report.junit.xml`) beside the always-written `report.json`. With the
+  default `["text", "json"]` a run now also writes `report.txt`.
+- **Arguments are no longer silently ignored.** `check` and `version` reject
+  unknown options and positional arguments; a repeated `--config`/`--root`
+  (or `init --name`, `list-mutants --backend`, ...) is an error instead of
+  last-one-wins; `--operator` for a preview operator or one not in
+  `[mutators] enabled` is an error instead of `0 mutants`. All exit `2` with
+  `ZNTL_CLI_INVALID_OPTION`.
+- An error no command handles exits `4` with a single `error[...]` line
+  instead of exit `1` with a Zig error trace.
 
 ### Fixed
 
@@ -82,6 +104,46 @@ change between minor versions; breaking changes are called out here.
   (deletes) old entries there. An absolute or `..` cache directory is now
   rejected with `ZNTL_CONFIG_INVALID_VALUE`. One that leaves the project
   through a symlink gets no result cache for that run.
+- **`--config` and `--root` work after the command**, as the docs always showed
+  (`zentinel run --config ci.toml`), for `check`, `run` and `list-mutants`.
+- **`--root` handling.** A root that does not exist crashed `run`,
+  `list-mutants`, `doctest` and the AI commands with an error trace; a
+  relative `--root ../x` or a symlinked root was refused with a misleading
+  `--config` message. Every command now resolves the root the same way and
+  reports `--root: could not open <path>`.
+- **Config diagnostics** name the config path, the line and the key on every
+  command. A config that is a directory, unreadable or over 1 MiB is
+  `ZNTL_CONFIG_IO_FAILED` instead of "not found". `check` no longer passes a
+  config `run` refuses (a missing `project.root`, an `output_dir` behind a
+  symlink).
+- **`init` cannot write a config `check` rejects.** Names and commands are
+  TOML-escaped (`--name 'my\proj'`), `--test-command` must satisfy the command
+  grammar, and "created zentinel.toml" is printed only after a successful
+  write. Name inference reads only the top-level `.name` of `build.zig.zon`.
+- **Diff-scoped runs lost files.** `--changed-only`/`--diff` dropped any path
+  git quotes (spaces, quotes, non-ASCII) and never saw untracked new files;
+  `--scope-files ./src/a.zig` matched nothing.
+- **Source discovery.** An unreadable directory anywhere under the project
+  root crashed `run` and `list-mutants`. Directories that `exclude` covers or
+  no `include` pattern reaches are no longer opened, and an unreadable source
+  directory is `ZNTL_SOURCE_READ_FAILED`. `exclude = ["src/gen"]` (no `/**`)
+  now excludes the directory, a `**`-heavy pattern no longer takes exponential
+  time, and a POSIX file name containing `\` is found.
+- **The stale-workspace sweep no longer follows a symlinked `.zig-cache`**,
+  where it deleted `run_*` directories outside the project.
+- **`backend.default` and `project.name`.** `list-mutants` uses
+  `backend.default` when `--backend` is not given; an omitted `project.name`
+  defaults to the project directory name, as documented.
+- **Experimental ZIR backend.** `list-mutants --backend zir` ignored
+  `[mutators] enabled` and `--operator`, and dropped operators in struct field
+  defaults, field types and container-level `comptime` blocks. `--backend zir`
+  is now itself the opt-in, a file AstGen rejects is reported and skipped
+  instead of aborting the listing, and a site ZIR does not recover is reported
+  rather than silently missing.
+- **Zig version check.** `0.1_7.1` and `00.017.001` were read as the pinned
+  release; every version failure now says how to fix it.
+- The `list-mutants` text listing stays one line per mutant when an original
+  spans several lines. A top-level `-h` prints help.
 
 ### Added
 
