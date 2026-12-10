@@ -87,6 +87,11 @@ change between minor versions; breaking changes are called out here.
   `.zig-cache`/`zig-out` was therefore hashed, so each run changed the key the
   next run looked up. Paths are now compared and hashed with `/` on every
   platform.
+- **`zentinel version` works on macOS.** It probed Zig with the process's
+  working directory passed as a directory handle, which macOS's spawn rejects:
+  a Debug build panicked and a release build reported
+  `ZNTL_ZIG_NOT_FOUND` with Zig installed. The same happened to any command
+  whose `--root` could not be opened.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

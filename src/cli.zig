@@ -376,6 +376,18 @@ fn loadProjectConfig(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, global
     return .{ .path = path, .bytes = bytes, .cfg = cfg };
 }
 
+/// The working directory to give a child that should run in `dir`.
+///
+/// The process's own working directory is passed as `.inherit`, never as a
+/// directory handle: `std.Io.Dir.cwd()` is the `AT_FDCWD` pseudo-handle on
+/// POSIX, and the Darwin spawn path hands the handle to
+/// `posix_spawn_file_actions_addfchdir_np`, which rejects it with `EBADF`. That
+/// was a panic in a Debug build and a spurious "zig not found" otherwise, for
+/// `zentinel version` and for any command whose `--root` could not be opened.
+fn childCwd(dir: std.Io.Dir) std.process.Child.Cwd {
+    return if (dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = dir };
+}
+
 /// Run `zig version` and classify the result. Any failure to obtain a version
 /// (executable missing, non-zero exit, empty output) is reported as not found.
 ///
@@ -391,7 +403,7 @@ fn discoverZig(gpa: std.mem.Allocator, io: std.Io, cwd_dir: std.Io.Dir, parent_e
     defer env.deinit();
     const result = std.process.run(gpa, io, .{
         .argv = &.{ "zig", "version" },
-        .cwd = .{ .dir = cwd_dir },
+        .cwd = childCwd(cwd_dir),
         .environ_map = &env,
         .stdout_limit = zig_version_output_limit,
         .stderr_limit = zig_version_output_limit,

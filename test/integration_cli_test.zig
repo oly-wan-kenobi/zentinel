@@ -212,6 +212,23 @@ test "check and version reject arguments they do not own" {
     try expectOk(try zentinel(a, tmp.dir, &.{ "check", "--no-color" }));
 }
 
+// `version` probes Zig from the process's own working directory. Handing that
+// pseudo directory handle to the spawner panicked on macOS (Debug) or reported
+// Zig as missing (release); Linux happened to tolerate it.
+test "regression: version finds the Zig on PATH from the process's own directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out = try zentinel(a, tmp.dir, &.{"version"});
+    try expectOk(out);
+    try expectContains(out.stdout, "zentinel ");
+    try expectAbsent(out.stderr, "ZNTL_ZIG_NOT_FOUND");
+    try expectNoTrace(out.stderr);
+}
+
 test "top-level -h prints help and an unknown short option is rejected as an option" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
