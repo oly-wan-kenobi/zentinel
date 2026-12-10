@@ -151,14 +151,16 @@ zentinel must support local/offline model providers before remote-only workflows
 
 Provider modes:
 
-| Mode | Network | Use Case |
-| --- | --- | --- |
-| `disabled` | None | Default deterministic runs. |
-| `local` | None | Offline explanations through a local model adapter. |
-| `remote` | Provider-specific | Explicit opt-in for remote models. |
-| `stub` | None | Tests and deterministic snapshots. |
+| Mode | Network | Use Case | Adapter in this version |
+| --- | --- | --- | --- |
+| `disabled` | None | Default deterministic runs. | Not applicable |
+| `local` | None | Offline explanations through a local model adapter. | None yet |
+| `remote` | Provider-specific | Explicit opt-in for remote models. | None yet |
+| `stub` | None | Tests and deterministic snapshots. | Built in |
 
 The default test suite uses only `stub`.
+
+A mode without an adapter is never served by another provider. Selecting `local` or `remote` fails with `ZNTL_AI_PROVIDER_UNAVAILABLE` (after the `remote_allowed` policy check for `remote`) instead of returning stub output that would look like a model's answer.
 
 ## Privacy Guarantees
 
@@ -172,9 +174,13 @@ zentinel must:
 - include only the minimum source context needed for the selected flow
 - store AI output separately from deterministic evidence
 
-The default redaction patterns are exactly `["(?i)api[_-]?key", "(?i)token"]` unless config overrides them.
+Every successful AI command shows the active provider mode as one stderr line, `note: advisory AI provider: <mode>`, in text and JSON output alike. stdout carries only the advisory body.
 
-Prompt construction must reject content containing configured secret patterns.
+The default redaction patterns are exactly `["(?i)api[_-]?key", "(?i)token"]` unless config overrides them. A pattern names a secret-bearing key and redacts the value assigned to it; ordinary paths and code that merely contain the word are left intact (`docs/AI_CONTEXT_SCHEMA.md`, Privacy Requirements).
+
+The privacy controls fail closed. A `zentinel.toml` that exists but is invalid or unreadable is a config error for AI commands, so configured redaction patterns are never silently replaced by defaults. Prompt construction redacts the values of configured secret keys, built-in secret value shapes, and absolute paths, and the context validation gate rejects a packet in which an absolute path survived (`ZNTL_AI_CONTEXT_INVALID`); nothing is sent to a provider in that case.
+
+Text output escapes control characters, and a report whose echoed fields carry them is rejected with `ZNTL_AI_REPORT_INVALID`, so neither a report nor a provider response can drive the terminal.
 
 ## Advisory Labels
 
@@ -192,7 +198,7 @@ possibly_equivalent
 unclear
 ```
 
-`zentinel doctest explain` reuses the generic explain response schema and may also use doctest labels:
+`zentinel doctest explain` and `zentinel doctest explain-survivor` reuse the generic explain response schema and may also use doctest labels:
 
 ```text
 doctest_output_mismatch
@@ -203,7 +209,7 @@ doctest_survivor_missing_assertion
 unclear
 ```
 
-Labels are hints for humans. They do not alter result status.
+Labels are hints for humans. They do not alter result status. A mutation AI command rejects a response that carries a doctest-only label (`ZNTL_AI_RESPONSE_INVALID`).
 
 ## Output Placement
 

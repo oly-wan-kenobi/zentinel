@@ -62,7 +62,7 @@ test "explain rejects an out-of-range report integer instead of panicking" {
     };
     // A clean invalid-report failure, never a panic (which would abort the test
     // process with exit 134 before this assertion is reached).
-    try expectError(error.AiReportNotFound, command.run(a, input, .json));
+    try expectError(error.AiReportInvalid, command.run(a, input, .json));
 }
 
 test "explain rejects a non-integer report integer instead of treating it as zero" {
@@ -92,17 +92,19 @@ test "explain rejects a non-integer report integer instead of treating it as zer
         .report_json = malicious,
         .settings = stubSettings(),
     };
-    try expectError(error.AiReportNotFound, command.run(a, input, .json));
+    try expectError(error.AiReportInvalid, command.run(a, input, .json));
 }
 
-test "review-tests redacts secret-shaped report ids before echoing them into clusters (F-4)" {
+test "review-tests rejects a secret-shaped report id instead of echoing it into clusters (F-4)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     // Untrusted report whose survivor id embeds a GitHub-token-shaped secret. The
-    // `m_` prefix passes response validation, but the secret must not reach the
-    // rendered review output (the leak this stub previously had).
+    // id does not match the report/schema pattern `^m_[A-Za-z0-9]+$`, so the
+    // report is rejected as invalid before anything is rendered. (This test used
+    // to expect a redacted `m_[REDACTED]` id in the output; that output did not
+    // validate against schemas/ai.review_tests.response.v1.schema.json.)
     const leaky =
         \\{
         \\  "mutants": [
@@ -148,11 +150,8 @@ test "review-tests redacts secret-shaped report ids before echoing them into clu
         .report_json = leaky,
         .settings = stubSettings(),
     };
-    const outcome = try command.run(a, input, .json);
-    try expectEqual(@as(u8, 0), outcome.exit_code);
-    // The secret is gone; a redacted id (m_ prefix preserved) remains.
-    try expect(std.mem.find(u8, outcome.body, github_secret) == null);
-    try expect(std.mem.find(u8, outcome.body, "m_") != null);
+    try expect(std.mem.find(u8, leaky, github_secret) != null);
+    try expectError(error.AiReportInvalid, command.run(a, input, .json));
 }
 
 test "explain still succeeds on a valid in-range report" {
@@ -328,17 +327,24 @@ test "explain redacts secrets in the report mutant id and operator" {
     try expect(std.mem.find(u8, ctx_json, "/Users/victim") == null);
     try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
 
-    // (2) The deterministic stub advisory rendered to stdout must not leak them
-    //     either (it echoes id/operator into its summary).
-    const input = command.Input{
+    // (2) A path is not a mutant id (`^m_[A-Za-z0-9]+$`): the command rejects the
+    //     report as invalid instead of rendering an advisory about it. (This test
+    //     used to expect a rendered answer carrying a redacted id, which did not
+    //     validate against the context schema.)
+    var input = command.Input{
         .flow = .explain,
         .mutant_ref = "1",
         .provider_override = null,
         .report_json = id_operator_leak_report,
         .settings = stubSettings(),
     };
+    try expectError(error.AiReportInvalid, command.run(a, input, .json));
+
+    // (3) With a well-formed id, the deterministic stub advisory rendered to
+    //     stdout must not leak the secret-shaped operator it echoes.
+    input.report_json = try std.mem.replaceOwned(u8, a, id_operator_leak_report, "/Users/victim/.aws/credentials", "m_leak");
     const outcome = try command.run(a, input, .json);
-    try expect(std.mem.find(u8, outcome.body, "/Users/victim") == null);
+    try expect(std.mem.find(u8, outcome.body, "m_leak") != null);
     try expect(std.mem.find(u8, outcome.body, "sk-ant-api03-LEAKEDSECRET01234567") == null);
 }
 
@@ -507,7 +513,7 @@ test "explain rejects mutants without structured command evidence instead of fab
     ;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, missing_command_report, .{});
     const mutant = parsed.object.get("mutants").?.array.items[0];
-    try expectError(error.AiReportNotFound, command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings()));
+    try expectError(error.AiReportInvalid, command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings()));
 }
 
 test "explain rejects partial command result evidence instead of defaulting fields" {
@@ -555,7 +561,7 @@ test "explain rejects partial command result evidence instead of defaulting fiel
     ;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, partial_command_report, .{});
     const mutant = parsed.object.get("mutants").?.array.items[0];
-    try expectError(error.AiReportNotFound, command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings()));
+    try expectError(error.AiReportInvalid, command.buildPromptValue(a, .explain, .stub, mutant, parsed, stubSettings()));
 }
 
 test "explain on an invalid (empty-commands) mutant builds context instead of reporting report-not-found" {
@@ -724,7 +730,7 @@ test "doctest explain rejects an out-of-range case line instead of panicking" {
         .report_json = malicious,
         .settings = stubSettings(),
     };
-    try expectError(error.AiReportNotFound, doctest_command.run(a, input, .json));
+    try expectError(error.AiReportInvalid, doctest_command.run(a, input, .json));
 }
 
 test "doctest survivor context redacts absolute paths and secret tokens in every field (F-4)" {

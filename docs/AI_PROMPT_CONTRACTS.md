@@ -13,7 +13,9 @@ AiProvider
 └─ complete(request) -> response
 ```
 
-Provider adapters must not receive raw project data except through a registered AI context schema. Mutation AI flows use `docs/AI_CONTEXT_SCHEMA.md` and `schemas/ai.context.v1.schema.json`. Doctest AI flows use `docs/DOCTEST_AI_INTEGRATION.md` and the future `schemas/ai.doctest.context.v1.schema.json`.
+Provider adapters must not receive raw project data except through a registered AI context schema. Mutation AI flows use `docs/AI_CONTEXT_SCHEMA.md` and `schemas/ai.context.v1.schema.json`. Doctest AI flows use `docs/DOCTEST_AI_INTEGRATION.md` and `schemas/ai.doctest.context.v1.schema.json`.
+
+Only the `stub` mode has a provider adapter in this version. `local` and `remote` are valid mode names for config and `--ai-provider`, and `remote` is still gated by `ai.remote_allowed`, but selecting either fails with `ZNTL_AI_PROVIDER_UNAVAILABLE` before any report is read or prompt is built. A mode without an adapter must never be served by the stub.
 
 The `context` object in a prompt request is an embedded registered context payload, not an untyped object. `zentinel.ai.prompt.v1` must discriminate by `context.schema_version`:
 
@@ -265,14 +267,18 @@ The response validator must reject:
 
 - invalid JSON
 - unknown schema version
-- unknown classification
+- a field whose JSON type differs from the response schema (a number or object where a string is required, a non-string array element); a wrongly typed field is never coerced or treated as empty
+- unknown classification, including a doctest-only label on a mutation command: `zentinel explain` accepts only the mutation labels, while `zentinel doctest explain` and `doctest explain-survivor` reuse the generic explain schema and may also use the doctest labels (`docs/AI_ASSISTED_UX.md`, Advisory Labels)
 - unknown confidence
 - more than three suggestions for a single mutant
 - fields that attempt to set result status
 - text containing hidden tool instructions
+- text containing control characters (anything below `0x20` other than newline and tab, or `0x7f`), which includes ANSI escape sequences
 - target paths outside project-relative paths
 
-Rejected AI output is reported as advisory failure and does not fail the deterministic mutation run unless the user invoked an AI-only command.
+Hidden-instruction matching is done on normalized text so it cannot be sidestepped by formatting: ASCII case is ignored, any run of whitespace (including Unicode spaces) matches one marker space, and invisible characters (zero-width spaces and joiners, directional marks, the word joiner, the BOM, the soft hyphen) are skipped. The chat role labels `system:` and `assistant:` are rejected only where a role label can stand — at the start of the text or a line, after an opening quote, bracket, or markup marker, or after sentence punctuation followed by a space — so ordinary prose such as `the type system: ...` or `filesystem: ...` is accepted. Every free-text field is checked, including `evidence_refs[].kind` and `evidence_refs[].ref`.
+
+Rejected AI output is reported as advisory failure (`ZNTL_AI_RESPONSE_INVALID`) and does not fail the deterministic mutation run unless the user invoked an AI-only command. `ZNTL_AI_RESPONSE_INVALID` is used only for provider output: a malformed report is `ZNTL_AI_REPORT_INVALID`, and a context that fails its validation gate is `ZNTL_AI_CONTEXT_INVALID`.
 
 ## Prompt Safety
 
@@ -292,14 +298,22 @@ Prompts must not include:
 
 ## Stub Provider
 
-The stub provider is required for tests. It returns deterministic responses based on operator and result:
+The stub provider is required for tests. It returns deterministic responses based on operator and result. Only a survived mutant is classified; the operator name is matched by substring, first match wins, in this order:
 
 ```text
-comparison_boundary + survived -> boundary_missing
-optional_null_check + survived -> null_path_missing
-error_catch_unreachable + survived -> error_path_missing
-otherwise -> unclear
+survived + operator contains "comparison" or "boundary" -> boundary_missing
+survived + operator contains "optional" or "null"       -> null_path_missing
+survived + operator contains "errdefer" or "cleanup"    -> cleanup_path_missing
+survived + operator contains "error"                    -> error_path_missing
+survived + operator contains "logical" or "boolean"     -> logical_case_missing
+survived + operator contains "comptime"                 -> comptime_case_missing
+survived + operator contains "literal" or "constant"    -> constant_case_missing
+otherwise (any other operator, or any non-survived status) -> unclear
 ```
+
+So `comparison_boundary`, `optional_null_check`, and `error_catch_unreachable` survivors map to `boundary_missing`, `null_path_missing`, and `error_path_missing`.
+
+The stub's wording follows the deterministic status and never recommends a test the evidence does not call for. For a classified survivor it names the gap and suggests a test for that case. For an unclassified survivor it says it cannot name the missing case and suggests reviewing the mutant diff. For a `killed` mutant it says the existing tests already detect the change and that no new test is needed. For any other status (`compile_error`, `timeout`, `skipped`, `invalid`, ...) it says the run produced no test verdict and points at the command evidence. `review-tests` clusters only survivors; survivors the stub cannot classify are reported as one `unclear` cluster for review rather than as a named gap.
 
 The stub provider must be sufficient for snapshot tests of AI command output.
 

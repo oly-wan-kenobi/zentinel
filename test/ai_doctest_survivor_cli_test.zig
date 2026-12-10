@@ -282,7 +282,7 @@ test "survivor AI rejects unknown runner evidence status and failure kind" {
         \\  }
         \\}
     );
-    try expectError(error.AiReportNotFound, dc.buildSurvivorContextValue(arena, .stub, bad_status, settings()));
+    try expectError(error.AiReportInvalid, dc.buildSurvivorContextValue(arena, .stub, bad_status, settings()));
 
     const bad_failure_kind = parseValue(arena,
         \\{
@@ -319,7 +319,7 @@ test "survivor AI rejects unknown runner evidence status and failure kind" {
         \\  }
         \\}
     );
-    try expectError(error.AiReportNotFound, dc.buildSurvivorContextValue(arena, .stub, bad_failure_kind, settings()));
+    try expectError(error.AiReportInvalid, dc.buildSurvivorContextValue(arena, .stub, bad_failure_kind, settings()));
 }
 
 // 6. resolution rejects non-survived and unknown refs.

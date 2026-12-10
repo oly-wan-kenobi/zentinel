@@ -346,9 +346,21 @@ What `formats` does and does not control:
 | `provider` | enum | `disabled` | `disabled`, `stub`, `local`, or `remote`. |
 | `remote_allowed` | bool | `false` | Must be `true` before persisted config may select `provider = "remote"`. |
 | `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. |
-| `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Regex patterns to redact. |
+| `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Key-name patterns whose assigned values are redacted from prompt payloads. |
 
 The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to `["(?i)api[_-]?key", "(?i)token"]`; agents must not silently add broader patterns without an explicit docs and snapshot update because redaction changes prompt payloads.
+
+`redact_patterns` entries use a small, fixed subset of regex syntax, not a general regex engine:
+
+```text
+pattern = [ "(?i)" ] part { part }
+part    = literal | "[_-]?"
+literal = one or more of A-Z a-z 0-9 _ -
+```
+
+`(?i)` makes the pattern case-insensitive and `[_-]?` matches an optional `_` or `-`. A pattern must contain at least one literal and must not end in `[_-]?`. Groups, alternation, quantifiers, anchors, character classes other than `[_-]?`, escapes, `.`, and whitespace are not supported. Config validation compiles every entry and rejects an unsupported one with `ZNTL_CONFIG_INVALID_VALUE` on `ai.redact_patterns`, so `zentinel check` never accepts a pattern the AI commands cannot apply.
+
+A pattern names a secret-bearing key, not a secret value. It redacts the value assigned to any key whose name contains a match (`API_KEY=...`, `token: "..."`, `"authToken": "..."`), keeps the key, and leaves every other occurrence of the word alone, so `src/tokenizer.zig` or a variable named `token` is not rewritten. The exact assignment shapes, the built-in secret-value shapes that need no configuration, and absolute-path normalization are specified in `docs/AI_CONTEXT_SCHEMA.md` (Privacy Requirements).
 
 ## Validation Rules
 
@@ -362,6 +374,7 @@ Config validation must reject:
 - `baseline_required = false`
 - empty test command list
 - invalid test command syntax
+- an `ai.redact_patterns` entry outside the supported pattern syntax, reported as `ZNTL_CONFIG_INVALID_VALUE`
 - `ai.provider = "remote"` unless `ai.remote_allowed = true`, reported as `ZNTL_CONFIG_INVALID_VALUE`
 - output directory outside project root unless explicitly allowed by future policy
 - cache directory outside project root (`cache.directory` absolute or containing `..`)

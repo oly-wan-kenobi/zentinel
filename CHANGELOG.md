@@ -232,6 +232,65 @@ change between minor versions; breaking changes are called out here.
 - **A `.zig-cache` that is a symlink out of the project stops the run** (exit
   `4`, `ZNTL_SANDBOX_CREATE_FAILED`, naming the link) before any command runs.
   The run used to continue, classify every mutant `invalid`, and exit `0`.
+- **Advisory AI commands load real reports and name the real problem.** The
+  report an AI command reads was capped at 1 MiB, which a few hundred mutants
+  exceed, and every load failure, including a report that was merely too
+  large or not JSON, was reported as `ZNTL_AI_REPORT_NOT_FOUND` or blamed on
+  the provider as `ZNTL_AI_RESPONSE_INVALID`. The limit is now 256 MiB and
+  each cause has its own code: `ZNTL_AI_REPORT_NOT_FOUND`,
+  `ZNTL_AI_REPORT_UNREADABLE`, `ZNTL_AI_REPORT_TOO_LARGE`,
+  `ZNTL_AI_REPORT_INVALID`, and `ZNTL_AI_CONTEXT_INVALID` for a context that
+  fails zentinel's own gate. Failures print `error[<CODE>]: <message>`.
+- **AI redaction no longer rewrites ordinary paths and code, and its bypasses
+  are closed.** The default patterns masked the word wherever it appeared, so
+  `src/tokenizer.zig` became `src/[REDACTED]izer.zig` (in AI output and in
+  ordinary CLI diagnostics), `sk-` matched inside words, and an absolute path
+  swallowed the argument after it. Absolute paths written as `//home/...`,
+  `-I/abs`, `~user/...`, a single segment such as `/workspace`, or a UNC path
+  were not normalized, and a PEM private key leaked when it was truncated or
+  split across diff lines. A `redact_patterns` entry now redacts the value
+  assigned to a matching key (`API_KEY=...`, `"token": "..."`) and keeps the
+  key; built-in secret shapes need a word start; the context gate rejects any
+  surviving absolute path. Redaction is linear in its input (a crafted report
+  could make PEM matching quadratic). **Behavior change:** a configured
+  pattern no longer masks an arbitrary word outside an assignment.
+- **A broken `zentinel.toml` is a config error for AI commands.** Without
+  `--config`, an invalid or unreadable `zentinel.toml` was silently ignored,
+  so the command ran with the project's `redact_patterns` dropped. It now
+  fails like `check` and `run` do.
+- **`zentinel check` rejects `ai.redact_patterns` the AI commands cannot
+  apply.** An unsupported pattern passed `check` and then failed every AI
+  command with a provider error. Config validation now compiles each pattern
+  and reports `ZNTL_CONFIG_INVALID_VALUE`, for every command that loads the
+  config. CONFIG_SPEC documents the supported syntax instead of promising
+  general regex.
+- **`--ai-provider local` and `remote` no longer answer with stub output.**
+  No adapter exists for them yet, and the stub answered silently in their
+  place. They now fail with `ZNTL_AI_PROVIDER_UNAVAILABLE`, and every
+  successful AI command names the active provider mode on stderr
+  (`note: advisory AI provider: stub`). stdout is unchanged.
+- **AI refs resolve to exactly one entry, and report values are validated
+  rather than echoed or defaulted.** `doctest explain` ignored the label of a
+  source ref and picked the first of several matching cases; mutant refs
+  accepted `01`, `+1` and `1_0`. A case `status` from the report was printed
+  verbatim, terminal control characters in a report reached the terminal, and
+  a missing or mistyped number became `0`. Ambiguous or malformed refs now fail
+  with the documented not-found code, and a report with a missing, mistyped,
+  out-of-enum or control-character field is `ZNTL_AI_REPORT_INVALID`.
+- **Doctest AI subcommands validate their arguments.** `doctest suggest <dir>`
+  was accepted, `suggest-missing <path>` and `--file` on `suggest` / `explain`
+  were silently ignored, and a missing or non-JSON `--input-report` for
+  `suggest` was dropped. Each is now an error. `doctest explain` with no saved
+  report says how to produce one.
+- **AI response validation is strict.** Wrongly typed fields are rejected
+  instead of coerced, hidden-instruction markers are matched after whitespace
+  and invisible-character normalization, control characters are rejected,
+  `zentinel explain` no longer accepts doctest-only labels, and prose such as
+  "the type system: ..." is no longer mistaken for a role label.
+  `review-snapshot` no longer calls an empty actual output a wording change,
+  the stub no longer tells you to add a test for a mutant that is already
+  killed, and `privacy.redactions_applied` now records redactions made in
+  `result.skip_reason`.
 
 ### Added
 
