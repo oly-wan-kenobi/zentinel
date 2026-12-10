@@ -458,15 +458,25 @@ pub fn hashProjectTree(
             }
             return false;
         }
-        fn add(self: @This(), path: []const u8, kind: Kind, target: []const u8) !void {
-            if (self.isSkipped(path)) return;
-            const owned = try self.gpa.dupe(u8, path);
+        fn add(self: @This(), native_path: []const u8, kind: Kind, target: []const u8) !void {
+            const owned = try self.gpa.dupe(u8, native_path);
             errdefer self.gpa.free(owned);
+            // The walker yields the platform's separator. The skip list, the
+            // sort order and the digest use `/`, so a Windows path is rewritten;
+            // on POSIX a backslash is an ordinary file-name byte and stays.
+            if (std.Io.Dir.path.sep == '\\') std.mem.replaceScalar(u8, owned, '\\', '/');
+            if (self.isSkipped(owned) or (kind == .dir and self.holdsSkipped(owned))) {
+                self.gpa.free(owned);
+                return;
+            }
+            // Reserve first: once the item is listed the caller frees its
+            // strings, so nothing may fail after that.
+            try self.items.ensureUnusedCapacity(self.gpa, 1);
+            try self.occupied.ensureUnusedCapacity(self.gpa, 1);
             const owned_target = try self.gpa.dupe(u8, target);
-            errdefer self.gpa.free(owned_target);
-            try self.items.append(self.gpa, .{ .path = owned, .kind = kind, .target = owned_target });
+            self.items.appendAssumeCapacity(.{ .path = owned, .kind = kind, .target = owned_target });
             // `owned` outlives the map (both are freed together by the caller).
-            if (std.Io.Dir.path.dirname(owned)) |parent| try self.occupied.put(self.gpa, parent, {});
+            if (std.Io.Dir.path.dirname(owned)) |parent| self.occupied.putAssumeCapacity(parent, {});
         }
         fn file(self: @This(), path: []const u8) !void {
             try self.add(path, .file, "");
@@ -475,7 +485,6 @@ pub fn hashProjectTree(
             try self.add(path, .link, target);
         }
         fn dir(self: @This(), path: []const u8) !void {
-            if (self.holdsSkipped(path)) return;
             try self.add(path, .dir, "");
         }
         fn skipped(_: @This(), _: []const u8, _: SkipReason) !void {}

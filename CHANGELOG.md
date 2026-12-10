@@ -81,6 +81,12 @@ change between minor versions; breaking changes are called out here.
   than 256 levels is now refused with `ZNTL_BACKEND_PARSE_ERROR`
   (`nesting_too_deep`, exit `2`); list it under `project.exclude` to mutate
   the rest of the project.
+- **On Windows, zentinel's own output no longer defeats the result cache.**
+  The cache key skips `report.output_dir` and `cache.directory`, but compared
+  paths with `/` while Windows yields `\`. A report or cache directory outside
+  `.zig-cache`/`zig-out` was therefore hashed, so each run changed the key the
+  next run looked up. Paths are now compared and hashed with `/` on every
+  platform.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now
