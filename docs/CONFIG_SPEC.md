@@ -32,12 +32,20 @@ Phase 0 config parsing uses the deterministic in-tree TOML subset required by `d
 
 Supported syntax:
 
-- tables such as `[project]`
+- tables such as `[project]` (whitespace inside the brackets is allowed: `[ project ]`)
 - string values
 - boolean values
 - integer values
 - arrays of strings
 - comments beginning with `#`
+
+The subset is strict where TOML is strict, so a config zentinel accepts means the same thing to any TOML reader:
+
+- a table header stands alone on its line (`[project] name = "x"` is an error) and each table may be defined once;
+- every key belongs to a table; a key before the first header is rejected;
+- an unknown table is rejected even when it holds no key;
+- an integer has no leading zeros (`007` is an error);
+- a string holds no raw control bytes (NUL, a raw newline, ESC, ...); write an escape instead.
 
 Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG_INVALID_VALUE`; agents must not add a TOML dependency only to support syntax outside this subset.
 
@@ -261,6 +269,8 @@ Semantics:
 - quoting only groups literal text; it does not enable shell expansion
 - backslash escaping is valid only inside quoted fields and only for `\`, `'`, `"`, and a literal space
 - unmatched quotes, trailing escapes, and unsupported escapes are invalid command syntax
+- a field is exactly one `bare`, one `single_quoted` or one `double_quoted` token, as the grammar says: `bu"il"d`, `"a"'b'` and an unescaped quote of the other kind inside a quoted field (`"it's"`) are invalid. Write `"it\'s"`.
+- control bytes (NUL, newline, carriage return, DEL, ...) are invalid everywhere; a tab is spacing between fields and literal text inside a quoted field. The operating system's argv is NUL-terminated, so a NUL would silently truncate the argument the config shows.
 
 The parser rejects shell features instead of approximating them:
 
@@ -268,7 +278,7 @@ The parser rejects shell features instead of approximating them:
 - redirects: `<`, `>`
 - command substitution or variable expansion: `$`, backtick
 - glob expansion: `*`, `?`, `[`, `]`, `{`, `}`
-- environment-variable assignment prefixes such as `FOO=bar zig test`
+- environment-variable assignment prefixes such as `FOO=bar zig test`: a first field of the form `NAME=...` where `NAME` is a valid variable name (`[A-Za-z_][A-Za-z0-9_]*`). A path that merely contains `=` (`./a=b/zig`) is an ordinary command.
 - command grouping or subshell syntax: `(`, `)`
 - command chaining such as `&&`, `||`, or `;`
 
@@ -293,7 +303,7 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Enables deterministic cache. |
-| `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root. Must stay within the project root: an absolute path or a `..` segment is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
+| `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root, stored in canonical form (`./x/` is `x`). Must stay within the project root and must not be the project root itself: an absolute path, a `..` segment, an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
 
 ## Report Section
 
@@ -318,8 +328,8 @@ The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to 
 
 Config validation must reject:
 
-- unknown top-level sections
-- unknown keys
+- unknown top-level sections, including an empty one
+- unknown keys, and keys outside any section
 - unsupported Zig version values
 - experimental backend without opt-in
 - negative timeouts
@@ -329,6 +339,10 @@ Config validation must reject:
 - `ai.provider = "remote"` unless `ai.remote_allowed = true`, reported as `ZNTL_CONFIG_INVALID_VALUE`
 - output directory outside project root unless explicitly allowed by future policy
 - cache directory outside project root (`cache.directory` absolute or containing `..`)
+- an output or cache directory that is the project root itself (empty or `.`)
+- an empty `project.root`
+- an `include` or `exclude` pattern that is empty or uses `?`, `[`, `]`, `{` or `}`
+- an empty `report.formats`
 - mutator names not defined in `MUTATOR_SPEC.md`
 - non-positive worker counts
 - a `test.env_passthrough` entry that is empty or carries `=`

@@ -38,6 +38,7 @@ INTERNAL
 | `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | Command is recognized from the roadmap but not implemented in the current phase. |
 | `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated, or missing a value. |
 | `ZNTL_CONFIG_NOT_FOUND` | Config | Config path does not exist. |
+| `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, or it is larger than the 1 MiB config limit), or `init` could not write `zentinel.toml`. |
 | `ZNTL_CONFIG_PARSE_ERROR` | Config | Config syntax is invalid. |
 | `ZNTL_CONFIG_UNKNOWN_KEY` | Config | Config contains an unsupported section or key. |
 | `ZNTL_CONFIG_INVALID_VALUE` | Config | Config value has wrong type or unsupported enum value. |

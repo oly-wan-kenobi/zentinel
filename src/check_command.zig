@@ -55,7 +55,8 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
     var cdiag: config.Diagnostic = .{};
     const cfg = config.load(arena, source, &cdiag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Invalid => return fail(cdiag.code.token(), try configMessage(arena, cdiag)),
+        // The one rendering every command prints: path, line and key.
+        error.Invalid => return fail(cdiag.code.token(), try config.formatDiagnostic(arena, input.config_path, cdiag)),
     };
 
     // 3. Zig version policy: missing or unsupported Zig is a fatal environment error.
@@ -71,12 +72,12 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
     // 4. Include/exclude paths must stay within the project root.
     for (cfg.include) |p| {
         if (config.isOutsideRoot(p)) {
-            return fail(config.Code.invalid_value.token(), try arena.print("include path escapes the project root: {s}", .{p}));
+            return fail(config.Code.invalid_value.token(), try arena.print("{s}: include path escapes the project root: {s} [project.include]", .{ input.config_path, p }));
         }
     }
     for (cfg.exclude) |p| {
         if (config.isOutsideRoot(p)) {
-            return fail(config.Code.invalid_value.token(), try arena.print("exclude path escapes the project root: {s}", .{p}));
+            return fail(config.Code.invalid_value.token(), try arena.print("{s}: exclude path escapes the project root: {s} [project.exclude]", .{ input.config_path, p }));
         }
     }
 
@@ -86,7 +87,7 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
         switch (try command.parse(arena, c)) {
             .ok => {},
             .invalid => |reason| {
-                const msg = try arena.print("invalid test command syntax ({s}): {s}", .{ @tagName(reason), c });
+                const msg = try arena.print("{s}: invalid test command syntax ({s}): {s} [test.commands]", .{ input.config_path, @tagName(reason), c });
                 return fail(config.Code.invalid_command.token(), msg);
             },
         }
@@ -111,14 +112,4 @@ pub fn missingSibling(arena: std.mem.Allocator, cfg: config.Config, probe: Sibli
         }
     }
     return null;
-}
-
-fn configMessage(arena: std.mem.Allocator, diag: config.Diagnostic) std.mem.Allocator.Error![]const u8 {
-    if (diag.line > 0) {
-        return arena.print("{s} (line {d})", .{ diag.message, diag.line });
-    }
-    if (diag.section.len > 0 and diag.key.len > 0) {
-        return arena.print("{s} [{s}.{s}]", .{ diag.message, diag.section, diag.key });
-    }
-    return arena.dupe(u8, diag.message);
 }
