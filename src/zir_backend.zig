@@ -107,8 +107,11 @@ fn expectedAstTag(t: std.zig.Zir.Inst.Tag) ?std.zig.Ast.Node.Tag {
     };
 }
 
-/// AST node tags AstGen uses as a declaration base (`decl_node_index`), which a
-/// `pl_node.src_node` offset is measured from.
+/// AST node tags AstGen always uses as a source baseline (`GenZir.src_baseline`),
+/// which a `pl_node.src_node` offset is measured from. Baselines that depend on
+/// a node's position rather than its tag -- a container-level `comptime` block,
+/// a container's first field, its backing/tag type argument -- are added by
+/// `markContainerBaselines`.
 fn isDeclBase(t: std.zig.Ast.Node.Tag) bool {
     return switch (t) {
         .root,
@@ -137,6 +140,72 @@ fn isDeclBase(t: std.zig.Ast.Node.Tag) bool {
         => true,
         else => false,
     };
+}
+
+fn nodeIndex(node: std.zig.Ast.Node.Index) usize {
+    return @intCast(@backingInt(node));
+}
+
+/// Mark the position-dependent baselines of one container's member list
+/// (std.zig.AstGen, pinned Zig): every container-level `comptime` block is its
+/// own baseline, and the FIRST field is the baseline for the type, alignment
+/// and default-value expressions of ALL the container's fields. Records the
+/// comptime-block members in `comptime_members` (they are comptime-evaluated
+/// by definition, with no `block_comptime` instruction to confirm them).
+fn markMemberBaselines(
+    arena: std.mem.Allocator,
+    tree: std.zig.Ast,
+    members: []const std.zig.Ast.Node.Index,
+    is_base: []bool,
+    comptime_members: *std.ArrayList(std.zig.Ast.Node.Index),
+) std.mem.Allocator.Error!void {
+    var seen_field = false;
+    for (members) |member| {
+        switch (tree.nodeTag(member)) {
+            .@"comptime" => {
+                is_base[nodeIndex(member)] = true;
+                try comptime_members.append(arena, member);
+            },
+            .container_field_init, .container_field_align, .container_field => {
+                if (seen_field) continue;
+                seen_field = true;
+                is_base[nodeIndex(member)] = true;
+            },
+            else => {},
+        }
+    }
+}
+
+/// Complete `is_base` with the baselines `isDeclBase` cannot know from a tag
+/// alone, for the file root and every container declaration: see
+/// `markMemberBaselines`, plus the container's argument node (a packed struct's
+/// backing integer, an enum's or union's tag type), which is the baseline for
+/// that one expression. Without these, an operator in a field default
+/// (`x: u32 = 1 + 2`), a field type (`[n - 1]u8`) or a container-level
+/// `comptime { ... }` block resolved to no source node and was dropped as if it
+/// were compiler-injected.
+fn markContainerBaselines(
+    arena: std.mem.Allocator,
+    tree: std.zig.Ast,
+    is_base: []bool,
+    comptime_members: *std.ArrayList(std.zig.Ast.Node.Index),
+) std.mem.Allocator.Error!void {
+    try markMemberBaselines(arena, tree, tree.rootDecls(), is_base, comptime_members);
+    var buf: [2]std.zig.Ast.Node.Index = undefined;
+    var n: u32 = 0;
+    while (n < tree.nodes.len) : (n += 1) {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(n));
+        const decl = tree.fullContainerDecl(&buf, node) orelse continue;
+        if (decl.ast.arg.unwrap()) |arg| is_base[nodeIndex(arg)] = true;
+        try markMemberBaselines(arena, tree, decl.ast.members, is_base, comptime_members);
+    }
+}
+
+fn nodeByteRange(tree: std.zig.Ast, node: std.zig.Ast.Node.Index) ByteRange {
+    const first = tree.tokenStart(tree.firstToken(node));
+    const last_tok = tree.lastToken(node);
+    const end = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
+    return .{ .start = first, .end = end };
 }
 
 /// A recognized binary-operator instruction and the decl-relative offset its source
@@ -296,10 +365,7 @@ fn comptimeBlockSpans(
         }
         if (!confirmed) continue;
         const ni: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(n));
-        const first = tree.tokenStart(tree.firstToken(ni));
-        const last_tok = tree.lastToken(ni);
-        const end = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
-        try spans.append(arena, .{ .start = first, .end = end });
+        try spans.append(arena, nodeByteRange(tree, ni));
     }
     return spans.toOwnedSlice(arena);
 }
@@ -392,6 +458,8 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
     const is_base = try arena.alloc(bool, tree.nodes.len);
     for (node_tags, 0..) |t, i| is_base[i] = isDeclBase(t);
     if (is_base.len > 0) is_base[0] = true; // root is always a base
+    var comptime_members: std.ArrayList(std.zig.Ast.Node.Index) = .empty;
+    try markContainerBaselines(arena, tree, is_base, &comptime_members);
 
     // AstGen records semantic errors (e.g. undeclared identifiers, type
     // mismatches) without throwing; a syntactically valid source can still lower
@@ -406,7 +474,13 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
 
     // Comptime-forced regions (from the ZIR `block_comptime` instructions): an
     // operator inside one is comptime-evaluated, where evaluation is strict.
-    const comptime_spans = try comptimeBlockSpans(arena, tree, is_base, inst_tags, inst_datas, node_count);
+    // A container-level `comptime { ... }` block is comptime-evaluated by
+    // definition and is lowered as its own declaration body, so it is taken from
+    // the AST directly.
+    var comptime_span_list: std.ArrayList(ByteRange) = .empty;
+    try comptime_span_list.appendSlice(arena, try comptimeBlockSpans(arena, tree, is_base, inst_tags, inst_datas, node_count));
+    for (comptime_members.items) |member| try comptime_span_list.append(arena, nodeByteRange(tree, member));
+    const comptime_spans = comptime_span_list.items;
 
     var collector = ast_backend.Collector.init(arena);
     var diagnostics: std.ArrayList(Diagnostic) = .empty;
@@ -545,13 +619,18 @@ fn isZirLoweredOperator(op: []const u8) bool {
         std.mem.eql(u8, op, "arithmetic_mul_div");
 }
 
-/// Build the experimental ZIR listing by REALLY lowering each source file to ZIR
-/// (`fromTree`), not relabeling the AST candidate set. Comparison operators become
-/// genuine ZIR candidates; every other AST operator (not yet ZIR-lowered in Phase 1)
-/// and every AstGen-injected comparison becomes an out-of-report diagnostic, so a
-/// previously-listed operator is never silently dropped. Requires `backend.experimental`
-/// to contain `zir` and the discovered toolchain `zig` to be the pinned Zig version
-/// (3a `toolchainSupported`). This is the path `list-mutants --backend zir` uses.
+/// How `list-mutants` reached the ZIR backend and what it asked for.
+pub const ListOptions = struct {
+    /// True when the user passed `--backend zir`: the experimental CLI flag is
+    /// itself the explicit opt-in (docs/CONFIG_SPEC.md, docs/ZIR_BACKEND.md).
+    /// False requires `backend.experimental` to list `zir`.
+    cli_opt_in: bool = false,
+    /// `--operator <name>`: keep only this operator's candidates.
+    operator_filter: ?[]const u8 = null,
+};
+
+/// `listFromTreesWith` with no CLI opt-in and no operator filter: the config
+/// must list `zir` in `backend.experimental`.
 pub fn listFromTrees(
     arena: std.mem.Allocator,
     cfg: config.Config,
@@ -560,16 +639,71 @@ pub fn listFromTrees(
     ast_candidates: []const mutant.Mutant,
     backend: []const u8,
 ) ListError!Result {
+    return listFromTreesWith(arena, cfg, zig, files, ast_candidates, backend, .{});
+}
+
+/// Build the experimental ZIR listing by REALLY lowering each source file to ZIR
+/// (`fromTree`), not relabeling the AST candidate set. Binary operators become
+/// genuine ZIR candidates; every other AST operator and every AstGen-injected
+/// instruction becomes an out-of-report diagnostic, so a previously-listed
+/// operator is never silently dropped. Requires an explicit opt-in (the
+/// `--backend zir` flag or `backend.experimental` listing `zir`) and the
+/// discovered toolchain `zig` to be the pinned Zig version (3a
+/// `toolchainSupported`). This is the path `list-mutants --backend zir` uses.
+///
+/// The listing honors the same selection as the stable backend: only operators
+/// in `[mutators] enabled` are listed, narrowed by `options.operator_filter`.
+/// `ast_candidates` is the AST listing for the same selection; it is the
+/// reference the ZIR set is checked against, so a site the AST backend lists
+/// and ZIR did not recover is reported as a diagnostic, never dropped silently.
+/// A file AstGen rejects (a semantic error such as an unused local) yields a
+/// diagnostic naming it and no ZIR candidates, and the other files still list.
+pub fn listFromTreesWith(
+    arena: std.mem.Allocator,
+    cfg: config.Config,
+    zig: zig_version.Discovery,
+    files: []const run_command.FileSource,
+    ast_candidates: []const mutant.Mutant,
+    backend: []const u8,
+    options: ListOptions,
+) ListError!Result {
     if (!std.mem.eql(u8, backend, "zir")) return error.BackendNotImplemented;
-    if (!backendOptedIn(cfg, "zir")) return error.ExperimentalBackendNotEnabled;
+    if (!options.cli_opt_in and !backendOptedIn(cfg, "zir")) return error.ExperimentalBackendNotEnabled;
     // 3a: the version-coupled src_node decoding only holds on the pinned toolchain.
     if (!toolchainSupported(zig)) return error.UnsupportedZigVersion;
 
     var candidates: std.ArrayList(mutant.Mutant) = .empty;
     var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    // Files AstGen rejected: their one "lowering failed" note already explains
+    // every missing site, so they are skipped by the gap check below.
+    var unlowered: std.ArrayList([]const u8) = .empty;
     for (files) |f| {
-        const r = try fromTree(arena, f.path, f.source);
-        try candidates.appendSlice(arena, r.candidates);
+        const r = fromTree(arena, f.path, f.source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BackendParseError => {
+                // A file that does not even parse is a hard error (the stable
+                // backend refuses it too). One that parses but that AstGen
+                // rejects falls back to no ZIR candidates, with a diagnostic.
+                const parsed = ast_backend.parse(arena, f.path, f.source) catch return error.BackendParseError;
+                if (!parsed.ok()) return error.BackendParseError;
+                try diagnostics.append(arena, .{
+                    .file = f.path,
+                    .operator = "lowering",
+                    .span_start = 0,
+                    .span_end = 0,
+                    .reason = "ZIR lowering failed (AstGen reported compile errors); no ZIR candidates for this file",
+                });
+                try unlowered.append(arena, f.path);
+                continue;
+            },
+        };
+        for (r.candidates) |c| {
+            if (!config.operatorEnabled(cfg, c.operator)) continue;
+            if (options.operator_filter) |op| {
+                if (!std.mem.eql(u8, c.operator, op)) continue;
+            }
+            try candidates.append(arena, c);
+        }
         try diagnostics.appendSlice(arena, r.diagnostics);
     }
     // Operators the ZIR backend does not lower are surfaced as out-of-report
@@ -577,7 +711,29 @@ pub fn listFromTrees(
     // boundary, not a TODO: `true`/`false` lower to operand refs, never ZIR
     // instructions, so it has no ZIR representation (handled by the AST backend).
     for (ast_candidates) |c| {
-        if (isZirLoweredOperator(c.operator)) continue;
+        if (isZirLoweredOperator(c.operator)) {
+            // A lowered operator the AST backend lists at a span ZIR did not
+            // recover is a source-mapping gap. Say so: the listing must never
+            // be shorter than the stable one without a visible reason.
+            var recovered = false;
+            for (unlowered.items) |path| {
+                if (std.mem.eql(u8, path, c.file)) recovered = true;
+            }
+            for (candidates.items) |z| {
+                if (std.mem.eql(u8, z.file, c.file) and sameOperatorSpan(z, c)) {
+                    recovered = true;
+                    break;
+                }
+            }
+            if (!recovered) try diagnostics.append(arena, .{
+                .file = c.file,
+                .operator = c.operator,
+                .span_start = c.span.byte_start,
+                .span_end = c.span.byte_end,
+                .reason = "the AST backend lists this site but the ZIR backend did not recover it (no source mapping for its instruction)",
+            });
+            continue;
+        }
         const reason: []const u8 = if (std.mem.eql(u8, c.operator, "boolean_literal"))
             "boolean_literal has no ZIR representation: `true`/`false` lower to operand refs (bool_true/bool_false), not instructions -- it is a lexical mutation handled by the AST backend"
         else
