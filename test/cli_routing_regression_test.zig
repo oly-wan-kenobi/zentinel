@@ -192,6 +192,16 @@ test "init escapes the project name so the written config loads back to it" {
     }
 }
 
+// The rejection said only "free of control characters" for a name that held a
+// double quote and no control character at all.
+test "init --name rejects a double quote and says that is the reason" {
+    const out = zentinel.dispatch(&.{ "init", "--name", "a \"b\"" }, false);
+    try expectEqual(@as(u8, 2), out.exit_code);
+    try expect(!out.write_config);
+    try expectEqualStrings("--name", out.detail);
+    try expect(std.mem.find(u8, out.reason, "double quote") != null);
+}
+
 test "init accepts exactly the test commands check accepts, and writes them round-trippably" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
