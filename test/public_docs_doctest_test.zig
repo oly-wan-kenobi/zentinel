@@ -27,7 +27,8 @@ const ai_doctest_suggest_json =
 ;
 
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -39,7 +40,10 @@ const MockExec = struct {
             return out("zentinel - Zig-native mutation testing\nUsage: zentinel <command>\n");
         if (argv.len >= 3 and std.mem.eql(u8, argv[1], "doctest") and std.mem.eql(u8, argv[2], "suggest"))
             return out(ai_doctest_suggest_json);
-        if (argv.len >= 2 and std.mem.eql(u8, argv[1], "run")) return out(report_json);
+        // `run` may follow global options (`zentinel --root <dir> run ...`).
+        for (argv[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "run")) return out(report_json);
+        }
         return out("");
     }
 };
@@ -63,7 +67,8 @@ fn deps() dc.Deps {
 // block against the product version (and fails loudly if the doc drifts on a
 // version bump). Synthetic fixtures keep MockExec's frozen "0.0.0".
 const RealVersionExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -183,7 +188,7 @@ test "docs/REPORT_FORMAT.md has a passing report JSON doctest" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try expect(try hasPassingCase(a, "docs/REPORT_FORMAT.md", .cli, "zentinel run"));
+    try expect(try hasPassingCase(a, "docs/REPORT_FORMAT.md", .cli, "run --report json"));
 }
 
 test "docs/DOCTEST_AI_INTEGRATION.md has a passing doctest AI JSON doctest" {

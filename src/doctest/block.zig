@@ -24,7 +24,8 @@ pub const Block = struct {
     fence_len: u8,
     /// Raw info string (trimmed) after the opening backticks.
     info: []const u8,
-    /// Raw content bytes between the fences, preserved exactly.
+    /// Content bytes between the fences, preserved exactly except that the
+    /// opening fence's own indentation is removed from each line.
     content: []const u8,
     language: Language,
     kind: Kind,
@@ -32,6 +33,21 @@ pub const Block = struct {
     case_label: ?[]const u8,
     /// True only for a recognized, supported executable doctest block.
     is_doctest: bool,
+    /// True when a section heading separates this block from the previous
+    /// fenced block; a heading ends implicit expectation grouping
+    /// (docs/DOCTEST_ARCHITECTURE.md "Grouping rules").
+    heading_before: bool = false,
+    /// Set when the fence looks like a doctest but is malformed (unsupported
+    /// tag, bad label, unterminated, ...). Such a block is never executed; the
+    /// extractor reports it as an `invalid` case.
+    invalid: ?Invalid = null,
+};
+
+/// Why a doctest-looking block is invalid: a stable ZNTL_DOCTEST_* code plus a
+/// deterministic message.
+pub const Invalid = struct {
+    code: []const u8,
+    message: []const u8,
 };
 
 /// First block whose `line_start` equals `line`, or null. Shared by the doctest,

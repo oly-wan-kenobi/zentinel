@@ -492,7 +492,7 @@ pub const doctest_help_text =
     \\  zentinel [global options] doctest [options]
     \\
     \\Options:
-    \\  --file <path>         documentation file (default docs/CLI_SPEC.md)
+    \\  --file <path>         documentation file (default: the required public docs)
     \\  --case <case-ref>     run one extracted doctest case
     \\  --format <text|json>  select the report rendering
     \\  --mutate              run the mutation-aware doctest pass (requires --file)

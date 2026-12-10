@@ -1716,24 +1716,38 @@ fn runListMutants(
 
 // --- `zentinel doctest` (Phase 1, normal doctests) -------------------------
 
-const default_doctest_file = "docs/CLI_SPEC.md";
-
 const DoctestCtx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     root_dir: std.Io.Dir,
     timeout: std.Io.Timeout,
     env: *const std.process.Environ.Map,
+    /// Absolute path of the running zentinel binary. A CLI doctest executes
+    /// THIS binary, not whatever `zentinel` resolves to on PATH, so the docs
+    /// are checked against the build under test.
+    self_exe: []const u8,
 };
 
-/// Execute a doctest CLI command (already validated to begin with `zentinel`)
-/// via direct argv, no shell. The deterministic runner owns the verdict.
-fn doctestExecFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawOutcome {
+const doctest_crashed: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
+
+/// Execute one doctest command (`zig ...`, or `zentinel ...` already validated
+/// by the runner) via direct argv, no shell, inside the case's generated
+/// workspace. The deterministic runner owns the verdict.
+fn doctestExecFn(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) zentinel.runner.RawOutcome {
     const rt: *DoctestCtx = @ptrCast(@alignCast(ctx));
+    if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, inv.cwd)) return doctest_crashed;
+    var cwd_dir = rt.root_dir.openDir(rt.io, inv.cwd, .{}) catch return doctest_crashed;
+    defer cwd_dir.close(rt.io);
+    var argv = inv.argv;
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "zentinel")) {
+        const own = rt.gpa.dupe([]const u8, argv) catch return doctest_crashed;
+        own[0] = rt.self_exe;
+        argv = own;
+    }
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
     const result = exec.run(rt.gpa, rt.io, .{
         .argv = argv,
-        .cwd = .{ .dir = rt.root_dir },
+        .cwd = .{ .dir = cwd_dir },
         .stdout_limit = run_output_limit,
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
@@ -1748,12 +1762,22 @@ const DoctestWsCtx = struct { gpa: std.mem.Allocator, io: std.Io, root_dir: std.
 
 /// Materialize a doctest workspace under the zentinel-controlled cache location.
 /// Every planned path is confined under the workspace dir, so repository sources
-/// are never written.
+/// are never written. A CLI example's workspace is a copy of the project tree
+/// (the same copy a mutant workspace gets), so the command sees the project but
+/// writes only to the copy.
 fn doctestWsFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) zentinel.doctest.workspace.MaterializeError!void {
     const w: *DoctestWsCtx = @ptrCast(@alignCast(ctx));
     if (!zentinel.doctest.workspace.isConfined(plan)) return error.WorkspaceCreateFailed;
     if (zentinel.config.pathEscapesRoot(w.io, w.root_dir, plan.dir)) return error.WorkspaceCreateFailed;
     w.root_dir.createDirPath(w.io, plan.dir) catch return error.WorkspaceCreateFailed;
+    if (plan.copy_project) {
+        var dst = w.root_dir.openDir(w.io, plan.dir, .{}) catch return error.WorkspaceCreateFailed;
+        defer dst.close(w.io);
+        zentinel.worker_pool.copyProjectTree(w.io, w.gpa, w.root_dir, dst, zentinel.worker_pool.excludedCopyPath) catch {
+            doctestWsReleaseFn(ctx, plan);
+            return error.WorkspaceCreateFailed;
+        };
+    }
     for (plan.files) |f| {
         if (zentinel.config.pathEscapesRoot(w.io, w.root_dir, f.rel_path)) return error.WorkspaceCreateFailed;
         if (std.Io.Dir.path.dirname(f.rel_path)) |parent| {
@@ -1761,6 +1785,31 @@ fn doctestWsFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) zentinel.
         }
         w.root_dir.writeFile(w.io, .{ .sub_path = f.rel_path, .data = f.contents }) catch return error.WorkspaceCreateFailed;
     }
+}
+
+/// Reclaim one case's workspace as soon as the case is done with it. The path
+/// is re-checked for symlink escape first: `deleteTree` follows a symlinked
+/// parent component, so an unguarded delete could remove files outside the
+/// project root.
+fn doctestWsReleaseFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) void {
+    const w: *DoctestWsCtx = @ptrCast(@alignCast(ctx));
+    doctestDeleteGenerated(w.io, w.root_dir, plan.dir);
+}
+
+/// Best-effort removal of a directory a doctest run generated, refusing any
+/// path that leaves the project root lexically or through a symlink.
+fn doctestDeleteGenerated(io: std.Io, root_dir: std.Io.Dir, rel: []const u8) void {
+    if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) return;
+    root_dir.deleteTree(io, rel) catch {};
+}
+
+/// Absolute path of `dir`, or "" when it cannot be resolved (output is then
+/// simply not project-root-normalized).
+fn doctestRootPath(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) []const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Resolve "." relative to the handle (see inferProjectName).
+    const len = dir.realPathFile(io, ".", &buf) catch return "";
+    return gpa.dupe(u8, buf[0..len]) catch "";
 }
 
 /// `zentinel doctest`: read the target doc, execute its normal doctests through
@@ -2180,7 +2229,15 @@ fn runDoctest(
     // A recognized named AI subcommand in the first slot dispatches BEFORE the
     // experimental `--mutate` flag scan, so `doctest suggest --mutate` runs the
     // suggest flow instead of being hijacked by `--mutate`.
-    switch (zentinel.doctest_command.route(inv.args)) {
+    const route = zentinel.doctest_command.route(inv.args);
+    // Recursion guard: every process a doctest spawns carries
+    // `active_env_var`. A doctest whose command re-enters `zentinel doctest`
+    // would otherwise spawn itself without bound.
+    if (zentinel.doctest_command.nestedRunRejected(route, parent_env.get(zentinel.doctest_command.active_env_var) != null)) {
+        try stderr.writeAll("error[ZNTL_DOCTEST_COMMAND_REJECTED]: zentinel doctest cannot run from inside a doctest\n");
+        return 2;
+    }
+    switch (route) {
         .mutate => return runDoctestMutate(gpa, io, dir, inv, stdout, stderr, parent_env),
         .explain => return runDoctestAi(gpa, io, dir, inv, .explain_doctest_failure, stdout, stderr, parent_env),
         .suggest => return runDoctestAi(gpa, io, dir, inv, .suggest_doctest, stdout, stderr, parent_env),
@@ -2202,7 +2259,8 @@ fn runDoctest(
         return 2;
     };
 
-    const doc_file = options.file orelse default_doctest_file;
+    // One spelling per file: the path feeds every durable `dt_...` id.
+    const explicit_file: ?[]const u8 = if (options.file) |f| try zentinel.doctest_command.normalizeDocPath(gpa, f) else null;
     const cfg = (try doctestConfigOrDefault(gpa, io, dir, inv.globals, stderr)) orelse return 2;
 
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, cfg.project_root, stderr)) orelse return 2;
@@ -2219,15 +2277,44 @@ fn runDoctest(
     }
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
-    if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
-        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
-        return 2;
+    var docs: std.ArrayList(zentinel.doctest_command.Doc) = .empty;
+    if (explicit_file) |doc_file| {
+        if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
+            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
+            return 2;
+        }
+        const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch {
+            try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
+            return 2;
+        };
+        try docs.append(gpa, .{ .file = doc_file, .source = source });
+    } else {
+        // No `--file`: the default documentation set (docs/DOCTEST_POLICY.md
+        // "Required Docs"). A project need not hold every one of them, so a
+        // missing document is skipped; one that cannot be read safely is an
+        // error, never a silent gap in what the run covers.
+        for (zentinel.doctest_command.default_doc_files) |doc_file| {
+            if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
+                try stderr.print("error: documentation file {s} must stay within the project root\n", .{doc_file});
+                return 2;
+            }
+            const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try stderr.print("error: could not read documentation file {s}: {s}\n", .{ doc_file, @errorName(err) });
+                    return 2;
+                },
+            };
+            try docs.append(gpa, .{ .file = doc_file, .source = source });
+        }
+        if (docs.items.len == 0) {
+            try stderr.writeAll("error: no documentation file found; the default set is");
+            for (zentinel.doctest_command.default_doc_files) |doc_file| try stderr.print(" {s}", .{doc_file});
+            try stderr.writeAll(" (pass --file <path> to validate another document)\n");
+            return 2;
+        }
     }
-
-    const source = root_dir.readFileAlloc(io, doc_file, gpa, read_limit) catch {
-        try stderr.print("error: documentation file not found at {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, doc_file)});
-        return 2;
-    };
 
     const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
     // Same collision guard as the mutation run id: append a random nonce so two
@@ -2238,10 +2325,19 @@ fn runDoctest(
         .text => "text",
         .json => "json",
     };
-    const command = try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label });
+    const command = if (explicit_file) |doc_file|
+        try gpa.print("zentinel doctest --file {s} --format {s}", .{ doc_file, fmt_label })
+    else
+        try gpa.print("zentinel doctest --format {s}", .{fmt_label});
 
     var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
+    try minimal_env.put(zentinel.doctest_command.active_env_var, "1");
+
+    const self_exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+        try stderr.print("error: could not resolve the running zentinel executable: {s}\n", .{@errorName(err)});
+        return 4;
+    };
 
     var dctx = DoctestCtx{
         .gpa = gpa,
@@ -2249,11 +2345,12 @@ fn runDoctest(
         .root_dir = root_dir,
         .timeout = timeoutFromMs(cfg.test_timeout_ms),
         .env = &minimal_env,
+        .self_exe = self_exe,
     };
     var wctx = DoctestWsCtx{ .gpa = gpa, .io = io, .root_dir = root_dir };
     const deps = zentinel.doctest_command.Deps{
         .executor = .{ .ctx = &dctx, .runFn = doctestExecFn },
-        .provider = .{ .ctx = &wctx, .materializeFn = doctestWsFn },
+        .provider = .{ .ctx = &wctx, .materializeFn = doctestWsFn, .releaseFn = doctestWsReleaseFn },
     };
     const obs = zentinel.doctest_command.Observation{
         .run_id = run_id,
@@ -2262,9 +2359,19 @@ fn runDoctest(
         .zig_version = zig_label,
         .project_root = "<project>",
         .command = command,
+        .project_root_abs = doctestRootPath(gpa, io, root_dir),
     };
 
-    const out = zentinel.doctest_command.run(gpa, options, doc_file, source, obs, deps) catch |err| switch (err) {
+    // Per-run cleanup: everything this run generates lives under its own
+    // `.zig-cache/zentinel/doctest/<run_id>` container (the Zig compiler also
+    // writes a `.zig-cache` inside each workspace). Remove exactly that
+    // container -- never the shared parent, which a concurrent run is using --
+    // and only when the path does not escape the project root through a
+    // symlink. Best-effort: a cleanup failure must not change the exit code.
+    const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
+    defer doctestDeleteGenerated(io, root_dir, run_dir);
+
+    const out = zentinel.doctest_command.runDocs(gpa, options, docs.items, obs, deps) catch |err| switch (err) {
         error.CaseNotFound => {
             try stderr.print("error[ZNTL_DOCTEST_CASE_NOT_FOUND]: --case did not resolve to exactly one case\n", .{});
             return 2;
@@ -2275,14 +2382,6 @@ fn runDoctest(
         error.OutOfMemory => return err,
     };
 
-    // Per-run cleanup: each zig/zig_test/compile_fail case materializes a
-    // content-addressed workspace under .zig-cache/zentinel/doctest (and the Zig
-    // compiler writes its own .zig-cache inside). Nothing reclaimed them, so they
-    // accumulated unbounded across runs. Mirror the mutation run's base cleanup:
-    // remove the whole container (cases regenerate what they need next run).
-    // Best-effort -- a cleanup failure must not change the run's exit code.
-    root_dir.deleteTree(io, zentinel.doctest.workspace.root) catch {};
-
     const rendered = switch (options.format) {
         .text => try zentinel.doctest_command.renderText(gpa, out.report),
         .json => try zentinel.doctest.report.toJson(gpa, out.report),
@@ -2292,7 +2391,7 @@ fn runDoctest(
     return out.exit_code;
 }
 
-// --- `zentinel doctest --mutate` (experimental, fixture docs only) ----------
+// --- `zentinel doctest --mutate` (experimental) ------------------------------
 
 const DoctestMutateCtx = struct {
     gpa: std.mem.Allocator,
@@ -2300,39 +2399,41 @@ const DoctestMutateCtx = struct {
     root_dir: std.Io.Dir,
     timeout: std.Io.Timeout,
     env: *const std.process.Environ.Map,
+    /// The run id: every mutated snippet's workspace lives under this run's
+    /// own container, which the run removes when it ends.
+    run_id: []const u8,
+    zig_version: []const u8,
 };
 
-fn doctestMutateRelPath(gpa: std.mem.Allocator, mutated_source: []const u8) ?[]const u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(mutated_source, &digest, .{});
-    return gpa.print(".zig-cache/zentinel/doctest-mutate/{s}.zig", .{std.fmt.bytesToHex(digest[0..8], .lower)}) catch null;
-}
+const doctest_mutate_argv = [_][]const u8{ "zig", "test", zentinel.doctest.workspace.zig_source_path };
 
+/// Command evidence for a mutated snippet. The snippet is always written to
+/// the same workspace-relative path, so the recorded command is stable across
+/// runs and mutants.
 fn doctestMutateCommandFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.doctest.mutation_experiment.StableCommand {
-    const rt: *DoctestMutateCtx = @ptrCast(@alignCast(ctx));
-    const rel = doctestMutateRelPath(rt.gpa, mutated_source) orelse return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
-    const original = rt.gpa.print("zig test {s}", .{rel}) catch return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
-    const argv = rt.gpa.alloc([]const u8, 3) catch return .{ .original = "zig test src/doctest.zig", .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
-    argv[0] = "zig";
-    argv[1] = "test";
-    argv[2] = rel;
-    return .{ .original = original, .argv = argv, .cwd = "<project>" };
+    _ = ctx;
+    _ = mutated_source;
+    return .{ .original = "zig test " ++ zentinel.doctest.workspace.zig_source_path, .argv = &doctest_mutate_argv, .cwd = "<workspace>" };
 }
 
-/// Real snippet runner for the mutation experiment: write the mutated snippet to
-/// a content-addressed file under the zentinel cache and run `zig test` on it.
-/// Confined to the cache dir, so the documentation file is never modified.
+/// Real snippet runner for the mutation pass: write the mutated snippet into a
+/// generated workspace under this run's container and run `zig test` there.
+/// The workspace (and the compiler cache inside it) is removed as soon as the
+/// command returns, so the documentation file and the project are never
+/// modified and nothing is left behind.
 fn doctestMutateRunFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.runner.RawOutcome {
     const rt: *DoctestMutateCtx = @ptrCast(@alignCast(ctx));
     const crash: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
-    const rel = doctestMutateRelPath(rt.gpa, mutated_source) orelse return crash;
-    if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, rel)) return crash;
-    if (std.Io.Dir.path.dirname(rel)) |parent| rt.root_dir.createDirPath(rt.io, parent) catch return crash;
-    rt.root_dir.writeFile(rt.io, .{ .sub_path = rel, .data = mutated_source }) catch return crash;
+    const plan = zentinel.doctest.workspace.zigPlan(rt.gpa, rt.run_id, "mutant", mutated_source, rt.zig_version) catch return crash;
+    var wctx = DoctestWsCtx{ .gpa = rt.gpa, .io = rt.io, .root_dir = rt.root_dir };
+    doctestWsFn(&wctx, plan) catch return crash;
+    defer doctestDeleteGenerated(rt.io, rt.root_dir, plan.dir);
+    var cwd_dir = rt.root_dir.openDir(rt.io, plan.dir, .{}) catch return crash;
+    defer cwd_dir.close(rt.io);
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
     const result = exec.run(rt.gpa, rt.io, .{
-        .argv = &.{ "zig", "test", rel },
-        .cwd = .{ .dir = rt.root_dir },
+        .argv = &doctest_mutate_argv,
+        .cwd = .{ .dir = cwd_dir },
         .stdout_limit = run_output_limit,
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
@@ -2368,10 +2469,12 @@ fn runDoctestMutate(
         }
     }
 
-    const doc = file orelse {
+    const raw_doc = file orelse {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: doctest --mutate requires --file\n");
         return 2;
     };
+    // One spelling per file: the path feeds every durable id in the report.
+    const doc = try zentinel.doctest_command.normalizeDocPath(gpa, raw_doc);
     // Read-side path containment (F-5): reject an out-of-root --file.
     if (zentinel.config.isOutsideRoot(doc)) {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
@@ -2393,6 +2496,7 @@ fn runDoctestMutate(
         try stderr.print("{s}\n", .{fatal_zig});
         return zentinel.zig_version.failureExit(zig);
     }
+    const zig_label = zentinel.zig_version.supportedLabel(zig).?;
     if (zentinel.config.pathEscapesRoot(io, root_dir, doc)) {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file must stay within the project root\n");
         return 2;
@@ -2402,8 +2506,41 @@ fn runDoctestMutate(
         return 2;
     };
 
+    const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    const run_id = try zentinel.allocRunId(gpa, io, "doctest_run", ts);
+
     var minimal_env = try zentinel.runner.minimalEnvironWith(gpa, parent_env, cfg.test_env_passthrough);
     defer minimal_env.deinit();
+    try minimal_env.put(zentinel.doctest_command.active_env_var, "1");
+
+    const self_exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+        try stderr.print("error: could not resolve the running zentinel executable: {s}\n", .{@errorName(err)});
+        return 4;
+    };
+
+    // The normal (preflight) pass uses the same adapters as `zentinel doctest`.
+    var dctx = DoctestCtx{
+        .gpa = gpa,
+        .io = io,
+        .root_dir = root_dir,
+        .timeout = timeoutFromMs(cfg.test_timeout_ms),
+        .env = &minimal_env,
+        .self_exe = self_exe,
+    };
+    var wctx = DoctestWsCtx{ .gpa = gpa, .io = io, .root_dir = root_dir };
+    const deps = zentinel.doctest_command.Deps{
+        .executor = .{ .ctx = &dctx, .runFn = doctestExecFn },
+        .provider = .{ .ctx = &wctx, .materializeFn = doctestWsFn, .releaseFn = doctestWsReleaseFn },
+    };
+    const obs = zentinel.doctest_command.Observation{
+        .run_id = run_id,
+        .started_at = try zentinel.report.isoTimestamp(gpa, ts),
+        .zentinel_version = zentinel.version,
+        .zig_version = zig_label,
+        .project_root = "<project>",
+        .command = try gpa.print("zentinel doctest --mutate --file {s}", .{doc}),
+        .project_root_abs = doctestRootPath(gpa, io, root_dir),
+    };
 
     var ctx = DoctestMutateCtx{
         .gpa = gpa,
@@ -2411,12 +2548,21 @@ fn runDoctestMutate(
         .root_dir = root_dir,
         .timeout = timeoutFromMs(cfg.test_timeout_ms),
         .env = &minimal_env,
+        .run_id = run_id,
+        .zig_version = zig_label,
     };
     const sr = zentinel.doctest.mutation_experiment.SnippetRunner{ .ctx = &ctx, .runFn = doctestMutateRunFn, .commandFn = doctestMutateCommandFn };
-    // Produce the STABLE mutation-aware report (durable `dm_` ids, `ds_` survivor
-    // refs) and PERSIST it to the survivor report path so `doctest
-    // explain-survivor` can resolve a real survivor.
-    const json = try zentinel.doctest.mutation_experiment.mutateReportJson(gpa, doc, source, sr);
+
+    // Everything either pass generates lives under this run's own container.
+    const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
+    defer doctestDeleteGenerated(io, root_dir, run_dir);
+
+    // Normal doctests first, then the mutation pass over the `zig test` cases
+    // that passed. The STABLE report (ordinary entries plus `dm_` mutation
+    // entries with `ds_` survivor refs) is PERSISTED to the survivor report
+    // path so `doctest explain-survivor` can resolve a real survivor.
+    const out = try zentinel.doctest_command.runMutate(gpa, doc, source, obs, deps, sr);
+    const json = try zentinel.doctest_command.mutateToJson(gpa, out.report);
     const out_path = zentinel.ai.doctest_command.default_report_path;
     if (zentinel.config.pathEscapesRoot(io, root_dir, out_path)) {
         try stderr.writeAll("error: doctest mutation report path must stay within the project root\n");
@@ -2429,7 +2575,8 @@ fn runDoctestMutate(
     };
     try stdout.writeAll(json);
     try stdout.writeAll("\n");
-    // Surviving documentation mutants are reported but do not fail the command;
-    // they are resolved advisorily via `doctest explain-survivor`.
-    return 0;
+    // A failing or invalid normal doctest fails the command, exactly as it does
+    // without `--mutate`. Surviving documentation mutants are reported but do
+    // not fail it; they are resolved advisorily via `doctest explain-survivor`.
+    return out.exit_code;
 }

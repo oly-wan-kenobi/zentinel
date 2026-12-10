@@ -71,6 +71,9 @@ pub fn build(b: *std.Build) void {
     // root resolution, init, list-mutants): the adapter in src/cli.zig is not
     // importable by unit tests, so its behavior is pinned through the binary.
     addIntegrationTest(b, test_step, zentinel_mod, exe, target, optimize, "test/integration_cli_test.zig");
+    // The doctest adapters (process execution in a generated workspace, project
+    // copy, per-run cleanup) are likewise only reachable through the binary.
+    addIntegrationTest(b, test_step, zentinel_mod, exe, target, optimize, "test/doctest_integration_run_test.zig");
 }
 
 // Wire the real-binary integration test: it imports a generated options module
@@ -168,7 +171,7 @@ fn addDiscoveredTests(
         if (!std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
         // The real-binary integration tests are wired explicitly (addIntegrationTest)
         // so they can receive the built binary's path; keep them out of generic discovery.
-        if (std.mem.eql(u8, entry.basename, "integration_run_test.zig")) continue;
+        if (std.mem.endsWith(u8, entry.basename, "integration_run_test.zig")) continue;
         if (std.mem.eql(u8, entry.basename, "integration_cli_test.zig")) continue;
         if (count >= paths_buf.len) @panic("too many test/**/*_test.zig files");
         paths_buf[count] = b.dupe(entry.path);

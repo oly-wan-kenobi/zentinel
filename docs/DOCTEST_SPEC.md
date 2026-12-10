@@ -10,7 +10,7 @@ Planned commands:
 
 ```bash
 zentinel doctest
-zentinel doctest --mutate
+zentinel doctest --mutate --file docs/MUTATOR_SPEC.md
 zentinel doctest --format json
 zentinel doctest --file docs/CLI_SPEC.md
 zentinel doctest --case dt_01hr7p6h0v2fj3drdzt9k2a0xe
@@ -18,9 +18,11 @@ zentinel doctest --case docs/CLI_SPEC.md:47:help-output
 zentinel doctest explain-survivor ds_01hr7p6h0v2fj3drdzt9k2a0xe
 ```
 
-`zentinel doctest` validates documentation examples.
+`zentinel doctest` validates documentation examples. `--file <path>` selects one document. Without `--file` the command validates the default documentation set, the "Required Docs" of `docs/DOCTEST_POLICY.md`, in a single report: every one of those documents that exists in the project is read, a missing one is skipped, and the command exits `2` when none exists. `--case` resolves against the selected documents, so a source ref into a default document needs no `--file`.
 
-`zentinel doctest --mutate` first validates examples normally, then uses mutation testing to check whether the examples are behaviorally strong enough to detect documented mutations.
+`zentinel doctest --mutate` first validates examples normally, then uses mutation testing to check whether the examples are behaviorally strong enough to detect documented mutations. The normal pass is the same one `zentinel doctest` runs: its cases are in the report, and a failing or invalid case makes the command exit `1`. Only `zig test` cases that passed it are mutated. `--mutate` works on one document and requires `--file`.
+
+`zentinel doctest` refuses to start from inside a doctest. Every process a doctest spawns carries `ZENTINEL_DOCTEST_ACTIVE` in its environment; when `zentinel doctest` or `zentinel doctest --mutate` sees it, it prints `ZNTL_DOCTEST_COMMAND_REJECTED` and exits `2`. A document therefore cannot doctest itself, directly or through another document. The advisory doctest AI subcommands are not affected.
 
 ## Supported Case Types
 
@@ -33,7 +35,7 @@ zentinel doctest explain-survivor ds_01hr7p6h0v2fj3drdzt9k2a0xe
 | Config example | `toml config` | Config must parse and validate. |
 | Config failure example | `toml config_fail` plus optional expected output | Config must fail validation deterministically. |
 | Expectation block | `text output`, `json expected`, or `diagnostic expected` | Secondary matching block attached to the preceding producer case. |
-| Mutation example | `zig before` plus `zig after` | Future mutation-aware documentation validation. |
+| Mutation example | `zig before` plus `zig after` | The documented transformation must be what a stable mutator produces. Validated by `zentinel doctest --mutate`; `skipped` in a normal run. |
 
 ## General Execution Semantics
 
@@ -101,14 +103,23 @@ pub fn add(a: i32, b: i32) i32 {
 
 Execution:
 
-1. Write snippet into generated `src/doctest.zig`.
-2. If snippet has no tests, compile it with `zig build-exe` or `zig test` depending on wrapper policy.
-3. Require successful compilation.
+1. Write the snippet into the generated `src/doctest.zig`, followed by a generated `test` block that takes the address of every top-level function, constant and variable the snippet declares.
+2. Run `zig test src/doctest.zig` in the generated workspace.
+3. Require successful compilation. A `test` block in the snippet is executed, and a failing one makes the case `failed`.
+
+Zig analyses declarations lazily, so without the generated block an unused function with a type error would compile. The block forces analysis of every top-level declaration's body. It does not reach declarations nested inside a container, generic functions that are never instantiated, or `comptime` branches that are not taken; write a `zig test` block to cover those.
+
+Statuses:
+
+- `passed`: the compiler and any tests in the snippet succeeded
+- `compile_error`: the compiler reported an error, or its process crashed
+- `failed`: the snippet compiled but a test in it failed
 
 Wrapping rule:
 
-- snippets containing top-level declarations are written as-is
+- snippets containing top-level declarations are written as-is, plus the generated analysis block
 - expression-only snippets require an explicit future `zig expr` block and are not inferred
+- a compile-pass block takes no expectation block; one that follows it makes the case `invalid`
 
 ## Zig Test Blocks
 
@@ -141,6 +152,10 @@ Expected result:
 - exit code `0`
 - no timeout
 
+A `zig test` snippet is written as-is. A compiler error makes the case `compile_error`; a failing test, or a process that crashes, makes it `failed`.
+
+The compiler and the test runner write to stderr, so a `text output` or `diagnostic expected` block after a Zig block is matched against stderr. A `json expected` block is matched against stdout.
+
 ## Compile-Fail Blocks
 
 Use `zig compile_fail` when docs intentionally show invalid code.
@@ -161,12 +176,18 @@ expected type 'void'
 
 Execution:
 
-- compile the snippet
-- require non-zero compiler exit
+- compile the snippet with `zig test --test-no-exec src/doctest.zig`, with the same generated analysis block a compile-pass snippet gets; nothing is executed
+- require a compiler error: a non-zero exit with at least one located compiler diagnostic (`file:line:column: error: ...`) for the snippet
 - normalize diagnostics
 - match optional expected output
 
-If no expected output block is present, any compiler failure passes. Specs should prefer expected diagnostic snippets for public docs.
+Statuses:
+
+- `expected_compile_error`: the compiler rejected the snippet, and the expected output (if any) matched
+- `compile_error`: the compiler rejected the snippet but the expected output did not match, or the compiler process crashed
+- `failed`: the snippet compiled, or the command failed without a compiler diagnostic for the snippet
+
+If no expected output block is present, any compiler error passes. Specs should prefer expected diagnostic snippets for public docs.
 
 ## CLI Example Tests
 
@@ -190,10 +211,13 @@ Usage:
 Rules:
 
 - command must begin with `zentinel`
+- the block holds exactly one command line
 - no shell pipes by default
 - no network commands
 - output is normalized before matching
-- examples run in a generated workspace unless marked read-only
+- the command runs in a generated workspace that is a copy of the project (without `.zig-cache`, `zig-out` and `.git`), so it reads the project but can never modify a repository file. The copy's path is reported and normalized as `<project>`.
+- `zentinel` is the binary that is running the doctest, not whatever `zentinel` is on `PATH`
+- a command that breaks these rules is `invalid` with `ZNTL_DOCTEST_COMMAND_REJECTED`; it is never executed and records no command evidence
 
 ## JSON Output Tests
 
@@ -203,7 +227,7 @@ Example:
 
 ````md
 ```bash cli
-zentinel run --config test/fixtures/arithmetic/zentinel.toml --report json
+zentinel --config test/fixtures/arithmetic/zentinel.toml run --report json
 ```
 
 ```json expected subset
@@ -218,7 +242,7 @@ zentinel run --config test/fixtures/arithmetic/zentinel.toml --report json
 
 Matching:
 
-- parse actual and expected JSON
+- parse actual and expected JSON; the whole captured output is parsed, not the bounded excerpt stored in the report
 - expected JSON may be a subset only when tagged `subset`
 - object key order is ignored
 - arrays are order-sensitive unless tagged `unordered`
@@ -242,10 +266,11 @@ commands = ["zig build test"]
 
 Execution:
 
-- write snippet to generated `zentinel.toml`
-- parse through zentinel config parser
+- parse the snippet through the zentinel config parser
 - validate defaults
 - require no validation errors
+
+A valid config produces no output, so a `toml config` block takes no expectation block; one that follows it makes the case `invalid`. There is no normalized config representation to match a `json expected` block against yet.
 
 Invalid config examples use:
 
@@ -266,6 +291,8 @@ Snapshot blocks use `text output`, `json expected`, or `diagnostic expected`.
 
 Snapshot normalization is defined in `docs/DOCTEST_ARCHITECTURE.md`.
 
+Expectations are matched against the complete captured output. The excerpts stored in a report are bounded (4096 bytes) and are evidence only; they never decide a verdict.
+
 Snapshot updates are never automatic in default doctest runs. Agents must review semantic diffs before updating expected blocks.
 
 ## Case Labels
@@ -280,13 +307,18 @@ Blocks may include labels:
 Rules:
 
 - labels are project-local identifiers
-- labels must match `^[a-z0-9][a-z0-9_-]*$`
+- labels must match `^[a-z0-9][a-z0-9_-]*$`; a block may carry at most one
 - duplicate labels in one file are invalid
 - labels appear in reports
+- an expectation block labeled `case:<label>` attaches to the preceding producer with that label, wherever it is in the file; a label no producer carries makes the block `invalid`
+
+## Case Grouping
+
+An unlabeled expectation block attaches to the nearest preceding producer block. The implicit group ends at the next producer block, at a Markdown heading, and at any other fenced block. An expectation block with no producer in reach is `invalid`; it is never attached across a heading to an unrelated example.
 
 ## Case Identity
 
-Durable doctest case IDs use the `dt_` prefix and are derived from project-relative documentation path, case kind, explicit label when present, normalized block grouping metadata, and a content hash of the grouped blocks. Line numbers are evidence and source-ref selectors, not durable ID inputs, so adding unrelated prose outside the case must not change the durable ID.
+Durable doctest case IDs use the `dt_` prefix. The documentation path is lexically normalized first (`./docs/x.md` and `docs//x.md` are `docs/x.md`), so the spelling of `--file` does not change an ID. IDs are derived from project-relative documentation path, case kind, explicit label when present, normalized block grouping metadata, and a content hash of the grouped blocks. Line numbers are evidence and source-ref selectors, not durable ID inputs, so adding unrelated prose outside the case must not change the durable ID.
 
 Duplicate unlabeled cases in the same file are invalid when they have the same case kind, normalized grouping metadata, and grouped-block content hash. The extractor must report them as ambiguous instead of adding line numbers or occurrence indexes to the durable ID. Authors should add explicit case labels when two examples are intentionally identical.
 
@@ -319,6 +351,8 @@ normalized_mutated_diff
 ```
 
 The derivation must not include display order, wall-clock time, absolute paths, command output, result duration, result status, or AI output. `normalized_mutated_diff` uses the same normalization rules as survivor refs. A mutation-aware doctest report must not contain duplicate `dm_...` case IDs.
+
+`source_ref` is part of the derivation and contains the case's anchor line. A `dm_...` ID, and the `ds_...` survivor ref below, therefore identify a documentation mutant within one revision of the document: moving the example to another line changes both, while the `dt_...` ID in `doctest_case_id` stays the same. Use `doctest_case_id` to follow an example across edits.
 
 ### Doctest Survivor Refs
 
@@ -431,16 +465,17 @@ Report field rules:
 | --- | --- |
 | `schema_version` | Constant `zentinel.doctest.report.v1`. |
 | `run.status` | `completed`, `failed`, or `internal_error`. |
+| `run.command` | The invocation in canonical form: `zentinel doctest --file <doc> --format <text\|json>` for one document, `zentinel doctest --format <text\|json>` for the default documentation set, and `zentinel doctest --mutate --file <doc>` for a mutation-aware run. |
 | `run.error` | `run.error` is required and null for `completed` or `failed`; for `internal_error` it is a closed object with required `code`, `message`, and `phase`, optional bounded `details`, and no AI-generated explanation. |
-| `summary` | For normal `zentinel doctest`, counts only non-mutation entries in `cases` and includes every ordinary doctest status key; `total` equals the sum of ordinary status-count fields. For `zentinel doctest --mutate`, this same top-level summary still counts only preflight non-mutation doctest entries, while mutation entries are counted only in `summary.mutation`. |
-| `cases` | Sorted by project-relative file path, anchor line, block index, and durable case ID. |
-| `case.id` | Durable `dt_...` ID for ordinary non-mutation cases; durable `dm_...` ID for mutation-aware entries where `case.kind = "mutation"`. |
+| `summary` | For normal `zentinel doctest`, counts every entry in `cases` and includes every ordinary doctest status key; `total` equals the sum of ordinary status-count fields. For `zentinel doctest --mutate`, this same top-level summary counts only the ordinary (preflight) entries, while mutation-aware entries (`dm_...` IDs) are counted only in `summary.mutation`. |
+| `cases` | Sorted by project-relative file path, anchor line, and durable case ID. In a `--mutate` report an ordinary entry precedes the mutation-aware entries derived from it. |
+| `case.id` | Durable `dt_...` ID for ordinary cases; durable `dm_...` ID for mutation-aware entries. |
 | `case.source_ref` | Anchor-line source ref for selectors. |
 | `case.block_refs` | All grouped block refs, including secondary expectation blocks. |
 | `case.kind` | One of the exact values from the Doctest Case Kind Enum. |
 | `case.status` | One of the allowed statuses listed above. |
-| `case.command` | Structured command evidence when the case executes a command, otherwise `null`. |
-| `case.result` | Bounded deterministic execution, normalization, and mismatch evidence when available. |
+| `case.command` | Structured command evidence when the case executes a command, otherwise `null`. `cwd` is `<project>` for a CLI example (its copy of the project) and `<workspace>` for a Zig case, whose `argv` is the stable workspace-relative `zig test src/doctest.zig`. A rejected CLI command was not executed and has `null`. `argv` is never empty. |
+| `case.result` | Bounded deterministic execution, normalization, and mismatch evidence when available. Present whenever a command ran or snapshot evidence exists, including config cases. Excerpts are strings: bytes of captured output that are not valid UTF-8 are replaced with U+FFFD. |
 | `case.result.snapshot` | Required when output matching or snapshot evidence exists; otherwise `null`. Non-null snapshot objects require `expected_excerpt`, `actual_excerpt`, `normalized_expected_excerpt`, `normalized_actual_excerpt`, `match_mode`, `expected_block_ref`, `actual_ref`, and `matched`. |
 | `case.diagnostics` | Array of compiler-like diagnostics with stable error codes for invalid or failing cases. |
 | `case.advisory.ai` | Optional advisory AI payload; never required for deterministic doctest execution. |
@@ -462,7 +497,7 @@ Snapshot field rules:
 
 Failure report rules:
 
-- Invalid blocks are emitted as `status = "invalid"` with a diagnostic using the documented doctest error code.
+- Invalid blocks are emitted as `status = "invalid"` with a diagnostic using the documented doctest error code. They have no command, result, or expectation evidence. See "Invalid Doctests" for the entry's `kind` and ID.
 - Snapshot mismatches are emitted as `status = "failed"` with `case.result.snapshot.matched = false` plus expected, actual, and normalized excerpts in the snapshot object.
 - Compile failures in `zig compile_fail` cases are `expected_compile_error` when they match the expected diagnostic and `compile_error` when they do not. `expected_compile_error` is counted under its own summary key and is successful for CLI exit behavior.
 - Timeouts include `timed_out = true`, a `null` exit code, and bounded output excerpts.
@@ -484,7 +519,7 @@ skipped
 invalid
 ```
 
-For `zentinel doctest --mutate`, `cases` may contain both ordinary preflight doctest entries and mutation entries. `summary` keeps the normal doctest status keys for the preflight doctest run and adds a `mutation` object at `summary.mutation` with these integer keys:
+For `zentinel doctest --mutate`, `cases` contains the ordinary preflight doctest entries (every case of the document, exactly as a normal run reports them, invalid entries included) and the mutation entries. The run metadata is the real run: `run.id`, versions, `started_at`, and `command` (`zentinel doctest --mutate --file <doc>`). `summary` keeps the normal doctest status keys for the preflight doctest run and adds a `mutation` object at `summary.mutation` with these integer keys:
 
 ```text
 total
@@ -499,7 +534,7 @@ invalid
 
 `summary.total` equals the number of ordinary non-mutation doctest entries in `cases`. It must not include mutation entries. `summary.mutation.total` equals the number of entries where `case.kind = "mutation"`. It must not include preflight entries. The ordinary status-count fields and the mutation status-count fields are separate partitions; a case is counted in exactly one of them.
 
-`case.mutation` is required and non-null when `case.kind = "mutation"`. It is absent or `null` for non-mutation doctest cases. The object is closed with `additionalProperties: false` and contains:
+A mutation-aware entry is an entry with `case.kind = "mutation"` and a `dm_...` ID. `case.mutation` is required and non-null for it, and absent for every ordinary entry. The object is closed with `additionalProperties: false` and contains:
 
 | Field | Rule |
 | --- | --- |
@@ -524,11 +559,28 @@ invalid
 | `command` | Structured command evidence or `null` when the mutant was skipped before command execution. |
 | `exit_code` | Integer process exit code or `null` for timeout/skipped/no process. |
 | `timed_out` | Boolean timeout evidence. |
-| `failure_kind` | Runner outcome class copied from deterministic command evidence: `none`, `compile_error`, `test_failure`, `compiler_crash`, `timeout`, or `skipped`. Survivor assistance reads this field instead of inferring the outcome class from prose. |
+| `failure_kind` | Runner outcome class copied from deterministic command evidence: `none`, `compile_error`, `test_failure`, `compiler_crash`, `timeout`, `skipped`, or `invalid` (the snippet could not be turned into mutants; no command ran). Survivor assistance reads this field instead of inferring the outcome class from prose. |
 | `stdout_excerpt`, `stderr_excerpt`, `failure_summary` | Bounded normalized excerpts. |
 | `skip_reason` | Stable skip reason string for skipped mutation entries; otherwise `null`. |
 
 Mutation-aware case entries must not reuse the ordinary `dt_...` value in `case.id`. They must copy the ordinary case location fields (`file`, `source_ref`, `block_refs`, `line_start`, and `line_end`) and preserve the original ordinary case ID in `case.mutation.doctest_case_id` so selectors and AI evidence can join normal doctest results to documentation mutants without line-number-derived IDs.
+
+Which cases are mutated:
+
+- only `zig test` cases, and only those whose ordinary entry is `passed` (expectation blocks included)
+- a `zig test` case that did not pass yields one `skipped` mutation entry with `skip_reason = "normal_doctest_did_not_pass"`; no mutant is executed for it
+- a case with no behavioral assertion yields one `skipped` entry with `skip_reason = "no_behavioral_assertion"`
+
+Each mutated snippet runs as `zig test src/doctest.zig` in its own generated workspace (`cwd` `<workspace>`), which is removed when the command returns.
+
+### Mutation examples
+
+A `zig before` + `zig after` pair is an ordinary case with `case.kind = "mutation"`: it keeps a `dt_...` ID, uses the ordinary statuses, and has no `case.mutation` object.
+
+- In a normal `zentinel doctest` run the pair is `skipped`.
+- In a `zentinel doctest --mutate` run the pair is validated: `passed` when one stable mutator applied to the `before` block produces exactly the `after` block (trailing whitespace ignored), `failed` with `ZNTL_DOCTEST_SNAPSHOT_MISMATCH` when none does, and `invalid` when the `before` block is not parseable Zig. Nothing is executed. Both blocks must be complete top-level Zig (declarations, not bare statements).
+
+Exit code: `zentinel doctest --mutate` exits `1` when an ordinary entry has a status other than `passed`, `skipped`, or `expected_compile_error`, exactly like `zentinel doctest`. Surviving documentation mutants are reported and do not change the exit code.
 
 ## Invalid Doctests
 
@@ -536,10 +588,18 @@ Invalid doctests include:
 
 - ambiguous expectation grouping
 - duplicate unlabeled identical cases in the same file
-- unsupported fence tags
-- CLI blocks that do not start with `zentinel`
-- JSON expected blocks without a producer
-- mutation `before` without matching `after`
+- duplicate case labels in the same file, and labels that do not match the label pattern
+- unsupported fence tags, more than one kind or match mode on a fence, and a kind or match mode the fence language does not take (see `docs/DOCTEST_BLOCK_FORMATS.md`)
+- a doctest fence that is unterminated, closed with a different fence length, written with `~~~`, or placed inside a blockquote
+- CLI blocks that do not start with `zentinel`, or that hold more than one command line
+- expectation blocks without a producer, and expectation blocks whose `case:` label matches no producer
+- an expectation block after a producer that takes none (`zig`, `toml config`, a mutation example)
+- mutation `before` without matching `after`, and `after` without `before`
+- a case whose workspace could not be created (`ZNTL_DOCTEST_WORKSPACE_FAILED`)
 - nondeterministic examples without explicit normalization
 
-Invalid doctests fail the doctest command.
+Invalid doctests fail the doctest command: each one is a `status = "invalid"` entry in `cases`, counted in `summary.invalid`, and the command exits `1`. None of them is dropped or skipped silently.
+
+An invalid entry is located like any other case (`file`, `line_start`, `line_end`, `source_ref`, `block_refs`) and can be selected with `--case`. Its `kind` is the kind its producer block would have had; an expectation block with no producer is reported with the kind of its language's producer (`zig_compile_pass`, `config`, `mutation` for a stray `zig after`) or `cli` for `text`, `json` and `diagnostic` blocks. Its `dt_...` ID is derived from the same inputs as a valid case's. Identical duplicate cases share one ID and are reported as one invalid entry whose `block_refs` list every occurrence.
+
+Fenced blocks inside an HTML comment are not documentation and are ignored.

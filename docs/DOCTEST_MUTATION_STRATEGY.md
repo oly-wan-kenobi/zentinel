@@ -38,18 +38,27 @@ Mutation-aware docs use paired blocks:
 ### Boundary comparison mutation
 
 ```zig before
-if (idx >= len) return error.OutOfBounds;
+fn inBounds(idx: usize, len: usize) bool {
+    return idx < len;
+}
 ```
 
 ```zig after
-if (idx > len) return error.OutOfBounds;
+fn inBounds(idx: usize, len: usize) bool {
+    return idx <= len;
+}
 ```
 ````
 
-The pair documents a mutator transformation. Future doctest mutation mode validates:
+The pair documents a mutator transformation. Both blocks are complete top-level Zig, because the mutators work on a parsed file. `zentinel doctest --mutate` validates:
 
 - the `before` block is recognized by the mutator
 - the generated replacement matches the `after` block
+
+A pair no stable mutator produces is a `failed` ordinary case (`ZNTL_DOCTEST_SNAPSHOT_MISMATCH`) and fails the command. A normal `zentinel doctest` run reports pairs as `skipped`.
+
+Not validated yet:
+
 - the operator metadata matches the surrounding spec
 - fixture assertions kill or expose the mutant as expected
 
@@ -136,7 +145,7 @@ JSON report fields should reuse the shared mutant model and add doctest context:
       "command": {
         "original": "zig test src/doctest.zig",
         "argv": ["zig", "test", "src/doctest.zig"],
-        "cwd": "<project>",
+        "cwd": "<workspace>",
         "environment_policy": "minimal",
         "shell": false
       },

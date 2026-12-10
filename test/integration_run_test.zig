@@ -435,12 +435,29 @@ test "project.root moves doctest mutation docs and command evidence into the con
         else => return error.BinaryCrashed,
     }
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
-    const first = parsed.object.get("cases").?.array.items[0].object;
-    const command = first.get("mutation").?.object.get("runner_evidence").?.object.get("command").?.object;
-    const original = command.get("original").?.string;
-    try expect(std.mem.find(u8, original, ".zig-cache/zentinel/doctest-mutate/") != null);
-    try expect(std.mem.find(u8, original, "src/doctest.zig") == null);
+    const cases = parsed.object.get("cases").?.array.items;
+    // The normal doctest pass runs first: its entry leads, the mutation entries
+    // derived from it follow.
+    const first = cases[0].object;
+    try expectEqualStrings("zig_test", first.get("kind").?.string);
+    try expectEqualStrings("passed", first.get("status").?.string);
     try expectEqualStrings("docs/killed.md", first.get("file").?.string);
+    const mutant = cases[1].object;
+    const command = mutant.get("mutation").?.object.get("runner_evidence").?.object.get("command").?.object;
+    // A mutated snippet runs inside its own generated workspace, so the command
+    // evidence is the stable workspace-relative one.
+    try expectEqualStrings("zig test src/doctest.zig", command.get("original").?.string);
+    try expectEqualStrings("<workspace>", command.get("cwd").?.string);
+    try expectEqualStrings("docs/killed.md", mutant.get("file").?.string);
+    // Scratch space and the persisted report live under the configured root,
+    // and the run removed every workspace it generated.
+    try tmp.dir.access(io, "proj/pkg/zig-out/zentinel/doctest/report.json", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "proj/.zig-cache", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "proj/pkg/.zig-cache/zentinel/doctest-mutate", .{}));
+    var scratch = try tmp.dir.openDir(io, "proj/pkg/.zig-cache/zentinel/doctest", .{ .iterate = true });
+    defer scratch.close(io);
+    var it = scratch.iterate();
+    try expect((try it.next(io)) == null);
 }
 
 test "explicit doctest config failures are rejected before missing docs" {
