@@ -874,6 +874,39 @@ test "a stdout write failure ends with one diagnostic line and the internal-erro
     try expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "\n"));
 }
 
+test "regression: run names an unknown option and rejects an unusable --output before running" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const unknown = try zentinel(a, tmp.dir, &.{ "run", "--frobnicate" });
+    try expectCoded(unknown, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(unknown.stderr, "unknown run option: --frobnicate");
+
+    // These used to run every mutant and only then fail to write the report.
+    const Case = struct { output: []const u8, needle: []const u8 };
+    for ([_]Case{
+        .{ .output = "", .needle = "--output: must not be empty" },
+        .{ .output = "src", .needle = "--output: src is a directory" },
+    }) |case| {
+        const out = try zentinel(a, tmp.dir, &.{ "run", "--output", case.output });
+        try expectCoded(out, 2, "ZNTL_CLI_INVALID_OPTION");
+        try expectContains(out.stderr, case.needle);
+        // No mutant ran: no progress line, no report.
+        try expectAbsent(out.stderr, "[1/");
+        try expectEqualStrings("", out.stdout);
+        try expect(!exists(tmp.dir, "zig-out/zentinel/report.json"));
+    }
+
+    // A usable explicit path still works.
+    const ok = try zentinel(a, tmp.dir, &.{ "run", "--output", "out/ci.json" });
+    try expectOk(ok);
+    try expect(exists(tmp.dir, "out/ci.json"));
+}
+
 // --- Source files the backend refuses ---------------------------------------------
 
 test "regression: a source file that does not parse is reported with its real line and column" {

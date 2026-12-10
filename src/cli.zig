@@ -1240,10 +1240,14 @@ fn runRun(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    var options = zentinel.run_command.parseArgs(inv.args) catch |err| {
+    var unknown_option: ?[]const u8 = null;
+    var options = zentinel.run_command.parseArgsNoting(inv.args, &unknown_option) catch |err| {
         const detail = switch (err) {
             error.MissingValue => "missing option value",
-            error.UnknownOption => "unknown run option",
+            error.UnknownOption => {
+                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown run option: {s}\n", .{unknown_option orelse ""});
+                return 2;
+            },
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
             error.PreviewOperator => "--operator names a preview operator that is not emitted yet; see docs/MUTATOR_SPEC.md for the stable operators",
             error.ConflictingOptions => "--verbose/--quiet are mutually exclusive, and --changed-only/--diff/--scope-files are mutually exclusive diff-scope inputs",
@@ -1251,7 +1255,7 @@ fn runRun(
             error.InvalidReportFormat => "--report must be text, json, jsonl, or junit",
             error.InvalidJobs => "--jobs must be a positive integer",
             error.InvalidMode => "--mode must be Debug, ReleaseSafe, ReleaseFast, or ReleaseSmall",
-            error.BackendNotInRun => "--backend is list-mutants-only; run always uses the stable AST backend (the experimental ZIR backend re-tags AST candidates and does no IR analysis)",
+            error.BackendNotInRun => "--backend is list-mutants-only; run always uses the stable AST backend (the experimental ZIR backend lists candidates and never takes part in a run)",
         };
         try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}\n", .{detail});
         return 2;
@@ -1288,6 +1292,25 @@ fn runRun(
     var roots = (try openEffectiveProjectRoot(io, dir, globals.root, cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
     const root_dir = roots.dir();
+
+    // An `--output` that can never be written is a usage error now, not a
+    // failed write after every mutant has been run.
+    if (options.output) |out| {
+        if (out.len == 0) {
+            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output: must not be empty\n");
+            return 2;
+        }
+        if (zentinel.config.pathEscapesRoot(io, root_dir, out)) {
+            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output must stay within the project root\n");
+            return 2;
+        }
+        if (root_dir.openDir(io, out, .{})) |opened| {
+            var existing = opened;
+            existing.close(io);
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is a directory; name the report file\n", .{out});
+            return 2;
+        } else |_| {}
+    }
 
     // Discover Zig exactly as the baseline will run it (cwd = the effective
     // project root, minimal command environment), so the version validated and

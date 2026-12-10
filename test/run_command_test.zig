@@ -1252,6 +1252,19 @@ test "run rejects --backend with a dedicated error and the backend docs state th
     }
 }
 
+test "regression: an unknown run option is handed back so the adapter can name it" {
+    var unknown: ?[]const u8 = null;
+    try expectError(error.UnknownOption, rc.parseArgsNoting(&.{ "--fail-on-survivors", "--frobnicate", "--quiet" }, &unknown));
+    try expectEqualStrings("--frobnicate", unknown.?);
+
+    // Any other failure, and success, leave it unset.
+    unknown = null;
+    try expectError(error.MissingValue, rc.parseArgsNoting(&.{"--jobs"}, &unknown));
+    try expect(unknown == null);
+    _ = try rc.parseArgsNoting(&.{"--quiet"}, &unknown);
+    try expect(unknown == null);
+}
+
 test "joinCommands is injective: distinct command vectors never collide into one key field" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

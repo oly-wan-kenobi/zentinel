@@ -101,6 +101,10 @@ change between minor versions; breaking changes are called out here.
   them under the config-sized bound and reported every read failure as
   "documentation file not found". The bound is now the 64 MiB source limit,
   and an unreadable or oversized file says so.
+- **`run` rejects an unusable `--output` before running.** An empty path or
+  one that names a directory used to fail only when the report was written,
+  after every mutant had run. An unknown `run` option is now named in the
+  error.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now
@@ -150,8 +154,8 @@ change between minor versions; breaking changes are called out here.
   Default single-mode Debug runs are unchanged.
 - **Zig version discovery now probes the compiler the tests actually run.**
   `zig version` ran in zentinel's own working directory with the full
-  developer environment, while test commands run in the project root with the
-  minimal environment. With a per-directory toolchain manager (asdf, mise,
+  developer environment, while test commands run under the project root with
+  the minimal environment. With a per-directory toolchain manager (asdf, mise,
   `.zig-version` wrappers) or a `--root` other than the current directory,
   zentinel could validate and record one Zig version while the tests ran
   another. Discovery now runs in the effective project root with the minimal

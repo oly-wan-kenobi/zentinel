@@ -319,7 +319,7 @@ The git-derived scopes read file names exactly as git stores them (NUL-separated
 
 Default text output emphasizes survivors and diagnostics, not percentages.
 
-Explicit `--output <path>` inherits the same project-root restriction as `report.output_dir`; paths outside the project root are rejected unless a future policy explicitly allows them.
+Explicit `--output <path>` inherits the same project-root restriction as `report.output_dir`; paths outside the project root are rejected unless a future policy explicitly allows them. An `--output` that is empty, leaves the project root, or names an existing directory is rejected with `ZNTL_CLI_INVALID_OPTION` and exit code `2` before the baseline runs, not after the run when the report is written.
 
 ## AI Commands
 

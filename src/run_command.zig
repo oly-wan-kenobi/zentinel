@@ -386,6 +386,13 @@ const SeenScalars = struct {
 /// Only documented options are accepted; anything else is a usage error so the
 /// adapter can reject it instead of silently ignoring it.
 pub fn parseArgs(args: []const []const u8) ParseError!Options {
+    var unknown: ?[]const u8 = null;
+    return parseArgsNoting(args, &unknown);
+}
+
+/// `parseArgs`, additionally storing in `unknown_option` the argument an
+/// `error.UnknownOption` is about, so the adapter can name it.
+pub fn parseArgsNoting(args: []const []const u8, unknown_option: *?[]const u8) ParseError!Options {
     var opts: Options = .{};
     var seen: SeenScalars = .{};
     var i: usize = 0;
@@ -481,10 +488,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
             if (i >= args.len) return error.MissingValue;
             opts.scope_files_csv = args[i];
         } else if (std.mem.eql(u8, arg, "--backend")) {
-            // The experimental ZIR/AIR backends re-tag the AST candidate set and
-            // are reachable only from `list-mutants`; `run` always uses the stable
-            // AST backend, so `run --backend` is an explicit usage error rather
-            // than a silently ignored no-op.
+            // The experimental ZIR backend is reachable only from `list-mutants`
+            // (docs/ZIR_BACKEND.md); `run` always uses the stable AST backend, so
+            // `run --backend` is an explicit usage error rather than a silently
+            // ignored no-op.
             return error.BackendNotInRun;
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             // Accepted for CLI uniformity (root.zig and doctest accept it too),
@@ -492,6 +499,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
             // so there is nothing to suppress and nothing to store. Rejecting it
             // would make `--no-color` inconsistent across subcommands.
         } else {
+            unknown_option.* = arg;
             return error.UnknownOption;
         }
     }
