@@ -399,6 +399,64 @@ test "zentinel doctest refuses to run from inside a doctest" {
     try expectExit(mutate, 2);
 }
 
+test "doctest --mutate validates normally first and fails on an invalid block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const doc =
+        \\# Strong example
+        \\
+        \\```zig test
+        \\const std = @import("std");
+        \\
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b;
+        \\}
+        \\
+        \\test "add is correct" {
+        \\    try std.testing.expect(add(2, 3) == 5);
+        \\}
+        \\```
+        \\
+        \\# Orphan expectation
+        \\
+        \\```json expected
+        \\{}
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "mutate.md", doc, a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--file", "./docs/mutate.md" });
+    // The mutation pass used to be the whole run: no normal validation, so the
+    // invalid block was never reported and the command exited 0.
+    try expectExit(result, 1);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
+    const run = parsed.object.get("run").?.object;
+    try expect(std.mem.startsWith(u8, run.get("id").?.string, "doctest_run_"));
+    try expectEqualStrings(zentinel.version, run.get("zentinel_version").?.string);
+    try expectEqualStrings("zentinel doctest --mutate --file docs/mutate.md", run.get("command").?.string);
+    const summary = parsed.object.get("summary").?.object;
+    try expectEqual(@as(i64, 2), summary.get("total").?.integer);
+    try expectEqual(@as(i64, 1), summary.get("passed").?.integer);
+    try expectEqual(@as(i64, 1), summary.get("invalid").?.integer);
+    const mutation = summary.get("mutation").?.object;
+    try expect(mutation.get("total").?.integer >= 1);
+    try expectEqual(@as(i64, 1), mutation.get("killed").?.integer);
+    // No scratch files are left behind, in the old location or the new one.
+    try expect(!exists(io, proj, ".zig-cache/zentinel/doctest-mutate"));
+    var scratch = try proj.openDir(io, ".zig-cache/zentinel/doctest", .{ .iterate = true });
+    defer scratch.close(io);
+    var it = scratch.iterate();
+    try expect((try it.next(io)) == null);
+}
+
 test "a CLI doctest runs the binary under test, not the zentinel on PATH" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // POSIX stub script
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

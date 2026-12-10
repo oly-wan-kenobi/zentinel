@@ -458,3 +458,57 @@ test "block lines are recorded so a colon in the doc path cannot hide an expecta
     // The ref text itself now parses back to the same line.
     try expectEqual(@as(u32, 5), dcase.lineOfRef(c.block_refs[1]));
 }
+
+// --- producers that cannot carry an expectation ------------------------------
+
+test "an expectation after toml config or after a mutation pair is an invalid case" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A valid config produces no output, so a `json expected` block after
+    // `toml config` could only ever fail with an unrelated snapshot mismatch.
+    const config_src =
+        "```toml config\n" ++
+        "[project]\n" ++
+        "name = \"x\"\n" ++
+        "```\n" ++
+        "\n" ++
+        "```json expected\n" ++
+        "{\"project\":{\"name\":\"x\"}}\n" ++
+        "```\n";
+    const config = try extractor.extractSource(a, "doc.md", config_src);
+    try expectEqual(@as(usize, 0), config.cases.len);
+    try expectEqual(@as(usize, 1), config.invalid.len);
+    try expect(hasInvalidMessage(config, "toml config block cannot take an expected-output block"));
+    try expectEqual(dcase.CaseKind.config, config.invalid[0].case.kind);
+
+    // `toml config_fail` still takes its expected diagnostic.
+    const fail_src =
+        "```toml config_fail\n" ++
+        "[backend]\n" ++
+        "default = \"zir\"\n" ++
+        "```\n" ++
+        "\n" ++
+        "```text output contains\n" ++
+        "backend\n" ++
+        "```\n";
+    const fail = try extractor.extractSource(a, "doc.md", fail_src);
+    try expectEqual(@as(usize, 1), fail.cases.len);
+    try expectEqual(@as(usize, 0), fail.invalid.len);
+
+    const pair_src =
+        "```zig before\n" ++
+        "const a = 1;\n" ++
+        "```\n" ++
+        "\n" ++
+        "```zig after\n" ++
+        "const a = 2;\n" ++
+        "```\n" ++
+        "\n" ++
+        "```text output\n" ++
+        "x\n" ++
+        "```\n";
+    const pair = try extractor.extractSource(a, "doc.md", pair_src);
+    try expectEqual(@as(usize, 0), pair.cases.len);
+    try expect(hasInvalidMessage(pair, "mutation example cannot take an expected-output block"));
+}

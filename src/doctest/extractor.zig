@@ -169,6 +169,22 @@ const Builder = struct {
 
 const invalid_code = error_codes.doctest_invalid_block;
 
+/// Why a producer of `kind` cannot carry an expectation block, or null when it
+/// can. An expectation that can never be checked must be reported, not attached
+/// to a case that then fails (or passes) for an unrelated reason.
+fn expectationProblem(kind: case.CaseKind) ?[]const u8 {
+    return switch (kind) {
+        // Plain compile-pass snippets have no stable output contract.
+        .zig_compile_pass => "compile-pass block cannot take an expected-output block",
+        // A valid config produces no output, and there is no normalized config
+        // representation to compare a `json expected` block against.
+        .config => "toml config block cannot take an expected-output block",
+        // A before/after pair is its own expectation.
+        .mutation => "mutation example cannot take an expected-output block",
+        .zig_test, .zig_compile_fail, .cli, .config_fail => null,
+    };
+}
+
 /// Group an already-parsed block list into typed cases. `parse_diags` are
 /// folded into the result so callers see parser and extraction problems
 /// together.
@@ -260,11 +276,10 @@ pub fn extract(
             } else {
                 try bld.invalidBlock(idx, invalid_code, "zig after without a preceding zig before", true);
             }
-        } else if (g.kind == .zig_compile_pass) {
-            // Plain compile-pass snippets have no stable output contract.
-            try bld.diag(invalid_code, "compile-pass block cannot take an expected-output block", b.line_start);
+        } else if (expectationProblem(g.kind)) |message| {
+            try bld.diag(invalid_code, message, b.line_start);
             try g.indices.append(arena, idx);
-            g.problem = "compile-pass block cannot take an expected-output block";
+            g.problem = message;
             if (current == ti) current = null;
         } else {
             try g.indices.append(arena, idx);

@@ -1,0 +1,300 @@
+//! Regression tests for `zentinel doctest --mutate` (doctest_command.runMutate):
+//! the normal doctest pass runs first and gates mutation, its cases and counts
+//! are in the report, the run metadata is real, and before/after pairs are
+//! validated.
+const std = @import("std");
+const zentinel = @import("zentinel");
+const dc = zentinel.doctest_command;
+const dreport = zentinel.doctest.report;
+const me = zentinel.doctest.mutation_experiment;
+const workspace = zentinel.doctest.workspace;
+const proc = zentinel.runner;
+const Invocation = zentinel.doctest.runner.Invocation;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+fn outcome(code: i64, stdout: []const u8, stderr: []const u8) proc.RawOutcome {
+    return .{ .exit_code = code, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = stdout, .stderr = stderr };
+}
+
+/// Normal-pass executor: `zentinel ...` commands fail when `cli_fails`, Zig
+/// commands pass and print `zig_stderr`.
+const Normal = struct {
+    cli_fails: bool = false,
+    zig_stderr: []const u8 = "All 1 tests passed.\n",
+    calls: usize = 0,
+
+    fn run(ctx: *anyopaque, inv: Invocation) proc.RawOutcome {
+        const self: *Normal = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (std.mem.eql(u8, inv.argv[0], "zentinel")) {
+            return if (self.cli_fails) outcome(1, "", "error: boom\n") else outcome(0, "ok\n", "");
+        }
+        return outcome(0, "", self.zig_stderr);
+    }
+
+    fn materialize(ctx: *anyopaque, plan: workspace.Plan) workspace.MaterializeError!void {
+        _ = ctx;
+        _ = plan;
+    }
+};
+
+/// Mutation-pass snippet runner: a snippet mutated to `a - b` fails its test
+/// (killed); anything else passes (the original, and surviving mutants).
+const Snippets = struct {
+    calls: usize = 0,
+
+    fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+        const self: *Snippets = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        const broke = std.mem.find(u8, mutated, "return a - b") != null;
+        return outcome(if (broke) 1 else 0, "", if (broke) "1 failed.\n" else "");
+    }
+};
+
+fn observation() dc.Observation {
+    return .{
+        .run_id = "doctest_run_19b2c3d4e5f_00aa11bb22cc33dd",
+        .started_at = "2026-01-02T03:04:05Z",
+        .zentinel_version = "9.9.9",
+        .zig_version = "0.17.1",
+        .project_root = "<project>",
+        .command = "zentinel doctest --mutate --file docs/m.md",
+    };
+}
+
+fn runMutate(a: std.mem.Allocator, normal: *Normal, snippets: *Snippets, src: []const u8) !dc.MutateOutput {
+    return dc.runMutate(a, "docs/m.md", src, observation(), .{
+        .executor = .{ .ctx = normal, .runFn = Normal.run },
+        .provider = .{ .ctx = normal, .materializeFn = Normal.materialize },
+    }, .{ .ctx = snippets, .runFn = Snippets.run });
+}
+
+const add_test =
+    \\```zig test
+    \\const std = @import("std");
+    \\
+    \\fn add(a: i32, b: i32) i32 {
+    \\    return a + b;
+    \\}
+    \\
+    \\test "add is correct" {
+    \\    try std.testing.expect(add(2, 3) == 5);
+    \\}
+    \\```
+    \\
+;
+
+fn ordinaryCount(cases: []const dc.MutateCase) usize {
+    var n: usize = 0;
+    for (cases) |c| {
+        if (c == .ordinary) n += 1;
+    }
+    return n;
+}
+
+test "doctest --mutate runs the normal doctests, reports them, and fails when one fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "# Doc\n\n```bash cli\nzentinel check\n```\n\n## Example\n\n" ++ add_test;
+    var normal = Normal{ .cli_fails = true };
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+
+    // The failing CLI example used to be ignored entirely: `--mutate` reported
+    // `summary.total = 0` and exited 0.
+    try expectEqual(@as(u8, 1), out.exit_code);
+    try expectEqual(@as(u64, 2), out.report.summary.total);
+    try expectEqual(@as(u64, 1), out.report.summary.failed);
+    try expectEqual(@as(u64, 1), out.report.summary.passed);
+    try expectEqual(@as(usize, 2), ordinaryCount(out.report.cases));
+    // The passing `zig test` example is still mutated.
+    try expect(out.report.summary.mutation.total >= 1);
+    try expectEqual(@as(u64, 1), out.report.summary.mutation.killed);
+    try expectEqual(out.report.cases.len, 2 + out.report.summary.mutation.total);
+}
+
+test "doctest --mutate exits 0 when every normal doctest passes, survivors included" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, add_test);
+    try expectEqual(@as(u8, 0), out.exit_code);
+    try expectEqual(@as(u64, 1), out.report.summary.passed);
+    try expect(out.report.summary.mutation.total >= 1);
+}
+
+test "a zig test whose expectation fails is not mutated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The snippet itself passes `zig test`; only its expectation block fails.
+    // The mutation pass used to look at the snippet alone and mutate it.
+    const src = add_test ++ "\n```text output contains\nthis line is never printed\n```\n";
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+
+    try expectEqual(@as(u8, 1), out.exit_code);
+    try expectEqual(@as(u64, 1), out.report.summary.failed);
+    try expectEqual(@as(u64, 1), out.report.summary.mutation.total);
+    try expectEqual(@as(u64, 1), out.report.summary.mutation.skipped);
+    try expectEqual(@as(usize, 0), snippets.calls);
+    const m = out.report.cases[1].mutation;
+    try expectEqualStrings("skipped", m.status);
+    try expectEqualStrings("normal_doctest_did_not_pass", m.mutation.runner_evidence.skip_reason.?);
+    // A mutation entry copies every grouped block ref, not only the anchor.
+    try expectEqual(@as(usize, 2), m.block_refs.len);
+    try expectEqualStrings("docs/m.md:13", m.block_refs[1]);
+}
+
+test "a mutation-aware report records the real run, not placeholder metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, add_test);
+    // These were hard-coded: id "doctest_mutation_run", version "0.0.0",
+    // started_at 1970-01-01, command "zentinel doctest --mutate".
+    try expectEqualStrings("doctest_run_19b2c3d4e5f_00aa11bb22cc33dd", out.report.run.id);
+    try expectEqualStrings("9.9.9", out.report.run.zentinel_version);
+    try expectEqualStrings("2026-01-02T03:04:05Z", out.report.run.started_at);
+    try expectEqualStrings("zentinel doctest --mutate --file docs/m.md", out.report.run.command);
+}
+
+test "mutation-aware cases are ordered by line, each ordinary case before its mutants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Three independent examples; with id-only ordering their mutants
+    // interleave by hash instead of following the document.
+    const second = try std.mem.replaceOwned(u8, a, add_test, "add", "sum");
+    const third = try std.mem.replaceOwned(u8, a, add_test, "add", "plus");
+    const src = try std.mem.concat(a, u8, &.{ add_test, "\n# Two\n\n", second, "\n# Three\n\n", third });
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+
+    var last_line: u32 = 0;
+    var ordinary_seen: usize = 0;
+    for (out.report.cases) |c| {
+        const line = switch (c) {
+            inline else => |v| v.line_start,
+        };
+        try expect(line >= last_line);
+        if (c == .ordinary) {
+            // The first entry at a new line is the ordinary case.
+            try expect(line > last_line);
+            ordinary_seen += 1;
+        } else {
+            try expectEqual(last_line, line);
+        }
+        last_line = line;
+    }
+    try expectEqual(@as(usize, 3), ordinary_seen);
+}
+
+test "doctest --mutate validates before/after pairs; a normal run leaves them skipped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\```zig before
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b;
+        \\}
+        \\```
+        \\
+        \\```zig after
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a - b;
+        \\}
+        \\```
+        \\
+        \\# Not a mutation any stable operator produces
+        \\
+        \\```zig before
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b;
+        \\}
+        \\```
+        \\
+        \\```zig after
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b + 1;
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    try expectEqual(@as(u8, 1), out.exit_code);
+    try expectEqual(@as(usize, 2), out.report.cases.len);
+    const good = out.report.cases[0].ordinary;
+    const drift = out.report.cases[1].ordinary;
+    try expectEqual(dreport.CaseKind.mutation, good.kind);
+    try expectEqual(dreport.Status.passed, good.status);
+    try expectEqual(dreport.Status.failed, drift.status);
+    try expectEqualStrings("ZNTL_DOCTEST_SNAPSHOT_MISMATCH", drift.diagnostics[0].code);
+    try expect(good.command == null and good.result == null);
+    // Nothing is executed for a pair.
+    try expectEqual(@as(usize, 0), normal.calls);
+    try expectEqual(@as(usize, 0), snippets.calls);
+
+    const plain = try dc.run(a, .{ .format = .json }, "docs/m.md", src, observation(), .{
+        .executor = .{ .ctx = &normal, .runFn = Normal.run },
+        .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+    });
+    for (plain.report.cases) |c| try expectEqual(dreport.Status.skipped, c.status);
+    try expectEqual(@as(u8, 0), plain.exit_code);
+}
+
+test "doctest --mutate reports invalid blocks and fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = add_test ++ "\n# Orphan\n\n```json expected\n{}\n```\n";
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    try expectEqual(@as(u8, 1), out.exit_code);
+    try expectEqual(@as(u64, 1), out.report.summary.invalid);
+    try expectEqual(@as(u64, 2), out.report.summary.total);
+}
+
+test "the mutation-aware JSON keeps ordinary and mutation entries in their own shapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, add_test);
+    const json = try dc.mutateToJson(a, out.report);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    try expectEqualStrings("zentinel.doctest.report.v1", parsed.object.get("schema_version").?.string);
+    const summary = parsed.object.get("summary").?.object;
+    try expectEqual(@as(i64, 1), summary.get("total").?.integer);
+    try expect(summary.get("mutation").?.object.get("total").?.integer >= 1);
+    const cases = parsed.object.get("cases").?.array.items;
+    try expect(cases.len >= 2);
+    for (cases) |c| {
+        const id = c.object.get("id").?.string;
+        if (std.mem.startsWith(u8, id, "dm_")) {
+            try expectEqualStrings("mutation", c.object.get("kind").?.string);
+            const m = c.object.get("mutation").?.object;
+            try expect(std.mem.startsWith(u8, m.get("doctest_case_id").?.string, "dt_"));
+        } else {
+            try expect(std.mem.startsWith(u8, id, "dt_"));
+            try expectEqualStrings("zig_test", c.object.get("kind").?.string);
+            try expect(c.object.get("mutation") == null);
+            try expectEqualStrings("passed", c.object.get("status").?.string);
+        }
+    }
+}

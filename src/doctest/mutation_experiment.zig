@@ -347,12 +347,24 @@ fn mutatedDiff(arena: std.mem.Allocator, m: mutant.Mutant) std.mem.Allocator.Err
     return buf;
 }
 
-fn lessById(_: void, a: StableMutationCase, b: StableMutationCase) bool {
+/// Report order (docs/DOCTEST_SPEC.md "Doctest Reports"): project-relative
+/// file path, anchor line, then durable id.
+pub fn lessByLocation(_: void, a: StableMutationCase, b: StableMutationCase) bool {
+    switch (std.mem.order(u8, a.file, b.file)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    if (a.line_start != b.line_start) return a.line_start < b.line_start;
     return std.mem.order(u8, a.id, b.id) == .lt;
 }
 
+/// A mutation entry copies the ordinary case's location fields, including
+/// every grouped block ref (docs/DOCTEST_SPEC.md "Mutation-Aware Doctest
+/// Reports"), not just the anchor.
 fn blockRefs(arena: std.mem.Allocator, c: case_mod.Case) std.mem.Allocator.Error![]const []const u8 {
-    return arena.dupe([]const u8, &.{c.source_ref});
+    if (c.block_refs.len == 0) return arena.dupe([]const u8, &.{c.source_ref});
+    return c.block_refs;
 }
 
 fn skippedMutationCase(arena: std.mem.Allocator, c: case_mod.Case, reason: []const u8) std.mem.Allocator.Error!StableMutationCase {
@@ -471,10 +483,31 @@ fn candidatesOrParseError(arena: std.mem.Allocator, source: []const u8) std.mem.
     return .{ .ok = try collector.finish() };
 }
 
+/// Which doctest cases may be mutated.
+pub const Gate = struct {
+    /// Durable `dt_...` ids of the cases whose NORMAL doctest passed, with
+    /// every expectation block checked. Null means no normal pass was run, and
+    /// the snippet-level preflight inside the mutation pass is the only gate.
+    passed_case_ids: ?[]const []const u8 = null,
+
+    fn allows(self: Gate, case_id: []const u8) bool {
+        const ids = self.passed_case_ids orelse return true;
+        for (ids) |id| {
+            if (std.mem.eql(u8, id, case_id)) return true;
+        }
+        return false;
+    }
+};
+
+pub const StableCases = struct {
+    cases: []const StableMutationCase,
+    summary: StableMutationSummary,
+};
+
 /// Run the stabilized mutation-aware pass over `source`. Opt-in only; a normal
 /// doctest failure (or a case with no behavioral assertion) yields a single
 /// `skipped` mutation entry and never executes mutants for that case. Output is
-/// deterministic and sorted by durable `dm_...` id.
+/// deterministic and sorted by file, anchor line, and durable `dm_...` id.
 pub fn stableMutationRun(
     arena: std.mem.Allocator,
     file: []const u8,
@@ -483,7 +516,20 @@ pub fn stableMutationRun(
     opted_in: bool,
 ) StableError!StableReport {
     if (!opted_in) return error.NotOptedIn;
+    const r = try stableMutationCases(arena, file, source, snippet_runner, .{});
+    return .{ .summary = .{ .mutation = r.summary }, .cases = r.cases };
+}
 
+/// The mutation entries for `source`: every `zig test` case is either mutated
+/// or reported `skipped`. A case the `gate` does not allow (its normal doctest
+/// did not pass) is skipped without running anything.
+pub fn stableMutationCases(
+    arena: std.mem.Allocator,
+    file: []const u8,
+    source: []const u8,
+    snippet_runner: SnippetRunner,
+    gate: Gate,
+) std.mem.Allocator.Error!StableCases {
     const parsed = try parser.parse(arena, file, source);
     const extracted = try extractor.extract(arena, file, parsed.blocks, parsed.diagnostics);
 
@@ -495,6 +541,15 @@ pub fn stableMutationRun(
         const producer = block.findByLine(parsed.blocks, c.anchor_line) orelse continue;
         const snippet = producer.content;
 
+        // A case whose normal doctest (expectations included) did not pass is
+        // never mutated: a "killed" verdict against an example that already
+        // fails says nothing about the example.
+        if (!gate.allows(c.id)) {
+            try cases.append(arena, try skippedMutationCase(arena, c, "normal_doctest_did_not_pass"));
+            mutation_summary.total += 1;
+            mutation_summary.skipped += 1;
+            continue;
+        }
         if (!try hasBehavioralAssertion(arena, snippet)) {
             try cases.append(arena, try skippedMutationCase(arena, c, "no_behavioral_assertion"));
             mutation_summary.total += 1;
@@ -600,8 +655,8 @@ pub fn stableMutationRun(
     }
 
     const out = try cases.toOwnedSlice(arena);
-    std.mem.sort(StableMutationCase, out, {}, lessById);
-    return .{ .summary = .{ .mutation = mutation_summary }, .cases = out };
+    std.mem.sort(StableMutationCase, out, {}, lessByLocation);
+    return .{ .cases = out, .summary = mutation_summary };
 }
 
 pub fn stableToJson(arena: std.mem.Allocator, r: StableReport) std.mem.Allocator.Error![]u8 {

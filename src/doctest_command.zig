@@ -5,7 +5,9 @@
 // snapshot modules to execute normal documentation doctests and assemble a
 // deterministic zentinel.doctest.report.v1 report. Pure: process execution and
 // workspace materialization are injected (the CLI wires the real adapters; tests
-// inject mocks). No mutation-aware behavior, cache, or AI.
+// inject mocks). `runMutate` is the mutation-aware entry point: the same normal
+// pass first (preflight), then the mutation pass over the cases that passed.
+// No cache, no AI.
 const std = @import("std");
 const block = @import("doctest/block.zig");
 const parser = @import("doctest/parser.zig");
@@ -18,6 +20,9 @@ const normalizer = @import("doctest/normalizer.zig");
 const matcher = @import("doctest/matcher.zig");
 const snap = @import("doctest/snapshot.zig");
 const doc_report = @import("doctest/report.zig");
+const mutation = @import("doctest/mutation_experiment.zig");
+const mutator_doctest = @import("doctest/mutator_doctest.zig");
+const error_codes = @import("error_codes.zig");
 
 pub const Format = enum { text, json };
 
@@ -182,6 +187,23 @@ pub fn run(
     obs: Observation,
     deps: Deps,
 ) RunError!Output {
+    return runPass(arena, options, doc_file, doc_source, obs, deps, .normal);
+}
+
+/// `normal` leaves `zig before`/`zig after` pairs `skipped`; `mutate` (the
+/// preflight of `zentinel doctest --mutate`) validates them against the stable
+/// mutators.
+const Pass = enum { normal, mutate };
+
+fn runPass(
+    arena: std.mem.Allocator,
+    options: Options,
+    doc_file: []const u8,
+    doc_source: []const u8,
+    obs: Observation,
+    deps: Deps,
+    pass: Pass,
+) RunError!Output {
     const parsed = try parser.parse(arena, doc_file, doc_source);
     const extracted = try extractor.extract(arena, doc_file, parsed.blocks, parsed.diagnostics);
 
@@ -204,6 +226,10 @@ pub fn run(
 
     var cases: std.ArrayList(doc_report.Case) = .empty;
     for (selected) |c| {
+        if (pass == .mutate and c.kind == .mutation) {
+            try cases.append(arena, try pairCase(arena, c, parsed.blocks));
+            continue;
+        }
         try cases.append(arena, try runCase(arena, c, parsed.blocks, deps, project_root_abs, obs));
     }
     for (invalid) |ic| try cases.append(arena, try invalidCase(arena, ic));
@@ -247,6 +273,179 @@ fn invalidCase(arena: std.mem.Allocator, ic: extractor.InvalidCase) std.mem.Allo
         .diagnostics = diags,
         .advisory = .{},
     };
+}
+
+/// Validate a `zig before` + `zig after` pair: the documented `after` must be
+/// exactly what one stable mutator produces from `before`
+/// (docs/DOCTEST_MUTATION_STRATEGY.md "Mutation-Aware Documentation"). Nothing
+/// is executed, so the entry carries no command or result evidence.
+fn pairCase(arena: std.mem.Allocator, c: case_mod.Case, blocks: []const block.Block) std.mem.Allocator.Error!doc_report.Case {
+    var status: doc_report.Status = .invalid;
+    var diag: ?doc_report.Diagnostic = .{ .code = error_codes.doctest_invalid_block, .message = "mutation example is missing its before or after block" };
+    if (c.block_refs.len >= 2) {
+        if (blockOfRef(blocks, c, 0)) |before| {
+            if (blockOfRef(blocks, c, 1)) |after| {
+                const res = try mutator_doctest.validatePair(arena, before.content, after.content);
+                if (res.matched) {
+                    status = .passed;
+                    diag = null;
+                } else if (res.parse_error) {
+                    diag = .{ .code = "ZNTL_BACKEND_PARSE_ERROR", .message = "could not parse the before block of the mutation example" };
+                } else if (res.invalid_candidate) {
+                    diag = .{ .code = "ZNTL_MUTATOR_INVALID_CANDIDATE", .message = "a mutator generated an invalid candidate for the before block" };
+                } else {
+                    status = .failed;
+                    diag = .{ .code = error_codes.doctest_snapshot_mismatch, .message = "documented transformation is not produced by any stable mutator" };
+                }
+            }
+        }
+    }
+    return .{
+        .id = c.id,
+        .file = c.file,
+        .line_start = c.line_start,
+        .line_end = c.line_end,
+        .source_ref = c.source_ref,
+        .block_refs = c.block_refs,
+        .kind = c.kind,
+        .status = status,
+        .expectation = if (c.block_refs.len >= 2) .{ .mode = .exact, .block_ref = c.block_refs[1] } else null,
+        .command = null,
+        .result = null,
+        .diagnostics = if (diag) |d| try arena.dupe(doc_report.Diagnostic, &.{d}) else &.{},
+        .advisory = .{},
+    };
+}
+
+// --- `zentinel doctest --mutate` -------------------------------------------
+
+/// One entry of a mutation-aware report: an ordinary (preflight) doctest case
+/// or a `dm_...` mutation entry. Each serializes as its own object shape.
+pub const MutateCase = union(enum) {
+    ordinary: doc_report.Case,
+    mutation: mutation.StableMutationCase,
+
+    pub fn jsonStringify(self: MutateCase, jw: anytype) !void {
+        switch (self) {
+            inline else => |v| try jw.write(v),
+        }
+    }
+
+    fn file(self: MutateCase) []const u8 {
+        return switch (self) {
+            inline else => |v| v.file,
+        };
+    }
+
+    fn line(self: MutateCase) u32 {
+        return switch (self) {
+            inline else => |v| v.line_start,
+        };
+    }
+
+    fn id(self: MutateCase) []const u8 {
+        return switch (self) {
+            inline else => |v| v.id,
+        };
+    }
+};
+
+/// The ordinary doctest summary keys plus the separate `mutation` partition
+/// (docs/DOCTEST_SPEC.md "Mutation-Aware Doctest Reports").
+pub const MutateSummary = struct {
+    total: u64,
+    passed: u64,
+    failed: u64,
+    compile_error: u64,
+    expected_compile_error: u64,
+    timeout: u64,
+    skipped: u64,
+    invalid: u64,
+    mutation: mutation.StableMutationSummary,
+};
+
+pub const MutateReport = struct {
+    schema_version: []const u8 = doc_report.schema_version,
+    run: doc_report.Run,
+    summary: MutateSummary,
+    cases: []const MutateCase,
+};
+
+pub const MutateOutput = struct {
+    report: MutateReport,
+    /// 1 when the normal (preflight) pass has a failing or invalid case, like
+    /// `zentinel doctest`. Surviving documentation mutants are reported and do
+    /// not change the exit code.
+    exit_code: u8,
+};
+
+/// File, anchor line, then the ordinary entry ahead of the mutation entries
+/// derived from it, then durable id.
+fn lessMutateCase(_: void, a: MutateCase, b: MutateCase) bool {
+    switch (std.mem.order(u8, a.file(), b.file())) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    if (a.line() != b.line()) return a.line() < b.line();
+    const a_mut = a == .mutation;
+    const b_mut = b == .mutation;
+    if (a_mut != b_mut) return b_mut;
+    return std.mem.order(u8, a.id(), b.id()) == .lt;
+}
+
+/// `zentinel doctest --mutate`: validate every example normally, then mutate
+/// the `zig test` examples that passed. The report holds both the ordinary
+/// entries and the mutation entries; `summary` counts the ordinary entries and
+/// `summary.mutation` the mutation entries.
+pub fn runMutate(
+    arena: std.mem.Allocator,
+    doc_file: []const u8,
+    doc_source: []const u8,
+    obs: Observation,
+    deps: Deps,
+    snippet_runner: mutation.SnippetRunner,
+) std.mem.Allocator.Error!MutateOutput {
+    const normal = runPass(arena, .{ .file = doc_file, .format = .json }, doc_file, doc_source, obs, deps, .mutate) catch |err| switch (err) {
+        error.CaseNotFound => unreachable, // no --case selector on this path
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    var passed: std.ArrayList([]const u8) = .empty;
+    for (normal.report.cases) |c| {
+        if (c.status == .passed) try passed.append(arena, c.id);
+    }
+    const mutated = try mutation.stableMutationCases(arena, doc_file, doc_source, snippet_runner, .{ .passed_case_ids = passed.items });
+
+    var cases: std.ArrayList(MutateCase) = .empty;
+    for (normal.report.cases) |c| try cases.append(arena, .{ .ordinary = c });
+    for (mutated.cases) |c| try cases.append(arena, .{ .mutation = c });
+    const case_slice = try cases.toOwnedSlice(arena);
+    std.mem.sort(MutateCase, case_slice, {}, lessMutateCase);
+
+    const s = normal.report.summary;
+    return .{
+        .report = .{
+            .run = normal.report.run,
+            .summary = .{
+                .total = s.total,
+                .passed = s.passed,
+                .failed = s.failed,
+                .compile_error = s.compile_error,
+                .expected_compile_error = s.expected_compile_error,
+                .timeout = s.timeout,
+                .skipped = s.skipped,
+                .invalid = s.invalid,
+                .mutation = mutated.summary,
+            },
+            .cases = case_slice,
+        },
+        .exit_code = normal.exit_code,
+    };
+}
+
+pub fn mutateToJson(arena: std.mem.Allocator, report: MutateReport) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
 }
 
 /// The block a grouped ref points at. Resolved through the case's recorded
