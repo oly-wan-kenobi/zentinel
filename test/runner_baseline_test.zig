@@ -307,6 +307,153 @@ test "a zig build test compile failure stays compile_error" {
     try expectEqual(report.FailureKind.compile_error, cr.failure_kind);
 }
 
+// --- Line-anchored classification (multi-artifact builds, echoed source) ---
+//
+// The markers used to be bare substrings (`passed;`, `tests passed`,
+// `: error: `) searched anywhere in the output. Two real Zig 0.17.1 shapes
+// defeat that, both crediting a mutant that does not compile to the tests:
+//
+//   1. `zig build test` with more than one test artifact: the mutated artifact
+//      fails to compile while another still builds and passes, so the Build
+//      Summary carries a `tests passed` clause next to the compile failure.
+//   2. The compiler echoes the offending SOURCE line under each diagnostic, and
+//      source text is free to contain `passed;`.
+//
+// And one shape the other way: a direct `zig test` that panics prints no runner
+// summary at all, so a diagnostic-shaped line the test itself wrote made a real
+// kill look like a compile error.
+
+// Captured from `zig build test` (0.17.1) with two test artifacts, where the
+// mutant made a parameter of `src/a.zig` unused and `src/b.zig` still passed.
+const zig_build_test_compile_failure_other_artifact_passes =
+    \\test
+    \\+- run test
+    \\   +- compile test debug native 1 errors
+    \\src/a.zig:2:19: error: unused function parameter
+    \\pub fn f(a: ?u32, b: u32) u32 {
+    \\                  ^
+    \\error: 1 compilation errors
+    \\failed command: zig test -Odebug -Mroot=src/a.zig --cache-dir .zig-cache --name test --listen=-
+    \\
+    \\Build Summary: 2/5 steps succeeded (1 failed); 1/1 tests passed
+    \\test transitive failure
+    \\+- run test transitive failure
+    \\   +- compile test debug native 1 errors
+;
+
+// The same failure under `zig build test --summary none`: no Build Summary line.
+const zig_build_test_compile_failure_no_summary =
+    \\test
+    \\+- run test
+    \\   +- compile test debug native 1 errors
+    \\src/a.zig:2:19: error: unused function parameter
+    \\pub fn f(a: ?u32, b: u32) u32 {
+    \\                  ^
+    \\error: 1 compilation errors
+    \\failed command: zig test -Odebug -Mroot=src/a.zig --cache-dir .zig-cache --name test --listen=-
+;
+
+// Captured from direct `zig test` (0.17.1): the echoed source line holds `passed;`.
+const zig_test_compile_error_echoing_passed =
+    \\src/main.zig:6:11: error: unused local constant
+    \\    const fallback = s.passed;
+    \\          ^~~~~~~~
+;
+
+// A `@compileError` whose message carries the build-summary wording.
+const zig_test_compile_error_message_says_tests_passed =
+    \\src/main.zig:3:5: error: 0 tests passed the comptime gate
+    \\    @compileError("0 tests passed the comptime gate");
+    \\    ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+;
+
+// Captured shape of a direct `zig test` (0.17.1) PANIC: no runner summary, only
+// the driver's "terminated with signal" line. The test wrote a diagnostic-shaped
+// line of its own before it panicked.
+const zig_test_panic_after_printing_diagnostic =
+    \\1/1 main.test.lints...src/input.zig:1:1: error: expected identifier
+    \\thread 4242 panic: reached unreachable code
+    \\/home/dev/p/src/main.zig:9:5: 0x1234 in lint (main.zig)
+    \\    unreachable;
+    \\    ^
+    \\error: the following test command terminated with signal ABRT:
+    \\.zig-cache/o/0123456789abcdef0123456789abcdef/test --seed=0x1
+;
+
+// A direct `zig test` where every test passed but an error was logged, so the
+// process still exits non-zero. The summary is the "All N tests passed." form.
+const zig_test_all_passed_but_error_logged =
+    \\1/1 main.test.logs...[default] (err): src/input.zig:1:1: error: expected identifier
+    \\OK
+    \\All 1 tests passed.
+    \\1 errors were logged.
+    \\error: the following test command failed with exit code 1:
+    \\.zig-cache/o/0123456789abcdef0123456789abcdef/test --seed=0x1
+;
+
+// Captured from `zig build test` (0.17.1): a FAILING test's own output is
+// attached to the step error and indented, so a compile-failure line inside it
+// is the test's text, not the build runner's verdict.
+const zig_build_test_failure_quoting_compile_lines =
+    \\test
+    \\+- run test 0 pass, 1 fail (1 total)
+    \\error: 'a.test.compares captured compiler output' failed:
+    \\       src/x.zig:1:2: error: forged diagnostic
+    \\       error: 1 compilation errors
+    \\       Build Summary: 0/3 steps succeeded (1 failed)
+    \\failed command: ./.zig-cache/o/abb38ff90a8eaafe99bf9c4868343af3/test --cache-dir=./.zig-cache --seed=0x1 --listen=-
+    \\
+    \\Build Summary: 3/5 steps succeeded (1 failed); 0/1 tests passed (1 failed)
+    \\test transitive failure
+    \\+- run test 0 pass, 1 fail (1 total)
+;
+
+fn expectKind(text: []const u8, want: report.FailureKind) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cr = try classifyOne(arena.allocator(), outcome(1, false, false, "", text));
+    try expectEqual(report.CommandStatus.failed, cr.status);
+    try expectEqual(want, cr.failure_kind);
+}
+
+test "regression: a compile failure in one test artifact is compile_error even when another artifact's tests passed" {
+    try expectKind(zig_build_test_compile_failure_other_artifact_passes, .compile_error);
+}
+
+test "a zig build compile failure is compile_error without a Build Summary line" {
+    try expectKind(zig_build_test_compile_failure_no_summary, .compile_error);
+}
+
+test "regression: a compile error whose echoed source line contains `passed;` is compile_error" {
+    try expectKind(zig_test_compile_error_echoing_passed, .compile_error);
+}
+
+test "regression: a compile error whose message says `tests passed` is compile_error" {
+    try expectKind(zig_test_compile_error_message_says_tests_passed, .compile_error);
+}
+
+test "regression: a direct zig test panic stays test_failure when the test printed a diagnostic-shaped line" {
+    try expectKind(zig_test_panic_after_printing_diagnostic, .test_failure);
+}
+
+test "a direct zig test that passed every test but logged an error stays test_failure" {
+    try expectKind(zig_test_all_passed_but_error_logged, .test_failure);
+}
+
+test "a failing test that quotes compile-failure lines under zig build stays test_failure" {
+    try expectKind(zig_build_test_failure_quoting_compile_lines, .test_failure);
+}
+
+test "classification reads CRLF output the same as LF output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const crlf = try std.mem.replaceOwned(u8, a, zig_build_test_compile_failure_other_artifact_passes, "\n", "\r\n");
+    try expectKind(crlf, .compile_error);
+    const crlf_ran = try std.mem.replaceOwned(u8, a, zig_test_failure, "\n", "\r\n");
+    try expectKind(crlf_ran, .test_failure);
+}
+
 // --- Truthful minimal environment -------------------------------
 //
 // The report labels every command `environment_policy = minimal`; the real

@@ -131,31 +131,93 @@ fn boundedExcerpt(arena: std.mem.Allocator, scratch: std.mem.Allocator, text: []
     return arena.dupe(u8, normalized[0..len]);
 }
 
-/// Markers that distinguish a Zig compile failure from a post-compile test
-/// failure in pinned Zig 0.17.1 `zig test`/`zig build test` output
-/// (docs/REPORT_FORMAT.md, I-010). A compile failure emits compiler diagnostics of
-/// the form `<path>:<line>:<col>: error: ...` and never runs the test binary, so
-/// neither test-runner completion summary below is present.
+/// What a command's captured output says about how far it got, read from pinned
+/// Zig 0.17.1 `zig test` / `zig build test` output (docs/REPORT_FORMAT.md, I-010).
 ///
-/// The summary takes one of two forms, and the classifier must recognize BOTH
-/// -- the default configured command is `zig build test`, not direct
-/// `zig test`:
-///   - direct `zig test <file>`: the per-binary runner prints
-///     `N passed; M skipped; K failed.` -> substring `passed;`.
-///   - `zig build test` (uses the `--listen=-` build protocol): the per-binary
-///     `passed;` line is NOT forwarded; instead the aggregated Build Summary
-///     carries `N/M tests passed (K failed|crashed)` -> substring `tests passed`,
-///     for both assertion failures and runtime panics/crashes. A compile
-///     failure's Build Summary (`0/N steps succeeded ...`) has no `tests passed`
-///     clause, so either summary marker is decisive positive evidence that
-///     compilation succeeded and the test binary ran.
-const compile_diagnostic_marker = ": error: ";
-const test_runner_summary_marker = "passed;";
-const build_test_summary_marker = "tests passed";
+/// Every signal is a whole LINE that starts in column 0, never a substring. The
+/// Zig driver and the build runner write their own verdict lines flush left,
+/// while the two things that can imitate them do not:
+///
+///   - the compiler echoes the offending SOURCE line under each diagnostic, and
+///     source is free to contain `passed;` or `tests passed`; that text sits in
+///     the middle of a line, never forms the whole runner-summary line;
+///   - under `zig build`, a failing test's own output is attached to the step
+///     error and indented, so a compile-failure line a test quotes is not flush
+///     left.
+const OutputSignals = struct {
+    /// `failed command: ...` or `Build Summary: ...`: the build runner
+    /// (`zig build`) produced this output.
+    build_runner: bool = false,
+    /// `error: N compilation errors`: a build step failed to compile.
+    build_compile_failed: bool = false,
+    /// The test binary was built and started: the driver's `error: the following
+    /// test command ...` line, or the runner's own completion summary
+    /// (`N passed; M skipped; K failed.` / `All N tests passed.`).
+    test_binary_ran: bool = false,
+    /// `<path>:<line>:<col>: error: ...`: a compiler diagnostic.
+    compile_diagnostic: bool = false,
+};
 
-/// True if `marker` appears in either captured stream.
-fn outputContains(stdout: []const u8, stderr: []const u8, marker: []const u8) bool {
-    return std.mem.find(u8, stderr, marker) != null or std.mem.find(u8, stdout, marker) != null;
+fn skipDigits(text: []const u8, from: usize) usize {
+    var i = from;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    return i;
+}
+
+/// Match `text` against `pattern`, where each `#` in the pattern stands for one
+/// or more ASCII digits and every other byte is literal. The whole of `text`
+/// must be consumed.
+fn matchesWithNumbers(text: []const u8, comptime pattern: []const u8) bool {
+    var i: usize = 0;
+    inline for (pattern) |p| {
+        if (p == '#') {
+            const end = skipDigits(text, i);
+            if (end == i) return false;
+            i = end;
+        } else {
+            if (i >= text.len or text[i] != p) return false;
+            i += 1;
+        }
+    }
+    return i == text.len;
+}
+
+/// `<path>:<line>:<col>: error: ...` starting in column 0. The path may itself
+/// contain `:` (a Windows drive letter), so the location is read backwards from
+/// the first `: error: `.
+fn isCompileDiagnosticLine(line: []const u8) bool {
+    const marker = ": error: ";
+    const at = std.mem.find(u8, line, marker) orelse return false;
+    const location = line[0..at];
+    // Trailing `:<col>`, then `:<line>`, with a non-empty path before them.
+    var end = location.len;
+    inline for (0..2) |_| {
+        var digits_start = end;
+        while (digits_start > 0 and std.ascii.isDigit(location[digits_start - 1])) digits_start -= 1;
+        if (digits_start == end) return false;
+        if (digits_start == 0 or location[digits_start - 1] != ':') return false;
+        end = digits_start - 1;
+    }
+    return end > 0;
+}
+
+fn scanSignals(text: []const u8, signals: *OutputSignals) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or std.ascii.isWhitespace(line[0])) continue;
+        if (std.mem.startsWith(u8, line, "failed command: ") or std.mem.startsWith(u8, line, "Build Summary: ")) {
+            signals.build_runner = true;
+        } else if (matchesWithNumbers(line, "error: # compilation errors") or matchesWithNumbers(line, "error: # compilation error")) {
+            signals.build_compile_failed = true;
+        } else if (std.mem.startsWith(u8, line, "error: the following test command ")) {
+            signals.test_binary_ran = true;
+        } else if (matchesWithNumbers(line, "# passed; # skipped; # failed.") or matchesWithNumbers(line, "All # tests passed.")) {
+            signals.test_binary_ran = true;
+        } else if (isCompileDiagnosticLine(line)) {
+            signals.compile_diagnostic = true;
+        }
+    }
 }
 
 /// Deterministically decide whether a non-zero (non-timeout, non-crash) command
@@ -163,19 +225,26 @@ fn outputContains(stdout: []const u8, stderr: []const u8, marker: []const u8) bo
 /// signal is taken only from captured command output -- AI never influences
 /// `failure_kind` or `status` (I-001).
 ///
-/// Positive evidence that the test binary actually ran (either runner-summary
-/// form) is DECISIVE and overrides the compile-diagnostic marker: a failing test
-/// may legitimately print a `path:line:col: error:` line in its asserted output
-/// (parser/lint/diagnostic tests), and under `zig build test` -- the default
-/// command -- that is exactly the genuine KILL that was previously mis-bucketed as
-/// compile_error, deflating the score. Absent any runner summary, a Zig
-/// compile diagnostic means compile_error; absent both (for example a custom
-/// non-Zig command) the result conservatively stays a test failure, preserving the
-/// prior classification.
+/// Under the build runner (`zig build test`, the default command) the verdict is
+/// the runner's own `error: N compilation errors` line. It is decisive in BOTH
+/// directions: present, the mutant does not compile, even if another test
+/// artifact still built and its tests passed (the Build Summary then carries a
+/// `tests passed` clause, which says nothing about the artifact that failed to
+/// build); absent, the failure happened after compilation, however many
+/// diagnostic-shaped lines a failing test printed.
+///
+/// For a direct `zig test`, evidence that the test binary ran is decisive: a
+/// failing or panicking test may legitimately print a `path:line:col: error:`
+/// line (parser/lint/diagnostic tests). Without it, a compiler diagnostic means
+/// compile_error; with neither (for example a custom non-Zig command) the result
+/// conservatively stays a test failure.
 fn isCompileFailure(stdout: []const u8, stderr: []const u8) bool {
-    if (outputContains(stdout, stderr, test_runner_summary_marker)) return false;
-    if (outputContains(stdout, stderr, build_test_summary_marker)) return false;
-    return outputContains(stdout, stderr, compile_diagnostic_marker);
+    var signals: OutputSignals = .{};
+    scanSignals(stderr, &signals);
+    scanSignals(stdout, &signals);
+    if (signals.build_runner) return signals.build_compile_failed;
+    if (signals.test_binary_ran) return false;
+    return signals.compile_diagnostic or signals.build_compile_failed;
 }
 
 /// Classify one raw outcome into a `CommandResult` for the given phase. Status is
