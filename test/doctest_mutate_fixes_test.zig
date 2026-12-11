@@ -298,3 +298,50 @@ test "the mutation-aware JSON keeps ordinary and mutation entries in their own s
         }
     }
 }
+
+fn mutationCases(a: std.mem.Allocator, cases: []const dc.MutateCase) ![]const me.StableMutationCase {
+    var out: std.ArrayList(me.StableMutationCase) = .empty;
+    for (cases) |c| switch (c) {
+        .mutation => |m| try out.append(a, m),
+        .ordinary => {},
+    };
+    return out.items;
+}
+
+test "regression: mutated_diff shows whole source lines, so two mutants on one line differ" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Both `>` of this line used to be reported as the same `["- >", "+ >="]`,
+    // with the same doc_line, so the reader could not tell which one survived.
+    const src =
+        \\```zig test
+        \\const std = @import("std");
+        \\
+        \\fn inRange(x: u32, lo: u32, hi: u32) bool {
+        \\    return x > lo and hi > x;
+        \\}
+        \\
+        \\test "in range" {
+        \\    try std.testing.expect(inRange(5, 1, 9));
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    var seen_first = false;
+    var seen_second = false;
+    for (try mutationCases(a, out.report.cases)) |m| {
+        const diff = m.mutation.mutated_diff;
+        if (!std.mem.eql(u8, m.mutation.operator, "comparison_boundary")) continue;
+        try expectEqual(@as(usize, 2), diff.len);
+        // The whole line, without the snippet's indentation.
+        try expectEqualStrings("- return x > lo and hi > x;", diff[0]);
+        if (std.mem.eql(u8, diff[1], "+ return x >= lo and hi > x;")) seen_first = true;
+        if (std.mem.eql(u8, diff[1], "+ return x > lo and hi >= x;")) seen_second = true;
+    }
+    try expect(seen_first);
+    try expect(seen_second);
+}

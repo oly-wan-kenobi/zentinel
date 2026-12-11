@@ -340,11 +340,55 @@ fn mutationCommand() StableCommand {
     return .{ .original = mutate_command, .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
 }
 
-fn mutatedDiff(arena: std.mem.Allocator, m: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
-    const buf = try arena.alloc([]const u8, 2);
-    buf[0] = try arena.print("- {s}", .{m.original});
-    buf[1] = try arena.print("+ {s}", .{m.replacement});
-    return buf;
+/// Line-level diff of one documentation mutant (docs/DOCTEST_SPEC.md
+/// `mutated_diff`): every snippet line the span touches, each prefixed `- `,
+/// then the same lines with the replacement applied, each prefixed `+ `. The
+/// indentation the original lines share is removed from both sides and
+/// trailing whitespace is stripped, so `["- if (i >= n) return x;", "+ if (i
+/// > n) return x;"]` reads like the documented line and two mutants of one
+/// line differ. One element is one line, never an embedded newline.
+pub fn mutatedDiff(arena: std.mem.Allocator, snippet: []const u8, m: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
+    const start: usize = m.span.byte_start;
+    const end: usize = m.span.byte_end;
+    const line_start = if (std.mem.findScalarLast(u8, snippet[0..start], '\n')) |i| i + 1 else 0;
+    const line_end = if (std.mem.findScalarPos(u8, snippet, end, '\n')) |i| i else snippet.len;
+    const original = snippet[line_start..line_end];
+
+    var patched: std.ArrayList(u8) = .empty;
+    try patched.appendSlice(arena, snippet[line_start..start]);
+    try patched.appendSlice(arena, m.replacement);
+    try patched.appendSlice(arena, snippet[end..line_end]);
+
+    const indent = sharedIndent(original);
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendDiffLines(arena, &lines, "- ", original, indent);
+    try appendDiffLines(arena, &lines, "+ ", patched.items, indent);
+    return lines.toOwnedSlice(arena);
+}
+
+/// Bytes of leading spaces/tabs every non-blank line of `text` starts with.
+fn sharedIndent(text: []const u8) usize {
+    var shared: ?usize = null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const body = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.trim(u8, body, " \t\r").len == 0) continue;
+        const n = line.len - body.len;
+        shared = if (shared) |s| @min(s, n) else n;
+    }
+    return shared orelse 0;
+}
+
+fn appendDiffLines(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), prefix: []const u8, text: []const u8, indent: usize) std.mem.Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        // Strip at most `indent` bytes of leading whitespace: a line the
+        // replacement shortened keeps whatever it has left.
+        var cut: usize = 0;
+        while (cut < indent and cut < line.len and (line[cut] == ' ' or line[cut] == '\t')) cut += 1;
+        const body = std.mem.trimEnd(u8, line[cut..], " \t\r");
+        try lines.append(arena, try arena.print("{s}{s}", .{ prefix, body }));
+    }
 }
 
 /// Report order (docs/DOCTEST_SPEC.md "Doctest Reports"): project-relative
@@ -590,7 +634,7 @@ pub fn stableMutationCases(
             const single = try arena.dupe(report.CommandResult, &.{cr});
             const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
 
-            const diff = try mutatedDiff(arena, m);
+            const diff = try mutatedDiff(arena, snippet, m);
             const norm = try mutation_id.normalizeDiff(arena, diff);
             const ident = mutation_id.Identity{
                 .doctest_case_id = c.id,

@@ -557,7 +557,7 @@ A mutation-aware entry is an entry with `case.kind = "mutation"` and a `dm_...` 
 | `doc_file` | Project-relative documentation path that owns the doctest case. |
 | `doc_line` | One-based anchor line for display and diagnostics only. |
 | `source_ref` | Anchor-line source ref for the selected doctest case. |
-| `mutated_diff` | Bounded array of normalized diff lines for the documentation mutant. |
+| `mutated_diff` | Line-level diff of the documentation mutant, one array element per line: every snippet line the mutated span touches, each prefixed `- `, then the same lines with the replacement applied, each prefixed `+ ` (`["- if (idx >= len) return error.OutOfBounds;", "+ if (idx > len) return error.OutOfBounds;"]`). The indentation those lines share is removed and trailing whitespace is stripped, so two mutants of one line have different diffs. |
 | `runner_evidence` | Closed object copied from deterministic mutated-doctest command evidence. |
 
 `case.mutation.runner_evidence` contains:

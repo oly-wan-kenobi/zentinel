@@ -18,6 +18,13 @@ change between minor versions; breaking changes are called out here.
   durable `m_`/`dm_`/`ds_` mutant id and every result-cache key changes. Results
   cached under Zig 0.16.0 are not reused. Regenerate any baselines keyed by
   mutant id.
+- **`doctest --mutate` `mutated_diff` shows whole lines**, so every `dm_`
+  mutation id and `ds_` survivor ref changes (both hash the diff). The diff
+  was the operator token alone (`["- >", "+ >="]`), so two mutants of one
+  line looked the same; it is now the snippet line before and after the
+  mutation (`["- return x > lo and hi > x;", "+ return x >= lo and hi > x;"]`),
+  without the snippet's indentation, as `docs/DOCTEST_SPEC.md` documents.
+  Re-run `doctest --mutate` before `doctest explain-survivor`.
 - `--mode`/mode-matrix runs pass Zig 0.17's canonical optimize spellings
   (`-Ofast`, `-Doptimize=safe`, ...) instead of the deprecated
   `-OReleaseFast`/`-Doptimize=ReleaseSafe` aliases. zentinel's own mode

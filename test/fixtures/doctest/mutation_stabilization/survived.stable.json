@@ -33,7 +33,7 @@
   },
   "cases": [
     {
-      "id": "dm_fxahstd57txednd1gg7rs6b6fa",
+      "id": "dm_91d1zf9a5a6a3mem92dc0z23e7",
       "file": "docs/survived.md",
       "line_start": 5,
       "line_end": 15,
@@ -61,10 +61,10 @@
         "doc_line": 5,
         "source_ref": "docs/survived.md:5",
         "mutated_diff": [
-          "- 0",
-          "+ 1"
+          "- return a >= 0;",
+          "+ return a >= 1;"
         ],
-        "survivor_ref": "ds_r9qfctqhapf725ygw81ma0k074",
+        "survivor_ref": "ds_bd2afdfm1nb51grk26zva3j48e",
         "runner_evidence": {
           "status": "survived",
           "command": {
@@ -89,7 +89,7 @@
       }
     },
     {
-      "id": "dm_sq5xa9h6z6e51sgmkq89at8kes",
+      "id": "dm_vkxrkdp17ekynr1c5gpawa3y9w",
       "file": "docs/survived.md",
       "line_start": 5,
       "line_end": 15,
@@ -117,10 +117,10 @@
         "doc_line": 5,
         "source_ref": "docs/survived.md:5",
         "mutated_diff": [
-          "- >=",
-          "+ >"
+          "- return a >= 0;",
+          "+ return a > 0;"
         ],
-        "survivor_ref": "ds_7gc9yrmwq492zwzh5x50aqb1sf",
+        "survivor_ref": "ds_rajkm15qz2c1jdr851579jbbh3",
         "runner_evidence": {
           "status": "survived",
           "command": {
