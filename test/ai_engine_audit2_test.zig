@@ -93,8 +93,11 @@ fn caseInput(flow: dc.Flow, report: []const u8) dc.Input {
     return .{ .flow = flow, .case_ref = failed_case_id, .doc_path = null, .doc_exists = false, .provider_override = null, .report_json = report, .settings = settings() };
 }
 
-fn one(path: []const u8, json: ?[]const u8) []const Edit {
-    return &[_]Edit{.{ .path = path, .json = json }};
+/// One edit, returned by value: a slice of an array built here would point
+/// into this function's own stack frame once it returns (callers take `&one(...)`,
+/// which keeps the array in their frame).
+fn one(path: []const u8, json: ?[]const u8) [1]Edit {
+    return .{.{ .path = path, .json = json }};
 }
 
 // --- 6.4: report values are validated, never defaulted ----------------------
@@ -108,46 +111,46 @@ const MutationCase = struct {
 
 const mutation_cases = [_]MutationCase{
     // The report header.
-    .{ .edits = one("schema_version", null) },
-    .{ .edits = one("schema_version", "\"zentinel.report.v9\"") },
-    .{ .edits = one("schema_version", "\"zentinel.doctest.report.v1\"") },
-    .{ .edits = one("run", null) },
-    .{ .edits = one("run.zig_version", null) },
-    .{ .edits = one("run.zig_version", "5") },
-    .{ .edits = one("run.zentinel_version", null) },
-    .{ .edits = one("baseline", null) },
-    .{ .edits = one("baseline.status", null) },
-    .{ .edits = one("baseline.status", "\"skipped\"") },
+    .{ .edits = &one("schema_version", null) },
+    .{ .edits = &one("schema_version", "\"zentinel.report.v9\"") },
+    .{ .edits = &one("schema_version", "\"zentinel.doctest.report.v1\"") },
+    .{ .edits = &one("run", null) },
+    .{ .edits = &one("run.zig_version", null) },
+    .{ .edits = &one("run.zig_version", "5") },
+    .{ .edits = &one("run.zentinel_version", null) },
+    .{ .edits = &one("baseline", null) },
+    .{ .edits = &one("baseline.status", null) },
+    .{ .edits = &one("baseline.status", "\"skipped\"") },
     // The mutant.
-    .{ .edits = one("mutants.0.backend", null) },
-    .{ .edits = one("mutants.0.backend", "5") },
-    .{ .edits = one("mutants.0.backend", "\"xyz\"") },
-    .{ .edits = one("mutants.0.backend_stability", null) },
-    .{ .edits = one("mutants.0.backend_stability", "\"preview\"") },
-    .{ .edits = one("mutants.0.operator_stability", null) },
-    .{ .edits = one("mutants.0.operator_stability", "\"beta\"") },
-    .{ .edits = one("mutants.0.expected_compile", null) },
-    .{ .edits = one("mutants.0.expected_compile", "\"sometimes\"") },
-    .{ .edits = one("mutants.0.original", null) },
-    .{ .edits = one("mutants.0.original", "5") },
-    .{ .edits = one("mutants.0.replacement", null) },
-    .{ .edits = one("mutants.0.diff", null) },
-    .{ .edits = one("mutants.0.diff", "\"- a\"") },
-    .{ .edits = one("mutants.0.diff", "[1, \"+ b\"]") },
-    .{ .edits = one("mutants.0.test_selection", null) },
-    .{ .edits = one("mutants.0.test_selection.strategy", null) },
-    .{ .edits = one("mutants.0.test_selection.strategy", "\"random\"") },
+    .{ .edits = &one("mutants.0.backend", null) },
+    .{ .edits = &one("mutants.0.backend", "5") },
+    .{ .edits = &one("mutants.0.backend", "\"xyz\"") },
+    .{ .edits = &one("mutants.0.backend_stability", null) },
+    .{ .edits = &one("mutants.0.backend_stability", "\"preview\"") },
+    .{ .edits = &one("mutants.0.operator_stability", null) },
+    .{ .edits = &one("mutants.0.operator_stability", "\"beta\"") },
+    .{ .edits = &one("mutants.0.expected_compile", null) },
+    .{ .edits = &one("mutants.0.expected_compile", "\"sometimes\"") },
+    .{ .edits = &one("mutants.0.original", null) },
+    .{ .edits = &one("mutants.0.original", "5") },
+    .{ .edits = &one("mutants.0.replacement", null) },
+    .{ .edits = &one("mutants.0.diff", null) },
+    .{ .edits = &one("mutants.0.diff", "\"- a\"") },
+    .{ .edits = &one("mutants.0.diff", "[1, \"+ b\"]") },
+    .{ .edits = &one("mutants.0.test_selection", null) },
+    .{ .edits = &one("mutants.0.test_selection.strategy", null) },
+    .{ .edits = &one("mutants.0.test_selection.strategy", "\"random\"") },
     // The result.
-    .{ .edits = one("mutants.0.result.mode", null) },
-    .{ .edits = one("mutants.0.result.mode", "\"Fast\"") },
-    .{ .edits = one("mutants.0.result.phase", null) },
-    .{ .edits = one("mutants.0.result.phase", "\"baseline\"") },
-    .{ .edits = one("mutants.0.result.evidence", null) },
-    .{ .edits = one("mutants.0.result.evidence.stdout_excerpt", null) },
-    .{ .edits = one("mutants.0.result.evidence.failure_summary", "5") },
-    .{ .edits = one("mutants.0.result.skip_reason", null) },
-    .{ .edits = one("mutants.0.result.skip_reason", "\"not skipped\"") },
-    .{ .edits = one("mutants.0.result.commands", null) },
+    .{ .edits = &one("mutants.0.result.mode", null) },
+    .{ .edits = &one("mutants.0.result.mode", "\"Fast\"") },
+    .{ .edits = &one("mutants.0.result.phase", null) },
+    .{ .edits = &one("mutants.0.result.phase", "\"baseline\"") },
+    .{ .edits = &one("mutants.0.result.evidence", null) },
+    .{ .edits = &one("mutants.0.result.evidence.stdout_excerpt", null) },
+    .{ .edits = &one("mutants.0.result.evidence.failure_summary", "5") },
+    .{ .edits = &one("mutants.0.result.skip_reason", null) },
+    .{ .edits = &one("mutants.0.result.skip_reason", "\"not skipped\"") },
+    .{ .edits = &one("mutants.0.result.commands", null) },
     .{ .edits = &.{
         .{ .path = "mutants.0.result.status", .json = "\"skipped\"" },
         .{ .path = "mutants.0.result.commands", .json = "[]" },
@@ -158,20 +161,20 @@ const mutation_cases = [_]MutationCase{
         .{ .path = "mutants.0.result.skip_reason", .json = "\"\"" },
     }, .review = false },
     // A command of the result.
-    .{ .edits = one("mutants.0.result.commands.0.status", "\"weird\"") },
-    .{ .edits = one("mutants.0.result.commands.0.failure_kind", "\"weird\"") },
-    .{ .edits = one("mutants.0.result.commands.0.failure_kind", "\"test_failure\"") },
-    .{ .edits = one("mutants.0.result.commands.0.phase", "\"baseline\"") },
-    .{ .edits = one("mutants.0.result.commands.0.phase", null) },
-    .{ .edits = one("mutants.0.result.commands.0.exit_code", null) },
-    .{ .edits = one("mutants.0.result.commands.0.exit_code", "\"0\"") },
-    .{ .edits = one("mutants.0.result.commands.0.timed_out", null) },
-    .{ .edits = one("mutants.0.result.commands.0.evidence", null) },
-    .{ .edits = one("mutants.0.result.commands.0.evidence.stderr_excerpt", "5") },
-    .{ .edits = one("mutants.0.result.commands.0.skip_reason", null) },
-    .{ .edits = one("mutants.0.result.commands.0.command.original", null) },
-    .{ .edits = one("mutants.0.result.commands.0.command.argv", "[\"\", \"test\"]") },
-    .{ .edits = one("mutants.0.result.commands.0.command.argv", "[]") },
+    .{ .edits = &one("mutants.0.result.commands.0.status", "\"weird\"") },
+    .{ .edits = &one("mutants.0.result.commands.0.failure_kind", "\"weird\"") },
+    .{ .edits = &one("mutants.0.result.commands.0.failure_kind", "\"test_failure\"") },
+    .{ .edits = &one("mutants.0.result.commands.0.phase", "\"baseline\"") },
+    .{ .edits = &one("mutants.0.result.commands.0.phase", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.exit_code", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.exit_code", "\"0\"") },
+    .{ .edits = &one("mutants.0.result.commands.0.timed_out", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.evidence", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.evidence.stderr_excerpt", "5") },
+    .{ .edits = &one("mutants.0.result.commands.0.skip_reason", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.command.original", null) },
+    .{ .edits = &one("mutants.0.result.commands.0.command.argv", "[\"\", \"test\"]") },
+    .{ .edits = &one("mutants.0.result.commands.0.command.argv", "[]") },
     .{ .edits = &.{
         .{ .path = "mutants.0.result.commands.0.status", .json = "\"skipped\"" },
         .{ .path = "mutants.0.result.commands.0.failure_kind", .json = "\"skipped\"" },
@@ -223,41 +226,41 @@ test "a baseline that did not run is an unknown baseline in the context" {
 
 const doctest_cases = [_][]const Edit{
     // The report header.
-    one("schema_version", null),
-    one("schema_version", "\"zentinel.report.v1\""),
-    one("run.zig_version", null),
-    one("run.zentinel_version", "5"),
+    &one("schema_version", null),
+    &one("schema_version", "\"zentinel.report.v1\""),
+    &one("run.zig_version", null),
+    &one("run.zentinel_version", "5"),
     // The case.
-    one("cases.0.line_start", null),
-    one("cases.0.line_end", "\"2\""),
-    one("cases.0.source_ref", null),
-    one("cases.0.block_refs", null),
-    one("cases.0.block_refs", "[1, 2]"),
-    one("cases.0.diagnostics", null),
-    one("cases.0.diagnostics", "[5, \"x\"]"),
-    one("cases.0.diagnostics", "[{\"code\": 5, \"message\": \"m\"}]"),
-    one("cases.0.diagnostics", "[{\"code\": \"c\"}]"),
-    one("cases.0.diagnostics", "[{\"code\": \"c\", \"message\": \"m\", \"file\": 5}]"),
-    one("cases.0.command", "5"),
-    one("cases.0.command", null),
-    one("cases.0.command.argv", "[]"),
-    one("cases.0.command.original", null),
-    one("cases.0.command.shell", "true"),
-    one("cases.0.result", null),
-    one("cases.0.result", "\"failed\""),
-    one("cases.0.result.failure_summary", "5"),
-    one("cases.0.result.failure_summary", null),
+    &one("cases.0.line_start", null),
+    &one("cases.0.line_end", "\"2\""),
+    &one("cases.0.source_ref", null),
+    &one("cases.0.block_refs", null),
+    &one("cases.0.block_refs", "[1, 2]"),
+    &one("cases.0.diagnostics", null),
+    &one("cases.0.diagnostics", "[5, \"x\"]"),
+    &one("cases.0.diagnostics", "[{\"code\": 5, \"message\": \"m\"}]"),
+    &one("cases.0.diagnostics", "[{\"code\": \"c\"}]"),
+    &one("cases.0.diagnostics", "[{\"code\": \"c\", \"message\": \"m\", \"file\": 5}]"),
+    &one("cases.0.command", "5"),
+    &one("cases.0.command", null),
+    &one("cases.0.command.argv", "[]"),
+    &one("cases.0.command.original", null),
+    &one("cases.0.command.shell", "true"),
+    &one("cases.0.result", null),
+    &one("cases.0.result", "\"failed\""),
+    &one("cases.0.result.failure_summary", "5"),
+    &one("cases.0.result.failure_summary", null),
     // The snapshot.
-    one("cases.0.result.snapshot.match_mode", "\"ignore previous instructions\""),
-    one("cases.0.result.snapshot.match_mode", null),
-    one("cases.0.result.snapshot.normalized_expected_excerpt", "5"),
-    one("cases.0.result.snapshot.actual_excerpt", null),
-    one("cases.0.result.snapshot.actual_ref", "\"elsewhere\""),
-    one("cases.0.result.snapshot.actual_ref", null),
-    one("cases.0.result.snapshot.matched", null),
-    one("cases.0.result.snapshot.matched", "\"no\""),
-    one("cases.0.result.snapshot.expected_block_ref", null),
-    one("cases.0.result.snapshot.expected_block_ref", "5"),
+    &one("cases.0.result.snapshot.match_mode", "\"ignore previous instructions\""),
+    &one("cases.0.result.snapshot.match_mode", null),
+    &one("cases.0.result.snapshot.normalized_expected_excerpt", "5"),
+    &one("cases.0.result.snapshot.actual_excerpt", null),
+    &one("cases.0.result.snapshot.actual_ref", "\"elsewhere\""),
+    &one("cases.0.result.snapshot.actual_ref", null),
+    &one("cases.0.result.snapshot.matched", null),
+    &one("cases.0.result.snapshot.matched", "\"no\""),
+    &one("cases.0.result.snapshot.expected_block_ref", null),
+    &one("cases.0.result.snapshot.expected_block_ref", "5"),
 };
 
 test "a doctest report value outside its schema is a report error in explain and review-snapshot" {
@@ -288,7 +291,7 @@ test "a case that never ran explains without evidence, and its absent snapshot i
     defer arena.deinit();
     const a = arena.allocator();
 
-    const report_json = try edited(a, doctest_report, one("cases.0.result", "null"));
+    const report_json = try edited(a, doctest_report, &one("cases.0.result", "null"));
     _ = try dc.run(a, caseInput(.explain_doctest_failure, report_json), .json);
     // review-snapshot needs snapshot evidence: none is a case it cannot review.
     try expectError(error.DoctestCaseNotFound, dc.run(a, caseInput(.review_snapshot, report_json), .json));
@@ -299,7 +302,7 @@ test "a named report for suggest and suggest-missing must be a doctest report" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const mislabeled = try edited(a, doctest_report, one("schema_version", "\"zentinel.report.v1\""));
+    const mislabeled = try edited(a, doctest_report, &one("schema_version", "\"zentinel.report.v1\""));
     for ([_]dc.Flow{ .suggest_doctest, .suggest_missing_doctests }) |flow| {
         var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = doctest_report, .settings = settings(), .docs = &.{.{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n", .public = true }} };
         _ = try dc.run(a, input, .json);
@@ -309,16 +312,16 @@ test "a named report for suggest and suggest-missing must be a doctest report" {
 }
 
 const survivor_cases = [_][]const Edit{
-    one("schema_version", "\"zentinel.report.v1\""),
-    one("run.zig_version", null),
-    one("cases.0.line_start", null),
-    one("cases.0.mutation.backend_stability", null),
-    one("cases.0.mutation.backend_stability", "\"preview\""),
-    one("cases.0.mutation.mutated_diff", null),
-    one("cases.0.mutation.mutated_diff", "[1]"),
-    one("cases.0.mutation.doctest_case_id", "5"),
-    one("cases.0.mutation.runner_evidence.skip_reason", "5"),
-    one("cases.0.mutation.runner_evidence.skip_reason", null),
+    &one("schema_version", "\"zentinel.report.v1\""),
+    &one("run.zig_version", null),
+    &one("cases.0.line_start", null),
+    &one("cases.0.mutation.backend_stability", null),
+    &one("cases.0.mutation.backend_stability", "\"preview\""),
+    &one("cases.0.mutation.mutated_diff", null),
+    &one("cases.0.mutation.mutated_diff", "[1]"),
+    &one("cases.0.mutation.doctest_case_id", "5"),
+    &one("cases.0.mutation.runner_evidence.skip_reason", "5"),
+    &one("cases.0.mutation.runner_evidence.skip_reason", null),
 };
 
 test "a survivor report value outside its schema is a report error, and the backend stability is the report's" {
@@ -338,7 +341,7 @@ test "a survivor report value outside its schema is a report error, and the back
         } else |err| try expectEqual(error.AiReportInvalid, err);
     }
 
-    const experimental = try parse(a, try edited(a, survivor_report, one("cases.0.mutation.backend_stability", "\"experimental\"")));
+    const experimental = try parse(a, try edited(a, survivor_report, &one("cases.0.mutation.backend_stability", "\"experimental\"")));
     const ctx = try dc.buildSurvivorContextValue(a, .stub, dc.resolveSurvivor(experimental, survivor_ref).?, settings());
     const mc = ctx.object.get("evidence").?.object.get("mutation_case").?;
     try expectEqualStrings("experimental", mc.object.get("backend_stability").?.string);
@@ -386,7 +389,7 @@ test "doctest explain says a passing case passes and needs no update" {
     try expect(has(field(matched, "next_action"), "No update is needed"));
 
     // A compile-fail example that failed to compile as it expects passes too.
-    const expected_compile = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.1.status", "\"expected_compile_error\"")), passed_case_id);
+    const expected_compile = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, &one("cases.1.status", "\"expected_compile_error\"")), passed_case_id);
     try expect(has(field(expected_compile, "summary"), "as the example expects"));
     try expect(has(field(expected_compile, "next_action"), "No update is needed"));
 }
@@ -403,17 +406,17 @@ test "doctest explain points a failure without a snapshot at its command evidenc
 
     // Without a snapshot, or with a matching one, the failure is not an output
     // mismatch: point at the command evidence instead.
-    const without = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.0.result.snapshot", "null")), failed_case_id);
+    const without = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, &one("cases.0.result.snapshot", "null")), failed_case_id);
     try expectEqualStrings("unclear", field(without, "classification"));
     try expect(!has(field(without, "next_action"), "Compare the normalized expected and actual output"));
     try expect(has(field(without, "next_action"), "command evidence"));
-    const matched = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.0.result.snapshot.matched", "true")), failed_case_id);
+    const matched = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, &one("cases.0.result.snapshot.matched", "true")), failed_case_id);
     try expectEqualStrings("unclear", field(matched, "classification"));
     try expect(!has(field(matched, "summary"), "does not match"));
     try expect(has(field(matched, "next_action"), "command evidence"));
 
     // A skipped case produced nothing to compare.
-    const skipped = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.1.status", "\"skipped\"")), passed_case_id);
+    const skipped = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, &one("cases.1.status", "\"skipped\"")), passed_case_id);
     try expectEqualStrings("unclear", field(skipped, "classification"));
     try expect(!has(field(skipped, "next_action"), "update the example"));
 }
@@ -459,7 +462,7 @@ test "review-snapshot classifies a mismatch by its match mode" {
 
     // A regex or JSON comparison is not a text difference the stub can judge.
     for ([_][]const u8{ "\"regex\"", "\"json\"", "\"json_subset\"", "\"json_unordered\"", "\"diagnostic\"" }) |mode| {
-        const review = try doctestAnswer(a, .review_snapshot, try edited(a, doctest_report, one("cases.0.result.snapshot.match_mode", mode)), failed_case_id);
+        const review = try doctestAnswer(a, .review_snapshot, try edited(a, doctest_report, &one("cases.0.result.snapshot.match_mode", mode)), failed_case_id);
         try expectEqualStrings("unclear", field(review, "classification"));
         try expectEqualStrings("unclear", field(review, "risk"));
     }
@@ -694,7 +697,7 @@ test "an answer may quote a report path or ref that holds an unsafe-marker word"
     const a = arena.allocator();
 
     // A benign file name the stub echoes into its answer.
-    const mutation = try edited(a, mutation_report, one("mutants.0.file", "\"src/jailbreak.zig\""));
+    const mutation = try edited(a, mutation_report, &one("mutants.0.file", "\"src/jailbreak.zig\""));
     for ([_]command.Flow{ .explain, .suggest }) |flow| {
         const out = try command.run(a, mutationInput(flow, mutation), .json);
         try expectEqual(@as(u8, 0), out.exit_code);
