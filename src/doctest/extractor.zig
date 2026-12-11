@@ -211,11 +211,18 @@ pub fn extract(
 
     var groups: std.ArrayList(GroupBuilder) = .empty;
     var current: ?usize = null;
+    // Labels held by producers that are reported invalid. A label names one
+    // case per file whether or not that case can run, so a valid producer
+    // sharing one is a duplicate too.
+    var invalid_holder_labels: std.ArrayList([]const u8) = .empty;
 
     for (blocks, 0..) |b, idx| {
         if (b.invalid) |problem| {
             // The parser already recorded the diagnostic for this block.
             try bld.invalidBlock(idx, problem.code, problem.message, false);
+            if (b.case_label) |label| {
+                if (!isExpectation(b) and b.kind != .after) try invalid_holder_labels.append(arena, label);
+            }
             current = null;
             continue;
         }
@@ -304,12 +311,14 @@ pub fn extract(
         const c = try bld.groupCase(g);
         if (g.problem) |message| {
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
+            if (c.label) |label| try invalid_holder_labels.append(arena, label);
             continue;
         }
         if (g.needs_after) {
             const message = "zig before without a matching zig after";
             try bld.diag(invalid_code, message, c.anchor_line);
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
+            if (c.label) |label| try invalid_holder_labels.append(arena, label);
             continue;
         }
         try candidates.append(arena, c);
@@ -326,6 +335,11 @@ pub fn extract(
             if (i == j) continue;
             if (std.mem.eql(u8, c.id, c2.id)) duplicate_id = true;
             if (c.label != null and c2.label != null and std.mem.eql(u8, c.label.?, c2.label.?)) duplicate_label = true;
+        }
+        if (c.label) |label| {
+            for (invalid_holder_labels.items) |held| {
+                if (std.mem.eql(u8, label, held)) duplicate_label = true;
+            }
         }
         if (duplicate_id) {
             const message = "duplicate unlabeled identical doctest cases; add explicit case labels";

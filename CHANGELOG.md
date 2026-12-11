@@ -372,6 +372,10 @@ change between minor versions; breaking changes are called out here.
   with no diagnostic, as if the output were wrong. The block is now parsed
   during planning; one that is not JSON makes the case `invalid` with
   `ZNTL_DOCTEST_INVALID_BLOCK`, and its producer is not run.
+- **A duplicate doctest label is found when the other holder is invalid.**
+  Only valid cases were compared, so a label shared with an invalid producer
+  (an unsupported tag, a `zig` block given an expectation) went unnoticed
+  and the valid holder ran. It is now reported as a duplicate label too.
 
 ### Added
 

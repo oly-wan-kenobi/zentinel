@@ -394,6 +394,36 @@ test "two producer cases with the same label in one file are invalid" {
     try expect(hasInvalidMessage(ex, "duplicate case label"));
 }
 
+test "regression: a duplicate label is found when the other holder is invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The duplicate check only compared valid cases, so a label also held by
+    // an invalid producer (here: an unsupported tag, or an expectation-taking
+    // problem) went unnoticed and the valid holder ran.
+    const holders = [_][]const u8{
+        "```zig test bogus case:dup\ntest {}\n```\n",
+        "```zig case:dup\npub const a = 1;\n```\n\n```text output\nx\n```\n",
+        "```bash cli case:dup\nzentinel version\n```\n\n```json expected\n{ nope }\n```\n",
+    };
+    for (holders, 0..) |invalid_holder, n| {
+        const src = try std.fmt.allocPrint(a, "{s}\n# Next\n\n```bash cli case:dup\nzentinel --help\n```\n", .{invalid_holder});
+        const ex = try extractor.extractSource(a, "doc.md", src);
+        expectEqual(@as(usize, 0), ex.cases.len) catch |err| {
+            std.debug.print("holder {d} not detected\n", .{n});
+            return err;
+        };
+        try expect(hasInvalidMessage(ex, "duplicate case label"));
+    }
+
+    // A label on a stray expectation block names no case of its own: it is
+    // not a second holder.
+    const stray = "```text output case:dup\nx\n```\n\n```bash cli case:dup\nzentinel --help\n```\n";
+    const ex = try extractor.extractSource(a, "doc.md", stray);
+    try expectEqual(@as(usize, 1), ex.cases.len);
+    try expect(!hasInvalidMessage(ex, "duplicate case label"));
+}
+
 // --- grouping --------------------------------------------------------------
 
 test "a labeled expectation joins the producer with that label, not the adjacent one" {

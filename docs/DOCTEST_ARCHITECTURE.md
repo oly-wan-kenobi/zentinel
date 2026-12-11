@@ -171,7 +171,7 @@ Grouping rules:
 2. Without a label, an executable block may consume immediately following expectation blocks.
 3. A Markdown heading (ATX or setext) ends implicit grouping, and so does any other fenced block. An expectation block is never attached across a heading.
 4. Ambiguous grouping is an extraction error.
-5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples. Duplicate labels in one file are an extraction error too.
+5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples. Duplicate labels in one file are an extraction error too, counting producers that are invalid for another reason.
 
 Every extraction error is reported as an invalid case (see "Extraction Pipeline").
 

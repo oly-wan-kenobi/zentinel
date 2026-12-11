@@ -317,7 +317,7 @@ Rules:
 
 - labels are project-local identifiers
 - labels must match `^[a-z0-9][a-z0-9_-]*$`; a block may carry at most one
-- duplicate labels in one file are invalid
+- duplicate labels in one file are invalid, also when the other producer holding the label is itself invalid (a label on a stray expectation block holds no case)
 - labels appear in reports
 - an expectation block labeled `case:<label>` attaches to the preceding producer with that label, wherever it is in the file; a label no producer carries makes the block `invalid`
 
