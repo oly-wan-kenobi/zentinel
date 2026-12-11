@@ -343,3 +343,124 @@ test "a survivor report value outside its schema is a report error, and the back
     const mc = ctx.object.get("evidence").?.object.get("mutation_case").?;
     try expectEqualStrings("experimental", mc.object.get("backend_stability").?.string);
 }
+
+// --- 6.5: the doctest stub's wording follows the deterministic evidence ----
+
+fn doctestAnswer(a: std.mem.Allocator, flow: dc.Flow, report: []const u8, ref: []const u8) !std.json.ObjectMap {
+    var input = caseInput(flow, report);
+    input.case_ref = ref;
+    const out = try dc.run(a, input, .json);
+    return (try parse(a, out.body)).object;
+}
+
+fn field(o: std.json.ObjectMap, key: []const u8) []const u8 {
+    return o.get(key).?.string;
+}
+
+fn has(text: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, text, needle) != null;
+}
+
+const passed_case_id = "dt_01hr7p6h0v2fj3drdzt9k2a0yf";
+
+test "doctest explain says a passing case passes and needs no update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A passing case with no snapshot.
+    const plain = try doctestAnswer(a, .explain_doctest_failure, doctest_report, passed_case_id);
+    try expectEqualStrings("unclear", field(plain, "classification"));
+    try expect(has(field(plain, "summary"), "passed"));
+    try expect(has(field(plain, "next_action"), "No update is needed"));
+    try expect(!has(field(plain, "next_action"), "update the example"));
+
+    // A passing case whose `contains` snapshot matched.
+    const matched_report = try edited(a, doctest_report, &.{
+        .{ .path = "cases.0.status", .json = "\"passed\"" },
+        .{ .path = "cases.0.result.snapshot.matched", .json = "true" },
+    });
+    const matched = try doctestAnswer(a, .explain_doctest_failure, matched_report, failed_case_id);
+    try expectEqualStrings("unclear", field(matched, "classification"));
+    try expect(has(field(matched, "summary"), "matches the expected output (contains match)"));
+    try expect(has(field(matched, "next_action"), "No update is needed"));
+
+    // A compile-fail example that failed to compile as it expects passes too.
+    const expected_compile = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.1.status", "\"expected_compile_error\"")), passed_case_id);
+    try expect(has(field(expected_compile, "summary"), "as the example expects"));
+    try expect(has(field(expected_compile, "next_action"), "No update is needed"));
+}
+
+test "doctest explain points a failure without a snapshot at its command evidence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The fixture's failed case has a mismatched snapshot: compare the output.
+    const with_snapshot = try doctestAnswer(a, .explain_doctest_failure, doctest_report, failed_case_id);
+    try expectEqualStrings("doctest_output_mismatch", field(with_snapshot, "classification"));
+    try expect(has(field(with_snapshot, "next_action"), "Compare the normalized expected and actual output"));
+
+    // Without a snapshot, or with a matching one, the failure is not an output
+    // mismatch: point at the command evidence instead.
+    const without = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.0.result.snapshot", "null")), failed_case_id);
+    try expectEqualStrings("unclear", field(without, "classification"));
+    try expect(!has(field(without, "next_action"), "Compare the normalized expected and actual output"));
+    try expect(has(field(without, "next_action"), "command evidence"));
+    const matched = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.0.result.snapshot.matched", "true")), failed_case_id);
+    try expectEqualStrings("unclear", field(matched, "classification"));
+    try expect(!has(field(matched, "summary"), "does not match"));
+    try expect(has(field(matched, "next_action"), "command evidence"));
+
+    // A skipped case produced nothing to compare.
+    const skipped = try doctestAnswer(a, .explain_doctest_failure, try edited(a, doctest_report, one("cases.1.status", "\"skipped\"")), passed_case_id);
+    try expectEqualStrings("unclear", field(skipped, "classification"));
+    try expect(!has(field(skipped, "next_action"), "update the example"));
+}
+
+test "review-snapshot says a matched snapshot matches and needs no update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "\"contains\"", "\"exact\"" }) |mode| {
+        const report = try edited(a, doctest_report, &.{
+            .{ .path = "cases.0.status", .json = "\"passed\"" },
+            .{ .path = "cases.0.result.snapshot.matched", .json = "true" },
+            .{ .path = "cases.0.result.snapshot.match_mode", .json = mode },
+        });
+        const review = try doctestAnswer(a, .review_snapshot, report, failed_case_id);
+        try expectEqualStrings("unclear", field(review, "classification"));
+        try expectEqualStrings("low", field(review, "risk"));
+        try expect(has(field(review, "summary"), "matches the expected output"));
+        try expect(!has(field(review, "summary"), "output differ"));
+        try expect(has(field(review, "next_action"), "No update is needed"));
+    }
+}
+
+test "review-snapshot classifies a mismatch by its match mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The fixture: `contains` "Usage:" against "USAGE: ..." is a rewording.
+    const wording = try doctestAnswer(a, .review_snapshot, doctest_report, failed_case_id);
+    try expectEqualStrings("wording_change", field(wording, "classification"));
+    try expectEqualStrings("medium", field(wording, "risk"));
+
+    // Only whitespace differs.
+    const formatting = try doctestAnswer(a, .review_snapshot, try edited(a, doctest_report, &.{
+        .{ .path = "cases.0.result.snapshot.match_mode", .json = "\"exact\"" },
+        .{ .path = "cases.0.result.snapshot.normalized_expected_excerpt", .json = "\"a  b\\n c\"" },
+        .{ .path = "cases.0.result.snapshot.normalized_actual_excerpt", .json = "\"a b c\"" },
+    }), failed_case_id);
+    try expectEqualStrings("formatting_change", field(formatting, "classification"));
+    try expectEqualStrings("low", field(formatting, "risk"));
+
+    // A regex or JSON comparison is not a text difference the stub can judge.
+    for ([_][]const u8{ "\"regex\"", "\"json\"", "\"json_subset\"", "\"json_unordered\"", "\"diagnostic\"" }) |mode| {
+        const review = try doctestAnswer(a, .review_snapshot, try edited(a, doctest_report, one("cases.0.result.snapshot.match_mode", mode)), failed_case_id);
+        try expectEqualStrings("unclear", field(review, "classification"));
+        try expectEqualStrings("unclear", field(review, "risk"));
+    }
+}

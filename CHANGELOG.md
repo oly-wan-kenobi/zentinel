@@ -353,6 +353,17 @@ change between minor versions; breaking changes are called out here.
   mistyped snapshot passed `doctest explain` but not `review-snapshot`, and a
   survivor's `backend_stability` was always `stable`. Each is now
   `ZNTL_AI_REPORT_INVALID`, in every command that reads the value.
+- **The doctest stub no longer calls a passing case a failure.** `doctest
+  explain` told every case, passing ones included, to "compare the normalized
+  expected and actual output and update the example", and `review-snapshot`
+  said a matched snapshot's output "differ(s)", classifying a passing
+  `contains` match as a `semantic_change` with risk `high`. The wording now
+  follows the case's status and the snapshot's `matched` and `match_mode`: a
+  passing case or matched snapshot needs no update, a failure without a
+  mismatched snapshot is pointed at its command evidence (and is `unclear`,
+  not `doctest_output_mismatch`), a whitespace-only difference is a
+  `formatting_change`, and a mismatch in a mode the stub cannot compare
+  (`regex`, `json`, ...) is `unclear`. AI_PROMPT_CONTRACTS.md lists the rules.
 
 ### Added
 

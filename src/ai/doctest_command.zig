@@ -1033,18 +1033,81 @@ const Response = union(enum) {
     snapshot_review: SnapshotReviewResponse,
 };
 
-fn explainClassification(status: []const u8) []const u8 {
-    if (eqStr(status, "failed")) return "doctest_output_mismatch";
+/// A failed case is an output mismatch only when its snapshot says so: a
+/// failure without a snapshot, or with a matching one, failed some other way.
+fn explainClassification(status: []const u8, snap: ?std.json.Value) []const u8 {
+    if (eqStr(status, "failed")) {
+        const mismatched = if (snap) |sn| !(get(sn, "matched").?).bool else false;
+        return if (mismatched) "doctest_output_mismatch" else "unclear";
+    }
     if (eqStr(status, "compile_error")) return "doctest_invalid_example";
     if (eqStr(status, "invalid")) return "doctest_invalid_example";
     return "unclear";
+}
+
+/// The case's snapshot, when it has one (`checkCaseShape` has typed it).
+fn snapshotOf(case: std.json.Value) ?std.json.Value {
+    return present(getO(present(get(case, "result")), "snapshot"));
+}
+
+/// `explain` wording for one case, from its deterministic status and snapshot
+/// (docs/AI_PROMPT_CONTRACTS.md, Stub Provider): a passing case is described as
+/// passing and needs no update; only a failure is pointed at a fix.
+const ExplainWording = struct { detail: []const u8, next_action: []const u8 };
+
+fn explainWording(arena: std.mem.Allocator, status: []const u8, snap: ?std.json.Value) std.mem.Allocator.Error!ExplainWording {
+    const matched = if (snap) |sn| (get(sn, "matched").?).bool else false;
+    if (eqStr(status, "passed")) return .{
+        .detail = if (snap != null and matched)
+            try arena.print("its {s} matches the expected output ({s} match), so there is no failure to explain", .{ s(getO(snap, "actual_ref")), s(getO(snap, "match_mode")) })
+        else
+            "the example passes as written, so there is no failure to explain",
+        .next_action = "No update is needed: the example passes as written.",
+    };
+    if (eqStr(status, "expected_compile_error")) return .{
+        .detail = "it failed to compile, as the example expects, so there is no failure to explain",
+        .next_action = "No update is needed: the example behaves as documented.",
+    };
+    if (eqStr(status, "failed")) return .{
+        .detail = if (snap != null and !matched)
+            try arena.print("its {s} does not match the expected output ({s} match)", .{ s(getO(snap, "actual_ref")), s(getO(snap, "match_mode")) })
+        else
+            "its command did not succeed",
+        .next_action = if (snap != null and !matched)
+            "Compare the normalized expected and actual output and update the example only after human review."
+        else
+            "Inspect the command evidence and diagnostics in the report, and update the example only after human review.",
+    };
+    if (eqStr(status, "compile_error")) return .{
+        .detail = "the example does not compile",
+        .next_action = "Read the diagnostics and fix the example so it compiles, after human review.",
+    };
+    if (eqStr(status, "invalid")) return .{
+        .detail = "the block is not a runnable doctest",
+        .next_action = "Read the diagnostics and fix the doctest block, after human review.",
+    };
+    if (eqStr(status, "killed")) return .{
+        .detail = "the example detects this documentation mutant",
+        .next_action = "No update is needed for this mutant.",
+    };
+    if (eqStr(status, "survived")) return .{
+        .detail = "the example does not detect this documentation mutant",
+        .next_action = "Explain the survivor with zentinel doctest explain-survivor and its ds_ ref.",
+    };
+    // timeout, skipped, compiler_crash: no output was compared.
+    return .{
+        .detail = "the run produced no output to compare",
+        .next_action = "Inspect the command evidence in the report; this result does not show an output mismatch.",
+    };
 }
 
 fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) (redaction.Error || command.Failure)!Response {
     // The status is echoed into the summary, so it is the validated report enum
     // value, never the raw report string.
     const status = try caseStatus(case);
-    const classification = explainClassification(status);
+    const snap = snapshotOf(case);
+    const classification = explainClassification(status, snap);
+    const wording = try explainWording(arena, status, snap);
     // Redact the file and case id the stub echoes into its advisory text and
     // evidence ref (F-4): the report is untrusted and the validator only
     // prefix-checks the id, so route both through the same sink as
@@ -1054,12 +1117,16 @@ fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const
     const id = try context.redactField(arena, s(get(case, "id")), patterns, &sink);
     const refs = try arena.alloc(EvidenceRef, 1);
     refs[0] = .{ .kind = "doctest_case", .ref = id };
+    const classified = !eqStr(classification, "unclear");
     return .{ .explain = .{
         .classification = classification,
-        .confidence = if (eqStr(classification, "unclear")) "unclear" else "medium",
-        .summary = try arena.print("Doctest case {s} in {s} is {s}; the stub classifies it as {s}.", .{ id, file, status, classification }),
+        .confidence = if (classified) "medium" else "unclear",
+        .summary = if (classified)
+            try arena.print("Doctest case {s} in {s} is {s}: {s}; the stub classifies it as {s}.", .{ id, file, status, wording.detail, classification })
+        else
+            try arena.print("Doctest case {s} in {s} is {s}: {s}.", .{ id, file, status, wording.detail }),
         .evidence_refs = refs,
-        .next_action = "Compare the normalized expected and actual output and update the example only after human review.",
+        .next_action = wording.next_action,
     } };
 }
 
@@ -1085,33 +1152,75 @@ fn isBlank(text: []const u8) bool {
     return std.mem.trim(u8, text, " \t\r\n").len == 0;
 }
 
-fn snapshotClassification(expected: []const u8, actual: []const u8) []const u8 {
-    if (eqStr(expected, actual)) return "unclear";
+/// True when `a` and `b` hold the same text once every run of whitespace is
+/// one space and leading and trailing whitespace is dropped.
+fn sameIgnoringWhitespace(a: []const u8, b: []const u8) bool {
+    var ia = std.mem.tokenizeAny(u8, a, " \t\r\n");
+    var ib = std.mem.tokenizeAny(u8, b, " \t\r\n");
+    while (true) {
+        const wa = ia.next();
+        const wb = ib.next();
+        if (wa == null or wb == null) return wa == null and wb == null;
+        if (!eqStr(wa.?, wb.?)) return false;
+    }
+}
+
+/// Classify the difference between the normalized expected and actual excerpts
+/// of a snapshot that did not match in `exact` or `contains` mode.
+fn textDifference(expected: []const u8, actual: []const u8) []const u8 {
     // Output that appeared or vanished entirely is a behavior change, not a
     // rewording: the empty string is contained in every string, so it must be
     // ruled out before the containment test below.
     if (isBlank(expected) or isBlank(actual)) return "semantic_change";
+    if (sameIgnoringWhitespace(expected, actual)) return "formatting_change";
     if (containsIgnoreCase(actual, expected) or containsIgnoreCase(expected, actual)) return "wording_change";
     return "semantic_change";
 }
 
+const SnapshotVerdict = struct { classification: []const u8, risk: []const u8, summary: []const u8, next_action: []const u8 };
+
+/// `review-snapshot` wording, from the snapshot's deterministic `matched` and
+/// `match_mode` (docs/AI_PROMPT_CONTRACTS.md, Stub Provider). A matched snapshot
+/// has nothing to review; a mismatch is classified only for the text modes,
+/// whose normalized excerpts the stub can compare.
+fn snapshotVerdict(arena: std.mem.Allocator, snap: std.json.Value) std.mem.Allocator.Error!SnapshotVerdict {
+    const mode = s(get(snap, "match_mode"));
+    if ((get(snap, "matched").?).bool) return .{
+        .classification = "unclear",
+        .risk = "low",
+        .summary = try arena.print("The actual output matches the expected output ({s} match); there is no difference to review.", .{mode}),
+        .next_action = "No update is needed: keep the expected output block as it is.",
+    };
+    const review = "Review the public wording before updating the expected output block; do not auto-apply.";
+    if (!eqStr(mode, "exact") and !eqStr(mode, "contains")) return .{
+        .classification = "unclear",
+        .risk = "unclear",
+        .summary = try arena.print("The actual output does not satisfy the expected {s} block; the stub does not classify {s} differences.", .{ mode, mode }),
+        .next_action = review,
+    };
+    const classification = textDifference(s(get(snap, "normalized_expected_excerpt")), s(get(snap, "normalized_actual_excerpt")));
+    return .{
+        .classification = classification,
+        .risk = if (eqStr(classification, "semantic_change")) "high" else if (eqStr(classification, "wording_change")) "medium" else "low",
+        .summary = try arena.print("Normalized expected and actual output differ ({s}).", .{classification}),
+        .next_action = review,
+    };
+}
+
 fn stubSnapshotReview(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
-    const snap = getO(get(case, "result"), "snapshot");
-    const expected = s(getO(snap, "normalized_expected_excerpt"));
-    const actual = s(getO(snap, "normalized_actual_excerpt"));
-    const classification = snapshotClassification(expected, actual);
-    const risk: []const u8 = if (eqStr(classification, "semantic_change")) "high" else if (eqStr(classification, "wording_change")) "medium" else "low";
+    const snap = snapshotOf(case).?;
+    const verdict = try snapshotVerdict(arena, snap);
     // The block ref can be a source_ref path; redact it before it is echoed (F-4).
     var sink = context.RedactionLog.withKnown(arena, known);
-    const block_ref = try context.redactField(arena, optStr(getO(snap, "expected_block_ref")) orelse s(get(case, "source_ref")), patterns, &sink);
+    const block_ref = try context.redactField(arena, optStr(get(snap, "expected_block_ref")) orelse s(get(case, "source_ref")), patterns, &sink);
     const refs = try arena.alloc(EvidenceRef, 1);
     refs[0] = .{ .kind = "block_ref", .ref = block_ref };
     return .{ .snapshot_review = .{
-        .classification = classification,
-        .summary = try arena.print("Normalized expected and actual output differ ({s}).", .{classification}),
-        .risk = risk,
+        .classification = verdict.classification,
+        .summary = verdict.summary,
+        .risk = verdict.risk,
         .evidence_refs = refs,
-        .next_action = "Review the public wording before updating the expected output block; do not auto-apply.",
+        .next_action = verdict.next_action,
     } };
 }
 
