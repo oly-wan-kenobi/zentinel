@@ -231,3 +231,21 @@ test "fail-fast records later commands as skipped" {
     try expect(res.commands[1].skip_reason != null);
     try expect(res.commands[1].skip_reason.?.len > 0);
 }
+
+test "regression: a mutant whose test command cannot be started is invalid, not killed or compiler_crash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try readTarget(a);
+    // The same command started for the baseline, so failing to start it now
+    // (out of processes, the program removed mid-run) says nothing about the
+    // tests: zentinel could not judge the mutant.
+    const not_started: runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = false, .spawn_error = "SystemResources", .duration_ms = 0, .stdout = "", .stderr = "" };
+    const res = try classify(a, src, "+", .created, &.{ "zig build test", "zig test src/main.zig" }, &.{not_started});
+    try expectEqual(report.ResultStatus.invalid, res.status);
+    try expect(res.classifier_source == .sandbox_validation);
+    try expectEqualStrings("sandbox: test command `zig build test` could not be run (SystemResources)", res.evidence.failure_summary);
+    // The command that could not be run is kept as evidence; nothing after it ran.
+    try expectEqual(@as(usize, 1), res.commands.len);
+    try expectEqual(report.CommandStatus.failed, res.commands[0].status);
+}

@@ -166,6 +166,15 @@ pub fn runSpecs(
         const raw = executor.run(argv);
         const cr = try runner.classifyCommand(arena, .mutant, spec.original, argv, cwd, raw);
         try results.append(arena, cr);
+        // A command that could not be run produced no evidence about the
+        // mutant. It ran for the baseline, so this is the run environment
+        // failing (no processes left, the program removed mid-run), like a
+        // workspace that cannot be created: zentinel could not judge it.
+        if (raw.spawn_error) |err_name| {
+            var invalid = invalidResult(m.id, mode, try std.fmt.allocPrint(arena, "sandbox: test command `{s}` could not be run ({s})", .{ spec.original, err_name }));
+            invalid.commands = try results.toOwnedSlice(arena);
+            return invalid;
+        }
         if (terminalStatus(cr) != null) decided = true;
     }
     return classifyFromCommands(m.id, mode, try results.toOwnedSlice(arena));

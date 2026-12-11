@@ -74,6 +74,29 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **A crash of the code under test kills the mutant.** A safety panic in a
+  program run by `zig run`, or in a test binary run directly, ended the direct
+  child with a signal, and every such ending was reported as
+  `compiler_crash`, so a mutant the tests caught was not counted. The verdict
+  now comes from evidence: only a Zig compiler that itself ended without an
+  exit status is a compiler crash, and under `zig run` only when the program
+  never ran (no stdout, no source-located stack frame).
+- **A Zig compiler crash under `zig build test` is `compiler_crash`.** The
+  build runner reports it as `error: process terminated with signal ...` for
+  the compile step and exits 1, which was counted as a kill. It is now
+  `compiler_crash`, while a crashing test stays a kill.
+- **A test command that cannot be started is no longer a compiler crash.** A
+  missing program (a typo in `test.commands`) failed the baseline as
+  `compiler_crash`. The baseline command is now `failed` with
+  `ZNTL_RUNNER_COMMAND_FAILED`, its evidence and stderr name the program and
+  the error, and the run exits `3`. In a mutant run the mutant is `invalid`
+  (`sandbox:`), never killed.
+- **A multi-step command in which one step does not compile is
+  `compile_error`, whatever the step order.** In a script running
+  `zig test a.zig` and then `zig test b.zig`, a passing step's test summary
+  hid the other step's compile error, so a mutant that did not compile was
+  counted as killed when the passing step came first or the script ran every
+  step. Compile evidence outside every test binary's output now decides.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended

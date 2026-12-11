@@ -90,11 +90,19 @@ pub fn minimalEnvironFor(gpa: std.mem.Allocator, parent: *const std.process.Envi
 }
 
 /// Raw outcome of executing one command, produced by an injected `Executor`.
-/// `exit_code` is null on timeout or abnormal termination.
+/// `exit_code` is null on timeout, when the direct child ended without an exit
+/// status, and when the command could not be run at all.
 pub const RawOutcome = struct {
     exit_code: ?i64,
     timed_out: bool,
+    /// The direct child ended without an exit status (killed by a signal,
+    /// stopped, or an unknown termination). This alone does not say WHAT
+    /// crashed: `classifyCommand` decides that from the evidence.
     crashed: bool,
+    /// Set when the command could not be run at all (it could not be started,
+    /// or its output could not be read): the name of the error. The command
+    /// produced no evidence, so it can neither pass nor be a crash.
+    spawn_error: ?[]const u8 = null,
     duration_ms: u64,
     stdout: []const u8,
     stderr: []const u8,
@@ -175,12 +183,35 @@ const OutputSignals = struct {
     build_runner: bool = false,
     /// `error: N compilation errors`: a build step failed to compile.
     build_compile_failed: bool = false,
+    /// A build step that ran the Zig compiler ended abnormally: the runner's
+    /// `error: process terminated with signal X` (or `... stopped with signal
+    /// X`, `... terminated unexpectedly`) for the step, followed by its
+    /// `failed command: ` line naming `zig` (lib/compiler/Maker/Step.zig,
+    /// `handleChildProcessTerm`). A crashed TEST is reported differently
+    /// (`'<test name>' terminated with signal X`), and a crashed run step names
+    /// the project's own program as its failed command.
+    build_compiler_crashed: bool = false,
     /// The test binary was built and started: the driver's `error: the following
     /// test command ...` line, or the runner's own completion summary
     /// (`N passed; M skipped; K failed.` / `All N tests passed.`).
     test_binary_ran: bool = false,
     /// `<path>:<line>:<col>: error: ...`: a compiler diagnostic.
     compile_diagnostic: bool = false,
+    /// Compile evidence (a compiler diagnostic or `error: N compilation errors`)
+    /// that belongs to a different invocation than the one whose tests ran: a
+    /// multi-step command (a script running `zig test a.zig` and then
+    /// `zig test b.zig`) in which one invocation failed to compile. It is set
+    /// for a compile line outside any test binary's output (see
+    /// `isTestProgressLine`) in a stream where a test binary's summary or the
+    /// driver's test-command line also appears, whichever came first, and for
+    /// a compile line after a stream's last `Build Summary`. A line a test
+    /// prints itself is inside its own binary's output and never counts.
+    compile_in_other_invocation: bool = false,
+    /// A source-located stack-trace frame, `<path>:<line>:<col>: 0x<hex> in
+    /// <function> (<module>)`: compiled code with debug information ran and
+    /// printed a trace (a panic or a segmentation fault report). The pinned
+    /// Zig compiler is a stripped release build and cannot print one.
+    stack_frame: bool = false,
 };
 
 fn skipDigits(text: []const u8, from: usize) usize {
@@ -213,8 +244,27 @@ fn matchesWithNumbers(text: []const u8, comptime pattern: []const u8) bool {
 fn isCompileDiagnosticLine(line: []const u8) bool {
     const marker = ": error: ";
     const at = std.mem.find(u8, line, marker) orelse return false;
-    const location = line[0..at];
-    // Trailing `:<col>`, then `:<line>`, with a non-empty path before them.
+    return isLocation(line[0..at]);
+}
+
+/// `<path>:<line>:<col>: 0x<hex> in ` starting in column 0: one frame of a Zig
+/// stack trace with source information. `???:?:?: 0x... in ???` (a frame
+/// without debug information) does not count.
+fn isStackFrameLine(line: []const u8) bool {
+    const marker = ": 0x";
+    const at = std.mem.find(u8, line, marker) orelse return false;
+    if (!isLocation(line[0..at])) return false;
+    var i = at + marker.len;
+    const hex_start = i;
+    while (i < line.len and std.ascii.isHex(line[i])) i += 1;
+    if (i == hex_start) return false;
+    return std.mem.startsWith(u8, line[i..], " in ");
+}
+
+/// `<path>:<line>:<col>` with a non-empty path: a trailing `:<col>`, then
+/// `:<line>`, read backwards so the path may itself hold `:` (a Windows drive
+/// letter).
+fn isLocation(location: []const u8) bool {
     var end = location.len;
     inline for (0..2) |_| {
         var digits_start = end;
@@ -226,29 +276,143 @@ fn isCompileDiagnosticLine(line: []const u8) bool {
     return end > 0;
 }
 
+/// The build runner's message for a step whose child process ended without an
+/// exit status: `error: process terminated with signal SEGV`, `error: process
+/// stopped with signal STOP` or `error: process terminated unexpectedly`
+/// (`std.process.Child.Term.format`). The whole line must match: a run step that
+/// expected a status appends `(expected ...)`, and a crashed test is reported as
+/// `'<name>' terminated with signal X`.
+fn isAbnormalStepEnd(line: []const u8) bool {
+    if (std.mem.eql(u8, line, "error: process terminated unexpectedly")) return true;
+    inline for (.{ "error: process terminated with signal ", "error: process stopped with signal " }) |prefix| {
+        if (std.mem.startsWith(u8, line, prefix)) {
+            const name = line[prefix.len..];
+            if (name.len == 0) return false;
+            for (name) |c| if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == '_')) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `path` names the Zig compiler: its last path component is `zig`
+/// (`zig.exe` on Windows, in any letter case).
+fn isZigExecutable(path: []const u8) bool {
+    const sep = std.mem.lastIndexOfAny(u8, path, "/\\");
+    const base = if (sep) |i| path[i + 1 ..] else path;
+    return std.mem.eql(u8, base, "zig") or std.ascii.eqlIgnoreCase(base, "zig.exe");
+}
+
+/// The first word of a command line the build runner printed
+/// (`std.zig.allocPrintCmd`: a word holding a space or another special byte is
+/// double-quoted).
+fn firstCommandWord(cmd: []const u8) []const u8 {
+    if (cmd.len > 0 and cmd[0] == '"') {
+        var i: usize = 1;
+        while (i < cmd.len) : (i += 1) {
+            if (cmd[i] == '\\') {
+                i += 1;
+            } else if (cmd[i] == '"') {
+                return cmd[1..i];
+            }
+        }
+        return cmd[1..];
+    }
+    const end = std.mem.indexOfScalar(u8, cmd, ' ') orelse cmd.len;
+    return cmd[0..end];
+}
+
+/// The test runner's line for a test it starts, `N/M <test name>...`, printed
+/// when its stderr is not a terminal (zentinel always captures it through a
+/// pipe; lib/compiler/test_runner.zig, `mainTerminal`). The test's own output
+/// follows on the same line, so everything from here to the binary's summary
+/// is the test binary's output, not the compiler's.
+fn isTestProgressLine(line: []const u8) bool {
+    const slash = skipDigits(line, 0);
+    if (slash == 0 or slash >= line.len or line[slash] != '/') return false;
+    const space = skipDigits(line, slash + 1);
+    if (space == slash + 1 or space + 1 >= line.len) return false;
+    return line[space] == ' ';
+}
+
+fn isTestSummaryLine(line: []const u8) bool {
+    return matchesWithNumbers(line, "# passed; # skipped; # failed.") or matchesWithNumbers(line, "All # tests passed.");
+}
+
 fn scanSignals(text: []const u8, signals: *OutputSignals) void {
+    // Lines between a test binary's first progress line and its summary (or
+    // the driver's line about it) are that binary's output: what a test
+    // prints there is never compiler or build-runner evidence.
+    var in_test_output = false;
+    // A test binary's summary or the driver's test-command line was seen in
+    // this stream, and compile evidence appeared outside any test output.
+    var saw_test_verdict = false;
+    var compile_outside_test_output = false;
+    // Compile evidence after this stream's last `Build Summary`.
+    var saw_build_summary = false;
+    var compile_since_build_summary = false;
+    // The step reported by the lines being read ended abnormally; its
+    // `failed command: ` line says whether that step was the compiler.
+    var step_ended_abnormally = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0 or std.ascii.isWhitespace(line[0])) continue;
-        if (std.mem.startsWith(u8, line, "failed command: ") or std.mem.startsWith(u8, line, "Build Summary: ")) {
+        if (std.mem.startsWith(u8, line, "error: the following test command ") or isTestSummaryLine(line)) {
+            signals.test_binary_ran = true;
+            saw_test_verdict = true;
+            in_test_output = false;
+        } else if (std.mem.startsWith(u8, line, "Build Summary: ")) {
             signals.build_runner = true;
+            saw_build_summary = true;
+            compile_since_build_summary = false;
+            step_ended_abnormally = false;
+            in_test_output = false;
+        } else if (in_test_output) {
+            if (isStackFrameLine(line)) signals.stack_frame = true;
+        } else if (isTestProgressLine(line)) {
+            in_test_output = true;
+        } else if (std.mem.startsWith(u8, line, "failed command: ")) {
+            signals.build_runner = true;
+            if (step_ended_abnormally and isZigExecutable(firstCommandWord(line["failed command: ".len..]))) {
+                signals.build_compiler_crashed = true;
+            }
+            step_ended_abnormally = false;
+        } else if (isAbnormalStepEnd(line)) {
+            step_ended_abnormally = true;
         } else if (matchesWithNumbers(line, "error: # compilation errors") or matchesWithNumbers(line, "error: # compilation error")) {
             signals.build_compile_failed = true;
-        } else if (std.mem.startsWith(u8, line, "error: the following test command ")) {
-            signals.test_binary_ran = true;
-        } else if (matchesWithNumbers(line, "# passed; # skipped; # failed.") or matchesWithNumbers(line, "All # tests passed.")) {
-            signals.test_binary_ran = true;
+            compile_outside_test_output = true;
+            compile_since_build_summary = true;
         } else if (isCompileDiagnosticLine(line)) {
             signals.compile_diagnostic = true;
+            compile_outside_test_output = true;
+            compile_since_build_summary = true;
+        } else if (isStackFrameLine(line)) {
+            signals.stack_frame = true;
         }
     }
+    if ((saw_test_verdict and compile_outside_test_output) or (saw_build_summary and compile_since_build_summary)) {
+        signals.compile_in_other_invocation = true;
+    }
+}
+
+fn outputSignals(stdout: []const u8, stderr: []const u8) OutputSignals {
+    var signals: OutputSignals = .{};
+    scanSignals(stderr, &signals);
+    scanSignals(stdout, &signals);
+    return signals;
 }
 
 /// Deterministically decide whether a non-zero (non-timeout, non-crash) command
 /// outcome is a Zig compile failure rather than a post-compile test failure. The
 /// signal is taken only from captured command output -- AI never influences
 /// `failure_kind` or `status` (I-001).
+///
+/// Compile evidence that belongs to another invocation than the one whose tests
+/// ran (`compile_in_other_invocation`) means one step of a multi-step command
+/// failed to compile: that is a compile failure, in whatever order the steps
+/// ran.
 ///
 /// Under the build runner (`zig build test`, the default command) the verdict is
 /// the runner's own `error: N compilation errors` line. It is decisive in BOTH
@@ -263,13 +427,42 @@ fn scanSignals(text: []const u8, signals: *OutputSignals) void {
 /// line (parser/lint/diagnostic tests). Without it, a compiler diagnostic means
 /// compile_error; with neither (for example a custom non-Zig command) the result
 /// conservatively stays a test failure.
-fn isCompileFailure(stdout: []const u8, stderr: []const u8) bool {
-    var signals: OutputSignals = .{};
-    scanSignals(stderr, &signals);
-    scanSignals(stdout, &signals);
+fn isCompileFailure(signals: OutputSignals) bool {
+    if (signals.compile_in_other_invocation) return true;
     if (signals.build_runner) return signals.build_compile_failed;
     if (signals.test_binary_ran) return false;
     return signals.compile_diagnostic or signals.build_compile_failed;
+}
+
+/// Whether the direct child that ended without an exit status (`RawOutcome.crashed`)
+/// was the Zig compiler crashing, rather than the code under test.
+///
+/// How the process ended says nothing about which program crashed: `zig run`
+/// replaces itself with the compiled program, so a safety panic in the program
+/// kills the direct child exactly like a compiler crash would. So the answer comes
+/// from what ran:
+///
+///   - a direct child that is not the Zig compiler (a test binary, a script)
+///     cannot be a compiler crash: the code under test crashed;
+///   - `zig test`, `zig build` and the `zig build-*` commands keep the compiled
+///     code in a child process and report its crash themselves, so a Zig
+///     compiler that dies by a signal crashed itself;
+///   - under `zig run` the compiled program has run when it wrote to stdout (the
+///     compiler never does) or printed a source-located stack frame (the pinned
+///     compiler is stripped and cannot); otherwise the compiler crashed before
+///     the program started.
+fn isCompilerCrash(argv: []const []const u8, stdout: []const u8, signals: OutputSignals) bool {
+    if (argv.len == 0 or !isZigExecutable(argv[0])) return false;
+    const subcommand = if (argv.len > 1) argv[1] else "";
+    if (!std.mem.eql(u8, subcommand, "run")) return true;
+    const program_ran = stdout.len != 0 or signals.stack_frame;
+    return !program_ran;
+}
+
+/// The evidence recorded for a command that could not be run at all.
+fn spawnFailureNote(arena: std.mem.Allocator, argv: []const []const u8, err_name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const program = if (argv.len > 0) argv[0] else "";
+    return std.fmt.allocPrint(arena, "zentinel: could not run `{s}`: {s}\n", .{ program, err_name });
 }
 
 /// Classify one raw outcome into a `CommandResult` for the given phase. Status is
@@ -286,25 +479,47 @@ pub fn classifyCommand(
     var status: report.CommandStatus = .passed;
     var failure_kind: report.FailureKind = .none;
     var exit_code: ?i64 = raw.exit_code;
+    const signals = outputSignals(raw.stdout, raw.stderr);
 
     if (raw.timed_out) {
         status = .timeout;
         failure_kind = .timeout;
         exit_code = null;
-    } else if (raw.crashed) {
-        status = .compiler_crash;
-        failure_kind = .compiler_crash;
+    } else if (raw.spawn_error != null) {
+        // Nothing ran, so there is nothing to classify: a failed command
+        // (ZNTL_RUNNER_COMMAND_FAILED), never a compiler crash or a pass.
+        status = .failed;
+        failure_kind = .test_failure;
         exit_code = null;
+    } else if (raw.crashed) {
+        exit_code = null;
+        if (isCompilerCrash(argv, raw.stdout, signals)) {
+            status = .compiler_crash;
+            failure_kind = .compiler_crash;
+        } else {
+            // The code under test crashed (a safety panic, a segmentation
+            // fault): its tests failed.
+            status = .failed;
+            failure_kind = .test_failure;
+        }
     } else if (raw.exit_code) |code| {
         if (code == 0) {
             status = .passed;
             failure_kind = .none;
-        } else {
-            status = .failed;
+        } else if (isCompileFailure(signals)) {
             // A compile failure is a normal Zig compile diagnostic with no test
             // run; a post-compile assertion failure stays `test_failure`. This
             // keeps `compile_error` out of the headline kill count (I-010, F-2).
-            failure_kind = if (isCompileFailure(raw.stdout, raw.stderr)) .compile_error else .test_failure;
+            status = .failed;
+            failure_kind = .compile_error;
+        } else if (signals.build_runner and signals.build_compiler_crashed) {
+            // The build runner exited normally, reporting that the compiler
+            // it ran for a step crashed (I-021).
+            status = .compiler_crash;
+            failure_kind = .compiler_crash;
+        } else {
+            status = .failed;
+            failure_kind = .test_failure;
         }
     } else {
         // No exit code without timeout/crash: treat as a command failure.
@@ -339,7 +554,12 @@ pub fn classifyCommand(
         .duration_ms = raw.duration_ms,
         .evidence = .{
             .stdout_excerpt = try boundedExcerpt(arena, scratch_alloc, raw.stdout),
-            .stderr_excerpt = try boundedExcerpt(arena, scratch_alloc, raw.stderr),
+            // A command that could not be run wrote nothing; its evidence is
+            // zentinel's own account of why.
+            .stderr_excerpt = if (raw.spawn_error) |err_name|
+                try boundedExcerpt(arena, scratch_alloc, try spawnFailureNote(scratch_alloc, argv, err_name))
+            else
+                try boundedExcerpt(arena, scratch_alloc, raw.stderr),
             .failure_summary = failure_summary,
         },
         .skip_reason = null,

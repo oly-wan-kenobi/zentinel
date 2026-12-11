@@ -1922,3 +1922,95 @@ test "regression: a .zig-cache symlink that leaves the project stops the run and
     }
     try expectEqual(@as(usize, 1), entries);
 }
+
+// A safety panic in the code under test kills the program `zig run` executes:
+// zig execs it, so the direct child dies by SIGABRT. That is the test failing,
+// and the mutant is killed. It used to be reported as `compiler_crash`.
+test "regression: a mutant that panics under `zig run` is killed, not a compiler crash" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX signals
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "zig-run-panic"
+        \\include = ["calc.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["zig run check.zig"]
+        \\selection = "all"
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data =
+        \\pub fn sub(a: u8, b: u8) u8 {
+        \\    return a - b;
+        \\}
+        \\
+    });
+    // The mutant computes 250 + 10, which overflows u8 and panics.
+    try tmp.dir.writeFile(io, .{ .sub_path = "check.zig", .data =
+        \\const std = @import("std");
+        \\const calc = @import("calc.zig");
+        \\pub fn main() void {
+        \\    var b: u8 = 10;
+        \\    _ = &b;
+        \\    if (calc.sub(250, b) != 240) std.process.exit(1);
+        \\}
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("killed", try onlyMutantStatus(run.report));
+    const result = run.report.object.get("mutants").?.array.items[0].object.get("result").?.object;
+    const command = result.get("commands").?.array.items[0].object;
+    try expectEqualStrings("failed", command.get("status").?.string);
+    try expectEqualStrings("test_failure", command.get("failure_kind").?.string);
+    try expect(command.get("exit_code").? == .null);
+}
+
+// A test command that cannot be started never produced any evidence about the
+// code. The baseline fails as a failed command with a diagnostic that names the
+// program; it used to be recorded as a `compiler_crash`.
+test "regression: a baseline command that cannot be started is named and fails the run with exit 3" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // shares the script-project helper
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "missing-runner"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["zentinel-no-such-test-runner run"]
+        \\selection = "all"
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expectEqualStrings("baseline_failed", run.report.object.get("run").?.object.get("status").?.string);
+    const baseline = baselineCommand(run.report);
+    try expectEqualStrings("failed", baseline.get("status").?.string);
+    try expect(baseline.get("exit_code").? == .null);
+    try expectEqualStrings("test_failure", baseline.get("failure_kind").?.string);
+    const evidence = baseline.get("evidence").?.object;
+    try expectEqualStrings("zentinel: could not run `zentinel-no-such-test-runner`: FileNotFound\n", evidence.get("stderr_excerpt").?.string);
+    try expect(std.mem.find(u8, run.stderr, "error[ZNTL_RUNNER_COMMAND_FAILED]: baseline command `zentinel-no-such-test-runner run` could not be run") != null);
+    try expect(std.mem.find(u8, run.stderr, "compiler") == null);
+}
