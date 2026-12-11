@@ -83,6 +83,13 @@ change between minor versions; breaking changes are called out here.
   expression depth, and a file whose bound exceeds 32768 levels (past where
   `zig ast-check` itself overflows) is refused with `ZNTL_BACKEND_PARSE_ERROR`
   (`expression_too_deep`, exit `2`) instead of being parsed.
+- **The AstGen filter no longer re-lowers the whole file per candidate.**
+  Generation cost (checked candidates x file size): 42 s for a 1.25 MB file
+  with 2,000 `orelse` fallbacks, almost 8 minutes in a Debug build. A
+  candidate is now checked by lowering only its enclosing top-level
+  declaration, with the file lowered once. The filter keeps and drops
+  exactly the same candidates as before (an identical `list-mutants --format
+  json` over the Zig standard library), and that file takes 0.1 s.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended

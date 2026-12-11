@@ -418,6 +418,8 @@ pub fn pick(a: ?u8, fallback: u8) u8 {
 
 Such a mutant can only ever be a `compile_error`, so it is not generated. For each candidate of these three operators whose replaced text names something, zentinel applies the candidate in memory and lowers the mutated file with the embedded `std.zig.AstGen` of the pinned Zig (the check `zig ast-check` performs); a candidate whose file no longer lowers is dropped. The rule is deterministic, uses no `zig` process, and is identical for `run` and `list-mutants`.
 
+AstGen lowers each top-level declaration on its own, and what one declaration can see of the rest of the file is the set of top-level names. So once the unmutated file is known to lower, a candidate is checked by lowering only its enclosing top-level declaration, mutated, beside a one-line stand-in (`const name = 0;`) for each other top-level declaration it names; the verdict is the one lowering the whole mutated file would give. Where that reduced form of the unmutated declaration does not lower, the candidate is checked against the whole mutated file. Either way the cost per candidate is the size of its declaration, not of the file.
+
 - Only these three operators are checked. The other stable operators exchange one operator or literal for another and cannot orphan a name.
 - A file that does not lower even unmutated keeps all its candidates: the failure is then not evidence about the mutation.
 - A file over the AST backend's depth limits (docs/AST_BACKEND.md) is not lowered; `run` and `list-mutants` refuse it with `ZNTL_BACKEND_PARSE_ERROR` anyway.
