@@ -242,3 +242,27 @@ test "normalizeForComparison only replaces the exact run id, not unrelated run_-
     try expect(std.mem.find(u8, norm, "<duration>") != null);
     try expect(std.mem.find(u8, norm, "\"started_at\": \"<started-at>\"") != null);
 }
+
+test "regression: normalizeExcerpt replaces the OS thread id of a panic header" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two real runs of the same killed mutant differed in exactly this id
+    // (`thread 10558 panic` vs `thread 10728 panic`), which made the report
+    // differ between runs although the spec promises identical excerpts for
+    // mutants killed by a panic.
+    const one = try report.normalizeExcerpt(a, "error: 'main.test.at' terminated with signal ABRT with stderr:\n       thread 10558 panic: index out of bounds: index 3, len 3\n");
+    const two = try report.normalizeExcerpt(a, "error: 'main.test.at' terminated with signal ABRT with stderr:\n       thread 10728 panic: index out of bounds: index 3, len 3\n");
+    try expectEqualStrings(one, two);
+    try expectEqualStrings("error: 'main.test.at' terminated with signal ABRT with stderr:\n       thread <tid> panic: index out of bounds: index 3, len 3\n", one);
+    // At the very start of the stream (direct `zig test`), too.
+    try expectEqualStrings("thread <tid> panic: reached unreachable code\n", try report.normalizeExcerpt(a, "thread 7 panic: reached unreachable code\n"));
+
+    // Only the panic header is touched: other numbers after the word `thread`,
+    // and words that merely end in it, are the program's own text.
+    try expectEqualStrings("thread 3 of 8 started", try report.normalizeExcerpt(a, "thread 3 of 8 started"));
+    try expectEqualStrings("thread 12 panicked earlier", try report.normalizeExcerpt(a, "thread 12 panicked earlier"));
+    try expectEqualStrings("multithread 5 panic: x", try report.normalizeExcerpt(a, "multithread 5 panic: x"));
+    try expectEqualStrings("thread panic: x", try report.normalizeExcerpt(a, "thread panic: x"));
+}

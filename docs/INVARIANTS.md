@@ -118,7 +118,7 @@ When code, tests, or docs cite an invariant, use the exact number, for example:
 
 ## Reports, Cache, and Schemas
 
-**I-013.** Cache keys include every deterministic input that can affect candidates, selected tests, execution, or report output.
+**I-013.** Cache keys include every deterministic input that can affect candidates, selected tests, execution, or report output. For what a test can read in its workspace, the key is the digest of the run's snapshot of the project, from which every workspace of the run is copied in one walk with one exclusion list, plus everything readable through each `project.workspace_siblings` link except `.git` and `.zig-cache` directories; a run whose siblings changed before it ended stores no results (docs/PERFORMANCE_STRATEGY.md, "What the project hash covers").
 - *Rationale.* Reusing stale results is worse than not caching.
 - *Status.* documented.
 - *Enforcement.* Cache-key property tests.
@@ -130,7 +130,7 @@ When code, tests, or docs cite an invariant, use the exact number, for example:
 - *Enforcement.* `docs/SCHEMA_REGISTRY.md` and the JSON schemas under `schemas/`.
 - *Failure mode.* A report cannot be safely consumed by future agents.
 
-**I-015.** Snapshot outputs normalize absolute paths, durations, timestamps, and nondeterministic ordering.
+**I-015.** Snapshot outputs normalize absolute paths, durations, and nondeterministic ordering, exactly as the doctest normalization rules list them (docs/DOCTEST_BLOCK_FORMATS.md, Normalization Rules); any other value that changes between runs, such as a date or timestamp, is matched with a `regex` or `contains` expectation rather than rewritten.
 - *Rationale.* Snapshots are tests only if they are stable across machines.
 - *Status.* documented.
 - *Enforcement.* Snapshot tests and review.

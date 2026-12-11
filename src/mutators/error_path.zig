@@ -73,7 +73,7 @@ fn collectCatch(
     const end = tree.tokenStart(last) + @as(u32, @intCast(tree.tokenSlice(last).len));
     if (ast_backend.inTestBody(test_ranges, start)) return;
     const original = tree.source[start..end];
-    if (mutant.equivalentToCanonical(original, "unreachable")) return; // already catch unreachable (any spelling)
+    if (ast_backend.tokensSpell(tree, first, last, "unreachable")) return; // already catch unreachable (any spelling)
     const start_pos = li.locate(start) orelse return;
     const end_pos = li.locate(end) orelse return;
     try collector.add(.{
@@ -86,7 +86,7 @@ fn collectCatch(
         .file = file,
         .span = .{ .byte_start = start, .byte_end = end, .line_start = start_pos.line, .column_start = start_pos.column, .line_end = end_pos.line, .column_end = end_pos.column },
         .original = original,
-        .replacement = "unreachable",
+        .replacement = try ast_backend.separatedExpression(collector.allocator, tree.source, start, end, "unreachable"),
         .expected_compile = .may_fail,
         .equivalent_risks = &catch_risks,
     });
@@ -107,24 +107,27 @@ fn collectErrdefer(
     const tree = parsed.tree;
     const kw = tree.nodeMainToken(node); // the `errdefer` keyword
     var last = tree.lastToken(node); // end of the cleanup BODY
-    // The `.@"errdefer"` node's last token is the body expression, NOT the
-    // statement-terminating `;` (for an expression/assignment body like
-    // `errdefer alloc.destroy(p);`). Swallow that `;` into the span so replacing
+    // The `.@"errdefer"` node's last token is the end of the cleanup, NOT the
+    // statement-terminating `;` that an expression/assignment cleanup carries
+    // (`errdefer alloc.destroy(p);`). Swallow that `;` into the span so replacing
     // the whole statement with `errdefer {}` does not orphan it into `errdefer {};`
-    // -- a syntactically invalid statement ("expected statement, found ';'") and
-    // thus a guaranteed compile_error mutant that can never be killed. A
-    // block body (`errdefer { ... }`) ends at `}` with no trailing `;`; guard the
-    // swallow on the body NOT being a block so a stray `errdefer {};` does not
-    // extend the span to the `;` and emit a pure-formatting equivalent survivor.
+    // -- "expected statement, found ';'", a guaranteed compile_error mutant that
+    // MUTATOR_SPEC requires to be filtered, not emitted.
+    //
+    // The swallow is keyed on the NEXT token, never on what the cleanup ends
+    // with: a cleanup ending in `}` is not necessarily a block (`errdefer x =
+    // .{};`, `errdefer f() catch {};`, `errdefer if (c) { ... };`), and all of
+    // those keep their `;`. A real block cleanup (`errdefer { ... }`) is never
+    // followed by one in source that parses, since `errdefer {};` is itself a
+    // syntax error, so no pure-formatting mutant can arise from the swallow.
     const token_tags = tree.tokens.items(.tag);
-    const is_block_body = token_tags[last] == .r_brace;
-    if (!is_block_body and last + 1 < token_tags.len and token_tags[last + 1] == .semicolon) last += 1;
+    if (last + 1 < token_tags.len and token_tags[last + 1] == .semicolon) last += 1;
     const start = tree.tokenStart(kw);
     const end = tree.tokenStart(last) + @as(u32, @intCast(tree.tokenSlice(last).len));
     if (ast_backend.inTestBody(test_ranges, start)) return;
     const original = tree.source[start..end];
+    if (ast_backend.tokensSpell(tree, kw, last, "errdefer {}")) return; // already an empty errdefer (any spelling)
     const replacement = "errdefer {}";
-    if (mutant.equivalentToCanonical(original, replacement)) return; // already an empty errdefer (any spelling)
     const start_pos = li.locate(start) orelse return;
     const end_pos = li.locate(end) orelse return;
     try collector.add(.{

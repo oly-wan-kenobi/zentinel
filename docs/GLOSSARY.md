@@ -20,7 +20,7 @@ When a new concept becomes part of the public contract, add it here before using
 
 **Backend**: A component that discovers mutation candidates and emits the shared `Mutant` model. Valid backend names are `ast` and `zir`.
 
-**Baseline**: The test command result collected before any mutant is applied. A failed baseline blocks mutation execution.
+**Baseline**: The test command result collected before any mutant is applied, by running the configured commands in an unmutated workspace copy of the project. A failed baseline blocks mutation execution.
 
 **Candidate**: A potential mutation before it is filtered, assigned a stable ID, and executed as a mutant.
 

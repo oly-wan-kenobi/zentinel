@@ -16,14 +16,27 @@ const source_map = @import("../source_map.zig");
 pub const operator_add_sub = "arithmetic_add_sub";
 pub const operator_mul_div = "arithmetic_mul_div";
 
-const Swap = struct { operator: []const u8, replacement: []const u8 };
+// Equivalent-risk hints carried from MUTATOR_SPEC onto candidate metadata.
+pub const add_sub_risks = [_][]const u8{
+    "a + 0",
+    "a - 0",
+    "symmetric test data where b == 0",
+    "unsigned underflow causing compile/runtime failure in some modes",
+};
+pub const mul_div_risks = [_][]const u8{
+    "a * 1",
+    "a / 1",
+    "fixtures where operands are 0 or 1",
+};
 
-fn swapFor(tag: std.zig.Ast.Node.Tag) ?Swap {
+pub const Swap = struct { operator: []const u8, replacement: []const u8, risks: []const []const u8 };
+
+pub fn swapFor(tag: std.zig.Ast.Node.Tag) ?Swap {
     return switch (tag) {
-        .add => .{ .operator = operator_add_sub, .replacement = "-" },
-        .sub => .{ .operator = operator_add_sub, .replacement = "+" },
-        .mul => .{ .operator = operator_mul_div, .replacement = "/" },
-        .div => .{ .operator = operator_mul_div, .replacement = "*" },
+        .add => .{ .operator = operator_add_sub, .replacement = "-", .risks = &add_sub_risks },
+        .sub => .{ .operator = operator_add_sub, .replacement = "+", .risks = &add_sub_risks },
+        .mul => .{ .operator = operator_mul_div, .replacement = "/", .risks = &mul_div_risks },
+        .div => .{ .operator = operator_mul_div, .replacement = "*", .risks = &mul_div_risks },
         // `.add_wrap`/`.sub_wrap`/`.mul_wrap`/`.*_sat`, unary `.negation`, and
         // compound assignment (`.assign_add`/`.assign_sub`/`.assign_mul`/
         // `.assign_div`, i.e. `+=`/`-=`/`*=`/`/=`) are intentionally excluded
@@ -75,6 +88,7 @@ pub fn collect(
             .original = op_text,
             .replacement = swap.replacement,
             .expected_compile = .may_fail,
+            .equivalent_risks = swap.risks,
         });
     }
 }

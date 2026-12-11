@@ -49,10 +49,12 @@ Recorded surface (verified against an installed Zig `0.17.1`):
 | Entry point | Use |
 | --- | --- |
 | `std.zig.Ast.parse(gpa, source: [:0]const u8, .{ .mode = .zig })` | Parse. Zig 0.17 replaced the bare `Mode` argument with `ParseOptions{ .recover = true, .mode }`; zentinel keeps the default `recover = true`, which matches 0.16 diagnostics. |
-| `Ast.deinit`, `Ast.source`, `Ast.errors`, `Ast.errorOffset`, `@tagName(Error.tag)` | Diagnostics and ownership. |
+| `Ast.deinit`, `Ast.source`, `Ast.errors`, `Ast.errorOffset`, `@tagName(Error.tag)` | Diagnostics and ownership. `errorOffset` is an offset within the error's token, so a diagnostic's file offset is `tokenStart(Error.token) + errorOffset(Error)`. |
 | `Ast.nodes.items(.tag)`, `nodeMainToken`, `nodeData` | Node traversal. A loop counter becomes a `Node.Index` through `@fromBackingInt` (0.17's replacement for `@enumFromInt`). |
 | `Ast.tokens.items(.tag)`, `tokenStart`, `tokenSlice`, `firstToken`, `lastToken` | Token and span extraction. |
 | `fullContainerField`, `grouped_expression` `node_and_token` data | Operator-specific recognizers (tuple-field types, null-operand unwrapping). |
+| `std.zig.AstGen.generate(gpa, tree)`, `Zir.loweringFailed`, `Zir.hasCompileErrors` | Uncompilable-candidate filter: lowers a mutated file in memory to learn whether the compiler front end still accepts it. Requires an error-free tree. |
+| `std.zig.Tokenizer`, `std.zig.primitives.isPrimitive` | Same filter: decides whether the replaced text names anything that could be orphaned, so text such as `return null` needs no lowering. The tokenizer also backs the nesting guard below. |
 
 ## Source Mapping Strategy
 
@@ -73,7 +75,9 @@ The AST backend generates one mutant per operator replacement. It does not combi
 Example:
 
 ```zig
-return a + b;
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
 ```
 
 emits:
@@ -94,7 +98,9 @@ emits:
 | Precedence changes | Renderer tests for each operator. |
 | Same-file tests mutated accidentally | AST traversal excludes `test` bodies by default. |
 | Formatting churn | Minimal token replacement only. |
-| Context-free invalid mutants | Classify compile errors; add semantic filters only with tests. |
+| Pathologically nested source | `std.zig.Ast.parse` recurses once per nesting level and overflows the stack on a file with a few thousand nested brackets (so does `zig ast-check` at larger depths). The adapter counts `(`, `[` and `{` nesting on the token stream first (`max_nesting_depth = 256`; brackets in strings and comments do not count) and refuses a deeper file with the parse diagnostic `nesting_too_deep` instead of parsing it. |
+| Long expression chains | The parser, AstRlAnnotate and AstGen also recurse once per level of an expression without any brackets: an operator chain `a + a + ... + a`, `x orelse y orelse ...`, `!!...!x`, or an `else if` chain. A few thousand links overflowed the default stack (`zig ast-check` itself overflows its larger stack near 16,000). The same token scan computes an upper bound on the expression depth (every operator, keyword and opening bracket counts one; `,` and `;` start a new sibling, so a long table or function counts little) and refuses a file whose bound exceeds `max_expression_depth = 32768` with the parse diagnostic `expression_too_deep`. Every parse and AstGen run (the AST backend, the AstGen filter, the ZIR backend) happens on a thread whose stack grows with the bound: 16 MiB plus 32 KiB per level, about twice what the costliest level takes in a Debug build. |
+| Context-free invalid mutants | Classify compile errors; add semantic filters only with tests. One such filter exists: candidates of `optional_orelse_unreachable`, `error_catch_unreachable`, and `errdefer_remove` whose mutated file no longer passes `std.zig.AstGen` are dropped (`src/astgen_filter.zig`, `docs/MUTATOR_SPEC.md` "Uncompilable candidates"). |
 
 ## Testing Requirements
 
@@ -103,6 +109,7 @@ AST backend tests must cover:
 - every stable operator in `docs/MUTATOR_SPEC.md`
 - source span accuracy
 - line/column accuracy
+- parse diagnostics located at the offending token, and the nesting guard on input the parser cannot survive
 - same-file test exclusion
 - deterministic candidate ordering
 - compile-error classification for `may_fail` operators

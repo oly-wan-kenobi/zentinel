@@ -151,10 +151,14 @@ pub const Metadata = struct {
     /// the serialized cache artifact (see `jsonStringify`) so the on-disk
     /// `cache.json` shape -- and every committed snapshot of it -- is unchanged.
     hits: u64 = 0,
+    /// How many mutants this run computed fresh, whatever their verdict: a
+    /// timeout or a crash is run, not served, even though it is never stored
+    /// and has no key. Run-local like `hits`, and likewise not serialized.
+    misses: u64 = 0,
 
     /// Custom serialization that emits exactly the original five artifact fields
-    /// and omits the run-local `hits` counter, so the cache metadata JSON is
-    /// byte-identical to the prior reflection-based encoding.
+    /// and omits the run-local `hits` and `misses` counters, so the cache metadata
+    /// JSON is byte-identical to the prior reflection-based encoding.
     pub fn jsonStringify(self: Metadata, jws: *std.json.Stringify) std.json.Stringify.Error!void {
         try jws.beginObject();
         try jws.objectField("schema_version");
@@ -178,19 +182,19 @@ pub fn toJson(arena: std.mem.Allocator, metadata: Metadata) std.mem.Allocator.Er
 
 /// Wire run cache metadata into the report v1 `diagnostics.cache` field. The
 /// reserved report field is the canonical observable location for cache behavior.
-/// `result_keys` covers every cacheable mutant (terminal verdicts only); `hits`
-/// is how many were served from a prior run's store, so `misses` -- the mutants
-/// computed fresh -- is the remainder. With `--no-cache` the cache is disabled, no
-/// keys are computed, and both counts are zero. When no result store is wired,
-/// reuse stays off, so `hits` is zero and every cacheable mutant is a miss
-/// (metadata-only): cached and uncached runs then differ only in this field (and
-/// durations).
+/// `hits` is how many mutants were served from a prior run's store and
+/// `misses` how many were computed fresh, including those whose verdict (a
+/// timeout, a crash) is never stored and so has no entry in `result_keys`. With
+/// `--no-cache` the cache is disabled, no keys are computed, and both counts are
+/// zero. When no result store is wired, reuse stays off, so `hits` is zero and
+/// every mutant is a miss (metadata-only): cached and uncached runs then differ
+/// only in this field (and durations).
 pub fn toReportDiagnostics(metadata: Metadata) report.CacheDiagnostics {
     return .{
         .enabled = metadata.enabled,
         .mode = metadata.mode,
         .hits = metadata.hits,
-        .misses = metadata.result_keys.len - metadata.hits,
+        .misses = metadata.misses,
     };
 }
 

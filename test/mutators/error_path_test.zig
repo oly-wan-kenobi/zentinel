@@ -229,3 +229,53 @@ test "the applied error_catch_unreachable mutant compiles at a catch-with-captur
     // capture); the prior test only inspected candidate fields, never compiled it.
     try expect(try frontendAccepts(a, mutated));
 }
+
+test "regression: a handler glued to `catch` is replaced by `(unreachable)`, so the mutant parses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Code that never went through `zig fmt`: replacing `(7)` / `{}` / the
+    // capture and handler with `unreachable` glued it to the keyword
+    // (`(x)catchunreachable`), a parse error reported as `compile_error`. A
+    // space is no fix either: `(x)catch unreachable` has whitespace on one side
+    // of `catch` only, which Zig rejects.
+    const src =
+        \\pub fn g(x: anyerror!u8) u8 {
+        \\    return (x)catch(7);
+        \\}
+        \\pub fn h(x: anyerror!void) void {
+        \\    (x)catch{};
+        \\}
+        \\pub fn k(x: anyerror!u8) u8 {
+        \\    return (x)catch|e| if (e == error.A) 1 else 2;
+        \\}
+        \\
+    ;
+    var parsed = try ast_backend.parse(std.testing.allocator, "p.zig", src);
+    defer parsed.deinit();
+    const c = try collectErrorPath(a, parsed);
+    try expectEqual(@as(usize, 3), c.len);
+    for (c) |m| {
+        try expectEqualStrings("(unreachable)", m.replacement);
+        const mutated = try zentinel.sandbox.apply(a, src, m);
+        try expect(std.mem.find(u8, mutated, ")catch(unreachable)") != null);
+        try expect(try frontendAccepts(a, mutated));
+    }
+
+    // The capture-and-handler case was silently dropped by the AstGen filter
+    // (its glued mutant did not parse); it is now listed.
+    var diag: zentinel.config.Diagnostic = .{};
+    const cfg = try zentinel.config.load(a,
+        \\[project]
+        \\name = "glued"
+        \\[mutators]
+        \\enabled = ["error_catch_unreachable"]
+        \\[test]
+        \\commands = ["zig build test"]
+        \\
+    , &diag);
+    const files = [_]zentinel.list_mutants_command.FileSource{.{ .path = "p.zig", .source = src }};
+    const listed = try zentinel.list_mutants_command.generate(a, cfg, &files, null);
+    try expectEqual(@as(usize, 3), listed.len);
+}

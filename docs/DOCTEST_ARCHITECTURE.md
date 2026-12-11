@@ -37,6 +37,8 @@ Markdown docs
 
 Doctests are not separate from zentinel's architecture. They use the same config, runner, reporting, cache, and AI boundary principles as mutation testing.
 
+The Markdown input is one document (`--file`) or, when none is named, the default documentation set defined in `docs/DOCTEST_POLICY.md` ("Required Docs"). Each document is parsed and planned on its own; the cases of all selected documents are executed in one run and reported in one report, ordered by file and line.
+
 ```mermaid
 flowchart TD
     A["Markdown Files"] --> B["Doctest Extractor"]
@@ -93,7 +95,9 @@ Doctest modules must not depend on:
 4. Classify blocks by language and tag.
 5. Group related blocks into doctest cases.
 6. Validate each case has enough information to execute or match.
-7. Produce a deterministic case list sorted by file path, block start line, and block index.
+7. Produce a deterministic case list sorted by file path, block start line, and durable case ID.
+
+A block or group that fails step 4, 5 or 6 is not dropped: extraction returns it as an invalid case with its location, a `ZNTL_DOCTEST_*` code and a message, and the command reports it as a `status = "invalid"` entry and exits `1`.
 
 Extraction metadata:
 
@@ -121,9 +125,11 @@ Rules:
 
 - Supported doctest fences use exactly three or four backticks.
 - the opening fence info string is split into language plus tags
-- indentation outside fences is ignored
-- fenced content is preserved exactly before normalization
-- malformed fences are reported as doctest extraction errors
+- a fence opens only at the start of a line (after optional indentation) and its info string contains no backtick, so an inline code span is never a fence
+- indentation outside fences is ignored; the indentation of the opening fence is removed from each content line. A fence that starts a list item's line takes the item's content indentation (marker plus spaces) as its indentation
+- apart from that de-indentation, fenced content is preserved exactly before normalization
+- `~~~` fences are code fences but never doctests; fences inside blockquotes are not supported; fences inside HTML comments are ignored
+- malformed fences (unterminated, mismatched fence length, unsupported tags or tag combinations, a doctest-tagged `~~~` or blockquoted fence, an info-less stray fence that would hide a doctest fence) are reported as invalid doctest cases
 
 The parser must preserve:
 
@@ -146,26 +152,28 @@ Standalone executable blocks:
 
 Paired expectation blocks:
 
-- `zig compile_fail` followed by `text output`
+- `zig compile_fail` followed by `text output` or `diagnostic expected`
 - `zig test` followed by `text output`
 - `bash cli` followed by `text output`
 - command block followed by `json expected`
-- `toml config` followed by config validation expectation
+- `toml config_fail` followed by `text output` or `diagnostic expected`
 
-`zig` followed by `text output` is invalid because plain compile-pass snippets have no stable stdout/stderr contract.
+`zig` followed by `text output` is invalid because plain compile-pass snippets have no stable stdout/stderr contract. `toml config` followed by an expectation block is invalid because a valid config produces no output. A mutation pair followed by an expectation block is invalid because the pair is its own expectation.
 
 Mutation-spec blocks:
 
 - `zig before` followed by `zig after`
-- future `zentinel doctest --mutate` validates these through mutator behavior
+- `zentinel doctest --mutate` validates these through mutator behavior; a normal run reports them `skipped`
 
 Grouping rules:
 
-1. A block with explicit case label starts or joins that label.
+1. A producer block with an explicit case label starts that label; an expectation block with a label joins the preceding producer that carries it, wherever it is in the file. A label no producer carries is an extraction error.
 2. Without a label, an executable block may consume immediately following expectation blocks.
-3. A blank prose section heading boundary ends implicit grouping.
+3. A Markdown heading (ATX or setext) ends implicit grouping, and so does any other fenced block. An expectation block is never attached across a heading.
 4. Ambiguous grouping is an extraction error.
-5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples.
+5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples. Duplicate labels in one file are an extraction error too, counting producers that are invalid for another reason.
+
+Every extraction error is reported as an invalid case (see "Extraction Pipeline").
 
 ## Execution Strategy
 
@@ -173,14 +181,16 @@ Doctest execution uses deterministic case types.
 
 | Case type | Execution |
 | --- | --- |
-| Zig compile-pass | Write snippet into temp Zig file and compile/test it. |
+| Zig compile-pass | Write snippet plus a generated block that forces analysis of every top-level declaration, and run `zig test` on it. |
 | Zig test | Write snippet into temp Zig file and run `zig test`. |
-| Zig compile-fail | Compile snippet and require failure matching expected diagnostics when provided. |
-| CLI | Run zentinel command against temp workspace. |
+| Zig compile-fail | Compile snippet (same generated block, `zig test --test-no-exec`) and require a compiler error, matching expected diagnostics when provided. |
+| CLI | Run the zentinel command, using the running binary, in a temp workspace that is a copy of the project. |
 | Config | Parse/validate config with zentinel config module. |
 | JSON expected | Compare normalized JSON from preceding command or report producer. |
 | Text output | Compare normalized text from preceding command. |
-| Mutation pair | Future mutator-specific validation. |
+| Mutation pair | `--mutate` only: the `after` block must be what one stable mutator produces from the `before` block. |
+
+Expectations are compared against the complete captured output. The 4096-byte excerpts in the report are evidence, not the comparison input.
 
 Execution must be serial first. Parallel doctest execution is allowed later only when report ordering remains deterministic.
 
@@ -192,21 +202,26 @@ Workspace layout:
 
 ```text
 .zig-cache/zentinel/doctest/
-└─ <case-hash>/
-   ├─ build.zig
-   ├─ src/
-   │  └─ doctest.zig
-   ├─ zentinel.toml
-   └─ expected/
+└─ <run-id>/
+   ├─ <case-hash>/            Zig case
+   │  └─ src/
+   │     └─ doctest.zig
+   └─ <case-hash>/            CLI case
+      └─ <copy of the project tree>
 ```
 
 Rules:
 
+- every run works under its own `<run-id>` directory, so concurrent runs in one project never share or delete each other's workspaces
 - workspace name is derived from durable case ID, block content hash, Zig version, and doctest engine version
-- original repository files are never modified
+- a Zig case's command runs with the workspace as its working directory, so its recorded `argv` and its diagnostics use the stable path `src/doctest.zig`
+- a CLI case's workspace is a copy of the project tree without `.zig-cache`, `zig-out` and `.git`; the command runs at its root
+- original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy, and a CLI example with a path argument that would leave the copy (absolute, drive-prefixed, or with a `..` segment, such as `--root ../../..`) is rejected before it runs
+- a workspace is removed as soon as its case has run, and the run removes its `<run-id>` directory when it ends; it never removes the shared `.zig-cache/zentinel/doctest/` parent or another run's directory. A run that is killed leaves its directory behind; it is safe to delete.
 - generated workspaces are safe to delete
-- absolute paths are normalized out of snapshots
-- symlink escape rules from `docs/SANDBOX_SECURITY.md` apply
+- absolute paths are normalized out of snapshots: the workspace path becomes `<workspace>` for a Zig case and `<project>` for a CLI case
+- symlink escape rules from `docs/SANDBOX_SECURITY.md` apply to creation and to cleanup: a workspace path that leaves the project root through a symlink is neither written nor deleted, and the case is `invalid` with `ZNTL_DOCTEST_WORKSPACE_FAILED`
+- every process a doctest spawns runs with the minimal command environment plus `ZENTINEL_DOCTEST_ACTIVE`, which makes a nested `zentinel doctest` refuse to start; the minimal environment keeps the marker whenever zentinel has it, so it also reaches the test commands of a `zentinel run` started from a CLI doctest
 
 ## Zig Compiler Integration
 
@@ -234,6 +249,7 @@ Doctest snapshots normalize:
 
 - absolute paths
 - temp workspace names
+- run ids, panic thread ids, the test runner's seed, and stack-frame addresses
 - durations
 - Zig cache paths
 - line endings
@@ -246,9 +262,9 @@ Snapshot match modes:
 | --- | --- |
 | exact | normalized output must match exactly |
 | contains | normalized output must contain expected lines in order |
-| regex | normalized text output must match the documented regular expression |
+| regex | normalized text output must match the documented regular expression (syntax and anchoring: DOCTEST_BLOCK_FORMATS.md `text output`) |
 | json | normalized JSON semantic comparison |
-| json_subset | normalized JSON must contain the expected object or array subset |
+| json_subset | the expected object may omit keys of the actual object; an expected array must match the leading elements of the actual array |
 | json_unordered | normalized JSON arrays or object entries may match without source-order significance where the block format permits it |
 | diagnostic | compiler diagnostic comparison with normalized paths/lines |
 
@@ -311,13 +327,13 @@ Cache entries must not store:
 
 ## Future Mutation Integration
 
-`zentinel doctest --mutate` will:
+`zentinel doctest --mutate`:
 
-1. Run normal doctests.
-2. Select mutation-aware doctest cases.
-3. Generate mutants for documented snippets or referenced source.
-4. Execute the doctest assertions against mutants.
-5. Report killed/survived doctest mutants.
+1. Runs normal doctests, reports them, and exits `1` if one fails or is invalid.
+2. Selects the `zig test` cases that passed, and validates `zig before`/`zig after` pairs.
+3. Generates mutants for the selected snippets.
+4. Executes the doctest assertions against each mutant, in its own generated workspace under the run directory, then matches a passing mutant's output against the case's expectation blocks with the ordinary matcher; a mismatch kills the mutant.
+5. Reports killed/survived doctest mutants next to the ordinary entries.
 
 The mutation-aware path must use the shared `Mutant` model and normal result semantics. It must not create a separate mutation truth system.
 

@@ -2,9 +2,9 @@
 
 # Project source set and identity.
 [project]
-# Human-readable project name.
+# Human-readable project name (default: the project root directory name).
 name = "example"
-# Project root, relative to this config file.
+# Project root, relative to the directory zentinel runs in (or --root).
 root = "."
 # Glob patterns for source files eligible for mutation.
 include = ["src/**/*.zig"]
@@ -23,7 +23,7 @@ modes = ["Debug"]
 
 # Mutation backend selection.
 [backend]
-# Primary backend (ast is the stable default).
+# Backend `list-mutants` uses by default (`run` always uses ast).
 default = "ast"
 # Additional experimental backends to opt into (e.g. zir).
 experimental = []
@@ -68,7 +68,7 @@ directory = ".zig-cache/zentinel"
 
 # Report output.
 [report]
-# Report formats to emit: text, json, jsonl, junit.
+# Report files written to output_dir: text, json, jsonl, junit.
 formats = ["text", "json"]
 # Report artifact directory.
 output_dir = "zig-out/zentinel"
@@ -83,5 +83,5 @@ provider = "disabled"
 remote_allowed = false
 # Lines of source context before/after a mutant for prompts.
 source_context_lines = 4
-# Regex patterns redacted from prompt payloads.
+# Key-name patterns; the values assigned to matching keys are redacted from prompt payloads.
 redact_patterns = ["(?i)api[_-]?key", "(?i)token"]

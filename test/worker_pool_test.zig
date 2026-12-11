@@ -254,6 +254,61 @@ test "createMutantWorkspace unwinds the partial workspace dir when setup fails m
     try expectEqual(@as(u32, 0), cleanup_failures.load(.monotonic));
 }
 
+// --- Run containers: the sweep removes only abandoned ones ------------------
+
+test "regression: the stale-workspace sweep keeps a live run's container and removes abandoned ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const parent = wp.workspaces_parent;
+
+    // A run in progress: its container is locked (another zentinel process in
+    // the same project, in practice).
+    var live = try wp.RunContainer.acquire(io, a, tmp.dir, "run_live0000000000000000");
+    if (live.lock == null) return error.SkipZigTest; // no file locks on this filesystem
+    try tmp.dir.createDirPath(io, parent ++ "/run_live0000000000000000/baseline");
+    try tmp.dir.writeFile(io, .{ .sub_path = parent ++ "/run_live0000000000000000/baseline/main.zig", .data = "x" });
+
+    // A run that ended without cleaning up (SIGKILL, a crash): the lock file is
+    // there, but no process holds it any more.
+    var stale = try wp.RunContainer.acquire(io, a, tmp.dir, "run_stale000000000000000");
+    try tmp.dir.createDirPath(io, parent ++ "/run_stale000000000000000/baseline");
+    stale.lock.?.close(io);
+    stale.lock = null;
+
+    // A container from a zentinel that predates the lock: no lock file at all.
+    try tmp.dir.createDirPath(io, parent ++ "/run_legacy00000000000000/baseline");
+    // This run's own container, and entries the sweep must never touch.
+    try tmp.dir.createDirPath(io, parent ++ "/run_current0000000000000/baseline");
+    try tmp.dir.createDirPath(io, parent ++ "/keep_me");
+    try tmp.dir.writeFile(io, .{ .sub_path = parent ++ "/run_not_a_dir", .data = "x" });
+
+    wp.sweepStaleRunContainers(io, a, tmp.dir, "run_current0000000000000");
+
+    // The live run's workspaces are intact; previously the sweep deleted every
+    // `run_*` directory but the current one, so a concurrent run lost its
+    // baseline and mutant workspaces mid-run.
+    try expect(fileExists(io, tmp.dir, parent ++ "/run_live0000000000000000/baseline/main.zig"));
+    try expect(fileExists(io, tmp.dir, parent ++ "/run_live0000000000000000.lock"));
+    // Abandoned containers are reclaimed, with their lock file.
+    try expect(!fileExists(io, tmp.dir, parent ++ "/run_stale000000000000000"));
+    try expect(!fileExists(io, tmp.dir, parent ++ "/run_stale000000000000000.lock"));
+    try expect(!fileExists(io, tmp.dir, parent ++ "/run_legacy00000000000000"));
+    // The current run's container and unrelated entries stay.
+    try expect(fileExists(io, tmp.dir, parent ++ "/run_current0000000000000/baseline"));
+    try expect(fileExists(io, tmp.dir, parent ++ "/keep_me"));
+    try expect(fileExists(io, tmp.dir, parent ++ "/run_not_a_dir"));
+
+    // Releasing removes the container and then its lock file.
+    try expect(live.release(io, tmp.dir));
+    try expect(!fileExists(io, tmp.dir, parent ++ "/run_live0000000000000000"));
+    try expect(!fileExists(io, tmp.dir, parent ++ "/run_live0000000000000000.lock"));
+}
+
 // --- Workspace siblings: `../name` resolves beside the per-mutant copy ------
 
 test "createMutantWorkspace links each configured sibling beside the copy so ../name resolves" {

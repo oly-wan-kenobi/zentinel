@@ -13,7 +13,8 @@ const pass_report_snapshot = @embedFile("fixtures/doctest/cli/pass.report.json")
 
 // A routing mock executor: returns canned output keyed on the zentinel subcommand.
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -31,7 +32,8 @@ const MockExec = struct {
 // version block is checked against the product version. The synthetic MockExec
 // (and the frozen pass.report.json golden snapshot) stay at "0.0.0".
 const RealVersionExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {
@@ -335,4 +337,22 @@ test "doctest route: a named AI subcommand wins over a later --mutate flag" {
     // No subcommand and no --mutate -> ordinary doctest run (parseArgs path).
     try expectEqual(dc.Route.parse, dc.route(&.{ "--file", "docs/X.md", "--format", "json" }));
     try expectEqual(dc.Route.parse, dc.route(&.{}));
+}
+
+test "regression: doctest --mutate rejects a repeated --file and accepts --no-color" {
+    var bad: []const u8 = "";
+    // A second --file silently replaced the first, so `--file a --file b`
+    // mutated only b and nothing said a was dropped.
+    try std.testing.expectError(error.DuplicateOption, dc.parseMutateArgs(&.{ "--mutate", "--file", "docs/a.md", "--file", "docs/b.md" }, &bad));
+    try expectEqualStrings("--file", bad);
+    // --no-color is accepted after the command by every command (CLI_SPEC
+    // "Global options"); `doctest --mutate` rejected it as unsupported.
+    const ok = try dc.parseMutateArgs(&.{ "--mutate", "--no-color", "--file", "docs/a.md", "--no-color" }, &bad);
+    try expectEqualStrings("docs/a.md", ok.file.?);
+    // Unchanged: a missing value and an option --mutate does not take.
+    try std.testing.expectError(error.MissingValue, dc.parseMutateArgs(&.{ "--mutate", "--file" }, &bad));
+    try expectEqualStrings("--file", bad);
+    try std.testing.expectError(error.UnknownOption, dc.parseMutateArgs(&.{ "--mutate", "--file", "docs/a.md", "--format", "json" }, &bad));
+    try expectEqualStrings("--format", bad);
+    try expect((try dc.parseMutateArgs(&.{"--mutate"}, &bad)).file == null);
 }

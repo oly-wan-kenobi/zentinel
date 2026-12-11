@@ -17,55 +17,102 @@ const error_path = @import("mutators/error_path.zig");
 const integer_boundary = @import("mutators/integer_boundary.zig");
 const loop_boundary = @import("mutators/loop_boundary.zig");
 const run_command = @import("run_command.zig");
+const astgen_filter = @import("astgen_filter.zig");
+const report = @import("report.zig");
+const report_text = @import("report_text.zig");
 
 /// One eligible source file and its bytes (shared with the run command).
 pub const FileSource = run_command.FileSource;
 
 pub const Format = enum { text, json };
 
+/// Candidate backend selected with `--backend`. `ast` is the stable default;
+/// `zir` is experimental and opt-in (docs/ZIR_BACKEND.md).
+pub const Backend = enum { ast, zir };
+
 pub const Options = struct {
     operator_filter: ?[]const u8 = null,
     format: Format = .text,
+    /// Explicit `--backend`; null selects the configured `backend.default`.
+    backend: ?Backend = null,
+    /// `--config <path>` / `--root <path>` written after `list-mutants`
+    /// (docs/CLI_SPEC.md); the adapter folds them into the leading globals.
+    local_config: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
-pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, InvalidFormat, DuplicateOption };
+pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidFormat, InvalidBackend, DuplicateOption };
 pub const GenerateError = error{ BackendParseError, InvalidCandidate } || std.mem.Allocator.Error;
 
-/// Pure parser for the documented `list-mutants` options.
+/// The argument a parse error is about (shared with `run`).
+pub const ParseProblem = run_command.ParseProblem;
+
+/// Pure parser for the documented `list-mutants` options. Every value-taking
+/// option may appear at most once: a repeat is `DuplicateOption`, never a silent
+/// last-one-wins.
 pub fn parseArgs(args: []const []const u8) ParseError!Options {
+    var problem: ParseProblem = .{};
+    return parseArgsReporting(args, &problem);
+}
+
+/// Advance `i` to the value of the option at `args[i]` and return it, or report
+/// the option's value as missing. An option-looking argument is not a value
+/// (`run_command.looksLikeOption`).
+fn optionValue(args: []const []const u8, i: *usize, problem: *ParseProblem) error{MissingValue}![]const u8 {
+    const opt = args[i.*];
+    i.* += 1;
+    if (i.* >= args.len or run_command.looksLikeOption(args[i.*])) {
+        problem.missing_value_for = opt;
+        return error.MissingValue;
+    }
+    return args[i.*];
+}
+
+/// `parseArgs`, recording in `problem` the argument an error is about so the
+/// adapter can name it.
+pub fn parseArgsReporting(args: []const []const u8, problem: *ParseProblem) ParseError!Options {
     var opts: Options = .{};
-    var seen_operator = false;
     var seen_format = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--operator")) {
-            if (seen_operator) return error.DuplicateOption;
-            seen_operator = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
+            if (opts.operator_filter != null) return error.DuplicateOption;
+            const value = try optionValue(args, &i, problem);
             // Reject an unknown operator up front so a mistyped name is a usage
-            // error, not a silent 0-mutant preview with exit 0.
-            if (!config.isKnownOperator(args[i])) return error.UnknownOperator;
-            opts.operator_filter = args[i];
+            // error, not a silent 0-mutant preview with exit 0. A preview operator
+            // has no collector and could only ever list 0 mutants.
+            if (!config.isKnownOperator(value)) return error.UnknownOperator;
+            if (!config.isStableOperator(value)) return error.PreviewOperator;
+            opts.operator_filter = value;
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (seen_format) return error.DuplicateOption;
             seen_format = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "text")) {
+            const value = try optionValue(args, &i, problem);
+            if (std.mem.eql(u8, value, "text")) {
                 opts.format = .text;
-            } else if (std.mem.eql(u8, args[i], "json")) {
+            } else if (std.mem.eql(u8, value, "json")) {
                 opts.format = .json;
             } else {
                 return error.InvalidFormat;
             }
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            if (opts.backend != null) return error.DuplicateOption;
+            const value = try optionValue(args, &i, problem);
+            opts.backend = std.meta.stringToEnum(Backend, value) orelse return error.InvalidBackend;
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            if (opts.local_config != null) return error.DuplicateOption;
+            opts.local_config = try optionValue(args, &i, problem);
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            if (opts.local_root != null) return error.DuplicateOption;
+            opts.local_root = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             // Accepted for CLI uniformity (root.zig, doctest, and run accept it
             // too); a pure no-op here because list-mutants renderers never emit
             // ANSI color. Rejecting it would make `--no-color` inconsistent
             // across subcommands.
         } else {
+            problem.unknown_option = arg;
             return error.UnknownOption;
         }
     }
@@ -117,21 +164,29 @@ pub fn generate(
         }
         try kept.append(arena, c);
     }
-    return mutant.sortAndDedupe(arena, kept.items);
+    // Same final step as the run command's generator, so the listing previews
+    // exactly the mutants a run executes: candidates whose mutated file cannot
+    // pass AstGen are dropped.
+    const compilable = try astgen_filter.dropUncompilable(arena, kept.items, files);
+    return mutant.sortAndDedupe(arena, compilable);
 }
 
-/// Compact, deterministic text listing: one line per candidate plus a count.
+/// Compact, deterministic text listing: exactly one line per candidate plus a
+/// count line. A multi-line `original` (an `errdefer { ... }` block) is shown
+/// with its line breaks escaped, like every control character and invalid
+/// UTF-8 (`report_text.escaped`); the JSON listing carries the exact text.
 pub fn renderText(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
+    const escaped = report_text.escaped;
     var out: std.ArrayList(u8) = .empty;
     for (candidates) |m| {
-        try out.print(arena, "{s} {s} {s}:{d}:{d} {s} -> {s}\n", .{
+        try out.print(arena, "{s} {s} {f}:{d}:{d} {f} -> {f}\n", .{
             m.id,
             m.operator,
-            m.file,
+            escaped(m.file),
             m.span.line_start,
             m.span.column_start,
-            m.original,
-            m.replacement,
+            escaped(m.original),
+            escaped(m.replacement),
         });
     }
     try out.print(arena, "{d} mutants\n", .{candidates.len});
@@ -145,7 +200,9 @@ const Listing = struct {
     mutants: []const mutant.Mutant,
 };
 
-/// Deterministic, pretty-printed JSON listing of the candidate set.
+/// Deterministic, pretty-printed JSON listing of the candidate set. Every
+/// string is valid UTF-8, like the report's (docs/REPORT_FORMAT.md, Text
+/// Encoding): a file name or source text that is not is written with U+FFFD.
 pub fn renderJson(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, Listing{ .total = candidates.len, .mutants = candidates }, .{ .whitespace = .indent_2 });
+    return report.jsonAlloc(arena, Listing{ .total = candidates.len, .mutants = candidates }, .{ .whitespace = .indent_2 });
 }

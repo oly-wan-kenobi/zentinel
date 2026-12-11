@@ -221,6 +221,54 @@ test "the run.id pattern still rejects ids that are not run ids" {
     }
 }
 
+test "regression: a report holding non-UTF-8 file names, source text and commands validates" {
+    // A Latin-1 file name, a source comment with raw bytes in the diff, and a
+    // configured command carrying one: each used to be serialized as an array
+    // of numbers where the schema requires a string.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try readJson(a, "schemas/report.v1.schema.json");
+
+    const cmd = report.CommandResult{
+        .command = .{ .original = "zig test src/caf\xe9.zig", .argv = &.{ "zig", "test", "src/caf\xe9.zig" }, .cwd = "<project>" },
+        .phase = .mutant,
+        .status = .failed,
+        .exit_code = 1,
+        .timed_out = false,
+        .failure_kind = .test_failure,
+        .duration_ms = 0,
+        .evidence = .{ .stderr_excerpt = "expected \xff", .failure_summary = "tests failed" },
+        .skip_reason = null,
+    };
+    const cmds = [_]report.CommandResult{cmd};
+    var m = sample_mutant;
+    m.file = "src/caf\xe9 & <x>.zig";
+    m.original = "\"\xff\xfe\"";
+    m.diff = &.{ "- x < y; // caf\xe9 \xff", "+ x <= y; // caf\xe9 \xff" };
+    m.result.status = .killed;
+    m.result.commands = &cmds;
+    m.test_selection.commands = &.{"zig test src/caf\xe9.zig"};
+    const ms = [_]report.Mutant{m};
+    var r = completedReport(&ms);
+    r.baseline.commands = &.{.{
+        .command = .{ .original = "zig test src/caf\xe9.zig", .argv = &.{ "zig", "test", "src/caf\xe9.zig" }, .cwd = "<project>" },
+        .phase = .baseline,
+        .status = .passed,
+        .exit_code = 0,
+        .timed_out = false,
+        .failure_kind = .none,
+        .duration_ms = 0,
+        .evidence = empty_evidence,
+        .skip_reason = null,
+    }};
+
+    const instance = try renderAndParse(a, r);
+    try expect(json_schema.validate(schema, instance, schema));
+    const entry = instance.object.get("mutants").?.array.items[0].object;
+    try std.testing.expectEqualStrings("src/caf\u{FFFD} & <x>.zig", entry.get("file").?.string);
+}
+
 test "embedded minimal snapshot validates against report.v1 schema" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

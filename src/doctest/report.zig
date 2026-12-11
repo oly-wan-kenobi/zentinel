@@ -10,6 +10,7 @@ const std = @import("std");
 const case_mod = @import("case.zig");
 const runner = @import("runner.zig");
 const matcher = @import("matcher.zig");
+const core_report = @import("../report.zig");
 
 pub const schema_version = "zentinel.doctest.report.v1";
 
@@ -124,8 +125,33 @@ pub const Report = struct {
 
 // --- Serialization ---------------------------------------------------------
 
+/// Make captured bytes safe to store in a report string field: valid UTF-8 is
+/// returned unchanged, and every byte that is not part of a well-formed
+/// sequence is replaced with U+FFFD. Process output and documentation content
+/// are arbitrary bytes, and the JSON serializer writes a non-UTF-8 `[]const u8`
+/// as an array of integers -- which violates the schema's `"type": "string"`.
+pub fn sanitizeUtf8(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
+        if (len != 0 and i + len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + len])) {
+            try out.appendSlice(arena, bytes[i .. i + len]);
+            i += len;
+        } else {
+            try out.appendSlice(arena, "\u{FFFD}");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Every string is written as UTF-8, like the mutation report
+/// (`report.jsonAlloc`): a file name, diagnostic or command holding other bytes
+/// would otherwise become an array of integers.
 pub fn toJson(arena: std.mem.Allocator, report: Report) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
+    return core_report.jsonAlloc(arena, report, .{ .whitespace = .indent_2 });
 }
 
 // --- Summary + ordering ----------------------------------------------------

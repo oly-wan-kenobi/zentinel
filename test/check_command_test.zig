@@ -289,3 +289,39 @@ test "--quiet is an unowned global option rejected with ZNTL_CLI_INVALID_OPTION"
     // The detail names the exact offending option, not a generic message.
     try std.testing.expectEqualStrings("--quiet", out.detail);
 }
+
+// --- Every check diagnostic names the config path, line and key ---------------
+
+test "regression: check names the config line and key of an escaping pattern, a bad command and a missing sibling" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { source: []const u8, code: []const u8, message: []const u8 };
+    for ([_]Case{
+        .{
+            .source = "[project]\nname = \"demo\"\ninclude = [\"../outside/**/*.zig\"]\n\n[test]\ncommands = [\"zig build test\"]\n",
+            .code = "ZNTL_CONFIG_INVALID_VALUE",
+            .message = "ci/zentinel.toml:3: include path escapes the project root: ../outside/**/*.zig [project.include]",
+        },
+        .{
+            .source = "[project]\nname = \"demo\"\n\nexclude = [\"/abs\"]\n",
+            .code = "ZNTL_CONFIG_INVALID_VALUE",
+            .message = "ci/zentinel.toml:4: exclude path escapes the project root: /abs [project.exclude]",
+        },
+        .{
+            .source = "[project]\nname = \"demo\"\n\n[test]\ncommands = [\"zig build test | tee log\"]\n",
+            .code = "ZNTL_CONFIG_INVALID_COMMAND",
+            .message = "ci/zentinel.toml:5: invalid test command syntax (metacharacter): zig build test | tee log [test.commands]",
+        },
+    }) |case| {
+        const r = try check.run(a, .{ .config_source = case.source, .config_path = "ci/zentinel.toml", .zig = ok_zig });
+        try expectEqual(@as(u8, 2), r.exit_code);
+        try expectEqualStrings(case.code, r.code);
+        try expectEqualStrings(case.message, r.message);
+    }
+
+    var mock = ProbeMock{ .present = &.{"../core"} };
+    const r = try check.run(a, .{ .config_source = siblings_cfg, .config_path = "ci/zentinel.toml", .zig = ok_zig, .sibling_probe = mock.probe() });
+    try expectEqualStrings("ZNTL_CONFIG_INVALID_VALUE", r.code);
+    try expectEqualStrings("ci/zentinel.toml:3: workspace sibling not found beside the project root: ../contracts [project.workspace_siblings]", r.message);
+}

@@ -1,7 +1,7 @@
 // Layer: deterministic_core
 //
 // Integer literal boundary AST mutator (docs/MUTATOR_SPEC.md, Phase 2):
-//   `integer_literal_boundary`: an integer literal used in a branch/length-check
+//   `integer_literal_boundary`: an integer literal that is an operand of a
 //   comparison gets paired `+1` and `-1` boundary replacements.
 // Allowlist by context: only literals that are direct operands of a comparison
 // (`==`, `!=`, `<`, `<=`, `>`, `>=`) are mutated, so protected literals in
@@ -25,6 +25,28 @@ const risks = [_][]const u8{
     "boundary values untested",
     "literal is not semantically a boundary",
 };
+
+/// The equivalent risk of the one `+1`/`-1` literal mutant of an ordered
+/// comparison that, for integer operands, is the comparison_boundary swap of
+/// the same comparison: `j < 10 -> j < 11` is `j < 10 -> j <= 10`. The AST
+/// backend cannot tell an integer operand from a float, so both mutants stay
+/// (docs/MUTATOR_SPEC.md "Operator Overlap and Precedence").
+pub const same_as_comparison_swap = "same as the comparison_boundary swap of this comparison for integer operands";
+
+const duplicate_risks = risks ++ [_][]const u8{same_as_comparison_swap};
+
+const Delta = enum { plus, minus };
+
+/// Which boundary of a literal operand of comparison `tag` repeats the
+/// comparison_boundary swap for integer operands: `+1` for `x < N`, `x >= N`,
+/// `N <= x` and `N > x`; `-1` for the other four. Null for `==` and `!=`.
+fn duplicateDelta(tag: std.zig.Ast.Node.Tag, literal_is_rhs: bool) ?Delta {
+    return switch (tag) {
+        .less_than, .greater_or_equal => if (literal_is_rhs) .plus else .minus,
+        .less_or_equal, .greater_than => if (literal_is_rhs) .minus else .plus,
+        else => null,
+    };
+}
 
 fn isComparison(tag: std.zig.Ast.Node.Tag) bool {
     return switch (tag) {
@@ -52,8 +74,8 @@ pub fn collect(
         if (!isComparison(tag)) continue;
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
         const operands = tree.nodeData(node).node_and_node;
-        try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[0], li);
-        try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[1], li);
+        try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[0], duplicateDelta(tag, false), li);
+        try emitForOperand(collector, parsed, file, test_ranges, node_tags, operands[1], duplicateDelta(tag, true), li);
     }
 }
 
@@ -64,6 +86,7 @@ fn emitForOperand(
     test_ranges: []const ast_backend.ByteRange,
     node_tags: []const std.zig.Ast.Node.Tag,
     operand: std.zig.Ast.Node.Index,
+    duplicate: ?Delta,
     li: source_map.LineIndex,
 ) std.mem.Allocator.Error!void {
     const idx = @backingInt(operand);
@@ -98,10 +121,10 @@ fn emitForOperand(
     // boundary is dropped here: a negative replacement is outside the non-negative
     // decimal-literal model and the -1 site is only reachable for signed operands.)
     if (std.math.add(u128, value, 1)) |plus| {
-        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{plus}));
+        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{plus}), duplicate == .plus);
     } else |_| {}
     if (std.math.sub(u128, value, 1)) |minus| {
-        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{minus}));
+        try emit(collector, file, span, text, try collector.allocator.print("{d}", .{minus}), duplicate == .minus);
     } else |_| {}
 }
 
@@ -111,6 +134,7 @@ fn emit(
     span: mutant.Span,
     original: []const u8,
     replacement: []const u8,
+    same_as_swap: bool,
 ) std.mem.Allocator.Error!void {
     try collector.add(.{
         .id = "",
@@ -124,6 +148,6 @@ fn emit(
         .original = original,
         .replacement = replacement,
         .expected_compile = .may_fail,
-        .equivalent_risks = &risks,
+        .equivalent_risks = if (same_as_swap) &duplicate_risks else &risks,
     });
 }

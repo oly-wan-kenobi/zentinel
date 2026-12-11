@@ -80,6 +80,22 @@ test "reports parse diagnostics with file and location on invalid Zig (F-007)" {
     try expect(diags[0].byte_offset <= invalid_src.len);
 }
 
+// `Ast.errorOffset` is an offset WITHIN the error's token, not into the file.
+// Treating it as a file offset put every parse diagnostic at 1:1, which the
+// `>= 1` assertions above could not notice.
+test "regression: a parse diagnostic points at the offending token, not at 1:1" {
+    const src = "pub fn f() void {\n    const x = ;\n}\n";
+    var parsed = try ast_backend.parse(std.testing.allocator, "bad.zig", src);
+    defer parsed.deinit();
+    const diags = parsed.diagnostics();
+    try expectEqual(@as(usize, 1), diags.len);
+    try expectEqualStrings("expected_expr", diags[0].message);
+    // The `;` where an expression was expected: line 2, column 15.
+    try expectEqual(@as(u32, 2), diags[0].line);
+    try expectEqual(@as(u32, 15), diags[0].column);
+    try expectEqual(@as(u32, @intCast(std.mem.findScalar(u8, src, ';').?)), diags[0].byte_offset);
+}
+
 test "traversal order is deterministic for the same source" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -94,4 +110,192 @@ test "traversal order is deterministic for the same source" {
     const sig2 = try second.traversalSignature(a);
     try expectEqualStrings(sig1, sig2);
     try expect(sig1.len > 0);
+}
+
+fn nestedSource(a: std.mem.Allocator, open: []const u8, close: []const u8, depth: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "pub fn f(a: i32, b: i32) i32 {\n    return ");
+    for (0..depth) |_| try out.appendSlice(a, open);
+    try out.appendSlice(a, "a + b");
+    for (0..depth) |_| try out.appendSlice(a, close);
+    try out.appendSlice(a, ";\n}\n");
+    return out.toOwnedSlice(a);
+}
+
+// `std.zig.Ast.parse` recurses once per nesting level, so a file with a few
+// thousand nested parentheses overflowed the stack and `run` / `list-mutants`
+// died with a segmentation fault instead of a diagnostic. Before the guard this
+// test crashes the test runner.
+test "regression: absurdly deep nesting is a parse diagnostic, not a stack overflow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const deep = try nestedSource(a, "(", ")", 100_000);
+    var parsed = try ast_backend.parse(a, "src/deep.zig", deep);
+    defer parsed.deinit();
+    try expect(!parsed.ok());
+    const diags = parsed.diagnostics();
+    try expectEqual(@as(usize, 1), diags.len);
+    try expectEqualStrings("nesting_too_deep", diags[0].message);
+    try expectEqualStrings("src/deep.zig", diags[0].file);
+    // The first bracket past the limit: line 2, after `    return ` and
+    // `max_nesting_depth` opening parentheses (the function body's `{` is level 1).
+    try expectEqual(@as(u32, 2), diags[0].line);
+    try expectEqual(@as(u32, 12 + ast_backend.max_nesting_depth - 1), diags[0].column);
+
+    // Square brackets and braces nest the same way.
+    for ([_][2][]const u8{ .{ "[", "]" }, .{ "{", "}" } }) |pair| {
+        var p = try ast_backend.parse(a, "src/deep.zig", try nestedSource(a, pair[0], pair[1], 50_000));
+        defer p.deinit();
+        try expect(!p.ok());
+        try expectEqualStrings("nesting_too_deep", p.diagnostics()[0].message);
+    }
+}
+
+test "nesting up to the limit parses normally, and brackets in strings and comments do not count" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The function body's `{` is one level; the rest of the budget is parentheses.
+    const at_limit = try nestedSource(a, "(", ")", ast_backend.max_nesting_depth - 1);
+    var parsed = try ast_backend.parse(a, "src/ok.zig", at_limit);
+    defer parsed.deinit();
+    try expect(parsed.ok());
+
+    const over = try nestedSource(a, "(", ")", ast_backend.max_nesting_depth);
+    var rejected = try ast_backend.parse(a, "src/over.zig", over);
+    defer rejected.deinit();
+    try expect(!rejected.ok());
+
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "// ");
+    for (0..1000) |_| try text.append(a, '(');
+    try text.appendSlice(a, "\npub const s = \"");
+    for (0..1000) |_| try text.append(a, '{');
+    try text.appendSlice(a, "\";\n");
+    var quoted = try ast_backend.parse(a, "src/text.zig", text.items);
+    defer quoted.deinit();
+    try expect(quoted.ok());
+}
+
+/// `return <head> <op> <head> <op> ... <head>;` with `n` operands inside a
+/// function, plus an `orelse` fallback so `all_stable` has a candidate for the
+/// AstGen filter to lower.
+fn chainSource(a: std.mem.Allocator, op: []const u8, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "pub fn f(y: ?u8, z: u8, a: u32) u32 {\n    const q = y orelse z;\n    _ = q;\n    return a");
+    for (1..n) |_| {
+        try out.appendSlice(a, op);
+        try out.append(a, 'a');
+    }
+    try out.appendSlice(a, ";\n}\n");
+    return out.toOwnedSlice(a);
+}
+
+fn elseIfSource(a: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "pub fn f(x: u32) u32 {\n    return ");
+    for (0..n) |i| try out.print(a, "if (x == {d}) {d} else ", .{ i, i });
+    try out.appendSlice(a, "0;\n}\n");
+    return out.toOwnedSlice(a);
+}
+
+// The parser, AstRlAnnotate and AstGen recurse once per level of an operator
+// chain, so `return a + a + ... + a` with a few thousand terms (which
+// `zig ast-check` accepts) overflowed the stack: `list-mutants` and `run` died
+// with a segmentation fault, and a Debug build already did at 1,500 terms (in
+// the parser on a 5,000-branch `else if`). Before the fix this test crashes the
+// test runner.
+test "regression: a long operator chain or else-if chain is parsed and lowered, not a segfault" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const chain = try chainSource(a, " + ", 8_000);
+    var parsed = try ast_backend.parse(a, "src/chain.zig", chain);
+    defer parsed.deinit();
+    try expect(parsed.ok());
+    // AstGen over the same file (the filter's check) runs on the large stack.
+    try expect(try zentinel.astgen_filter.sourcePasses(a, chain));
+
+    const elif = try elseIfSource(a, 6_000);
+    var parsed_elif = try ast_backend.parse(a, "src/elif.zig", elif);
+    defer parsed_elif.deinit();
+    try expect(parsed_elif.ok());
+    try expect(try zentinel.astgen_filter.sourcePasses(a, elif));
+
+    // The whole generator, filter included, over every stable operator.
+    var diag: zentinel.config.Diagnostic = .{};
+    const cfg = try zentinel.config.load(a,
+        \\[project]
+        \\name = "deep"
+        \\[mutators]
+        \\enabled = ["all_stable"]
+        \\[test]
+        \\commands = ["zig build test"]
+        \\
+    , &diag);
+    const files = [_]zentinel.list_mutants_command.FileSource{
+        .{ .path = "src/chain.zig", .source = chain },
+        .{ .path = "src/elif.zig", .source = elif },
+    };
+    const listed = try zentinel.list_mutants_command.generate(a, cfg, &files, null);
+    try expect(listed.len > 8_000);
+}
+
+test "a chain deeper than the expression limit is refused with a located diagnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ " + ", " and ", " orelse " }) |op| {
+        const deep = try chainSource(a, op, ast_backend.max_expression_depth + 10);
+        var parsed = try ast_backend.parse(a, "src/deep.zig", deep);
+        defer parsed.deinit();
+        try expect(!parsed.ok());
+        const diags = parsed.diagnostics();
+        try expectEqual(@as(usize, 1), diags.len);
+        try expectEqualStrings("expression_too_deep", diags[0].message);
+        // The statement holding the chain: `    return a + ...` on line 4.
+        try expectEqual(@as(u32, 4), diags[0].line);
+        try expectEqual(@as(u32, 5), diags[0].column);
+    }
+
+    // Prefix operators nest the same way.
+    var bangs: std.ArrayList(u8) = .empty;
+    try bangs.appendSlice(a, "pub fn f(b: bool) bool {\n    return ");
+    for (0..ast_backend.max_expression_depth + 10) |_| try bangs.append(a, '!');
+    try bangs.appendSlice(a, "b;\n}\n");
+    var parsed = try ast_backend.parse(a, "src/bang.zig", bangs.items);
+    defer parsed.deinit();
+    try expectEqualStrings("expression_too_deep", parsed.diagnostics()[0].message);
+}
+
+test "the expression bound counts nesting, not length: a huge table and many statements parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 200,000 table elements and 50,000 statements: siblings, not nesting.
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "pub const table = [_]u32{\n");
+    for (0..200_000) |i| try src.print(a, "    {d} | 1,\n", .{i});
+    try src.appendSlice(a, "};\npub fn f(x: u32) u32 {\n    var y = x;\n");
+    for (0..50_000) |_| try src.appendSlice(a, "    y = y + 1;\n");
+    try src.appendSlice(a, "    return y;\n}\n");
+    const bound = ast_backend.depthBound(try a.dupeSentinel(u8, src.items, 0));
+    try expect(bound < 16);
+    var parsed = try ast_backend.parse(a, "src/table.zig", src.items);
+    defer parsed.deinit();
+    try expect(parsed.ok());
+
+    // A capture's comma does not end the element: nested `for` loops with
+    // two captures each still count one level per loop.
+    var loops: std.ArrayList(u8) = .empty;
+    try loops.appendSlice(a, "pub fn f(s: []const u8) void {\n    ");
+    for (0..1000) |_| try loops.appendSlice(a, "for (s, 0..) |c, i| ");
+    try loops.appendSlice(a, "{ _ = c; _ = i; }\n}\n");
+    try expect(ast_backend.depthBound(try a.dupeSentinel(u8, loops.items, 0)) >= 1000);
 }
