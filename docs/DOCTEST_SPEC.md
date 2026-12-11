@@ -568,7 +568,7 @@ A mutation-aware entry is an entry with `case.kind = "mutation"` and a `dm_...` 
 | `command` | Structured command evidence or `null` when the mutant was skipped before command execution. |
 | `exit_code` | Integer process exit code or `null` for timeout/skipped/no process. |
 | `timed_out` | Boolean timeout evidence. |
-| `failure_kind` | Runner outcome class copied from deterministic command evidence: `none`, `compile_error`, `test_failure`, `compiler_crash`, `timeout`, `skipped`, or `invalid` (the snippet could not be turned into mutants; no command ran). Survivor assistance reads this field instead of inferring the outcome class from prose. |
+| `failure_kind` | Runner outcome class copied from deterministic command evidence: `none`, `compile_error`, `test_failure`, `compiler_crash`, `timeout`, `skipped`, or `invalid` (the snippet could not be turned into mutants, or the mutated snippet could not be run; no command ran). Survivor assistance reads this field instead of inferring the outcome class from prose. |
 | `stdout_excerpt`, `stderr_excerpt`, `failure_summary` | Bounded normalized excerpts. |
 | `skip_reason` | Stable skip reason string for skipped mutation entries; otherwise `null`. |
 
@@ -586,6 +586,7 @@ How a mutant is judged:
 
 - the unmutated snippet is run first under the same runner; if its test fails or its output no longer satisfies every expectation block, the case yields one `skipped` entry (`normal_doctest_did_not_pass`)
 - a mutant whose `zig test` fails is `killed` (or `compile_error`, `timeout`, ... from the command evidence)
+- a mutant whose snippet could not be run at all (its workspace could not be created, `zig` could not be started) is `invalid`, never `killed`: `failure_kind` is `invalid`, `exit_code` is `null`, and `failure_summary` reads `ZNTL_DOCTEST_WORKSPACE_FAILED: the mutated snippet could not be run: <error>`
 - a mutant whose `zig test` passes is matched against every expectation block of the case (`text output`, `json expected`, `diagnostic expected`), with the same streams, normalization and match modes an ordinary run uses. If one does not match, the mutant is `killed`: `failure_kind` is `test_failure` and `failure_summary` reads `ZNTL_DOCTEST_SNAPSHOT_MISMATCH: output does not match the expectation block at <block ref>`. Only a mutant that passes its test and matches every expectation is `survived`.
 
 ### Mutation examples
@@ -612,7 +613,7 @@ Invalid doctests include:
 - expectation blocks without a producer, and expectation blocks whose `case:` label matches no producer
 - an expectation block after a producer that takes none (`zig`, `toml config`, a mutation example)
 - mutation `before` without matching `after`, and `after` without `before`
-- a case whose workspace could not be created (`ZNTL_DOCTEST_WORKSPACE_FAILED`)
+- a case whose workspace could not be created, or whose command could not be started in it (`ZNTL_DOCTEST_WORKSPACE_FAILED`, the message names the program and the error): nothing ran, so the case is never `failed` or `compile_error`
 - nondeterministic examples without explicit normalization
 
 Invalid doctests fail the doctest command: each one is a `status = "invalid"` entry in `cases`, counted in `summary.invalid`, and the command exits `1`. None of them is dropped or skipped silently.

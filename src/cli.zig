@@ -2284,19 +2284,25 @@ const DoctestCtx = struct {
     self_exe: []const u8,
 };
 
-const doctest_crashed: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
+/// A doctest command that could not be started: its workspace could not be
+/// entered, or the program could not be spawned. Nothing ran, so the runner
+/// reports the case (or the documentation mutant) as `invalid` rather than
+/// treating a crash it never saw as evidence.
+fn doctestNotRun(err_name: []const u8, duration_ms: u64) zentinel.runner.RawOutcome {
+    return .{ .exit_code = null, .timed_out = false, .crashed = false, .spawn_error = err_name, .duration_ms = duration_ms, .stdout = "", .stderr = "" };
+}
 
 /// Execute one doctest command (`zig ...`, or `zentinel ...` already validated
 /// by the runner) via direct argv, no shell, inside the case's generated
 /// workspace. The deterministic runner owns the verdict.
 fn doctestExecFn(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) zentinel.runner.RawOutcome {
     const rt: *DoctestCtx = @ptrCast(@alignCast(ctx));
-    if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, inv.cwd)) return doctest_crashed;
-    var cwd_dir = rt.root_dir.openDir(rt.io, inv.cwd, .{}) catch return doctest_crashed;
+    if (zentinel.config.pathEscapesRoot(rt.io, rt.root_dir, inv.cwd)) return doctestNotRun("WorkspaceEscapesRoot", 0);
+    var cwd_dir = rt.root_dir.openDir(rt.io, inv.cwd, .{}) catch |err| return doctestNotRun(@errorName(err), 0);
     defer cwd_dir.close(rt.io);
     var argv = inv.argv;
     if (argv.len > 0 and std.mem.eql(u8, argv[0], "zentinel")) {
-        const own = rt.gpa.dupe([]const u8, argv) catch return doctest_crashed;
+        const own = rt.gpa.dupe([]const u8, argv) catch |err| return doctestNotRun(@errorName(err), 0);
         own[0] = rt.self_exe;
         argv = own;
     }
@@ -2308,9 +2314,7 @@ fn doctestExecFn(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) zenti
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
         .environ_map = rt.env,
-    }) catch {
-        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = elapsedMs(rt.io, start_ms), .stdout = "", .stderr = "" };
-    };
+    }) catch |err| return doctestNotRun(@errorName(err), elapsedMs(rt.io, start_ms));
     return rawOutcome(result, elapsedMs(rt.io, start_ms));
 }
 
@@ -2997,12 +3001,11 @@ fn doctestMutateCommandFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.
 /// modified and nothing is left behind.
 fn doctestMutateRunFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.runner.RawOutcome {
     const rt: *DoctestMutateCtx = @ptrCast(@alignCast(ctx));
-    const crash: zentinel.runner.RawOutcome = .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = "", .stderr = "" };
-    const plan = zentinel.doctest.workspace.zigPlan(rt.gpa, rt.run_id, "mutant", mutated_source, rt.zig_version) catch return crash;
+    const plan = zentinel.doctest.workspace.zigPlan(rt.gpa, rt.run_id, "mutant", mutated_source, rt.zig_version) catch |err| return doctestNotRun(@errorName(err), 0);
     var wctx = DoctestWsCtx{ .gpa = rt.gpa, .io = rt.io, .root_dir = rt.root_dir };
-    doctestWsFn(&wctx, plan) catch return crash;
+    doctestWsFn(&wctx, plan) catch |err| return doctestNotRun(@errorName(err), 0);
     defer doctestDeleteGenerated(rt.io, rt.root_dir, plan.dir);
-    var cwd_dir = rt.root_dir.openDir(rt.io, plan.dir, .{}) catch return crash;
+    var cwd_dir = rt.root_dir.openDir(rt.io, plan.dir, .{}) catch |err| return doctestNotRun(@errorName(err), 0);
     defer cwd_dir.close(rt.io);
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
     const result = exec.run(rt.gpa, rt.io, .{
@@ -3012,7 +3015,7 @@ fn doctestMutateRunFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.runn
         .stderr_limit = run_output_limit,
         .timeout = rt.timeout,
         .environ_map = rt.env,
-    }) catch return crash;
+    }) catch |err| return doctestNotRun(@errorName(err), elapsedMs(rt.io, start_ms));
     return rawOutcome(result, elapsedMs(rt.io, start_ms));
 }
 

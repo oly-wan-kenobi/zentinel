@@ -17,6 +17,7 @@ const workspace = @import("workspace.zig");
 const proc = @import("../runner.zig");
 const command = @import("../command.zig");
 const config = @import("../config.zig");
+const error_codes = @import("../error_codes.zig");
 
 /// Public doctest-policy diagnostic for a CLI doctest command that is not an
 /// allowed `zentinel` shell-free invocation (docs/ERROR_CODES.md). The parser's
@@ -29,7 +30,7 @@ pub const command_rejected_code = "ZNTL_DOCTEST_COMMAND_REJECTED";
 /// the content-addressed workspace path). The failure isolates to the one case as
 /// `.invalid` rather than aborting the whole run -- symmetric with the mutation
 /// path, which folds a workspace `create_failed` into an `invalid` mutant.
-pub const workspace_failed_code = "ZNTL_DOCTEST_WORKSPACE_FAILED";
+pub const workspace_failed_code = error_codes.doctest_workspace_failed;
 
 /// Ordinary doctest statuses (docs/DOCTEST_SPEC.md). `expected_compile_error` is
 /// a pass status for `zig compile_fail` only.
@@ -161,6 +162,17 @@ fn workspaceFailed(ctx: Context, c: case.Case) RunError!CaseResult {
     return base(c, .invalid, null, null, null, false, "", "", null, diags);
 }
 
+/// The case's command could not be started in its workspace (the program is
+/// missing, no processes are left), so nothing ran and the documentation was
+/// not checked. Like a workspace that cannot be created, the case is
+/// `invalid`: never `failed` or `compile_error`, which would blame the example.
+fn couldNotRun(ctx: Context, c: case.Case, argv: []const []const u8, err_name: []const u8) RunError!CaseResult {
+    const program = if (argv.len > 0) argv[0] else "";
+    const message = try ctx.arena.print("could not run `{s}` in the doctest workspace: {s}", .{ program, err_name });
+    const diags = try ctx.arena.dupe(Diagnostic, &.{.{ .code = workspace_failed_code, .message = message }});
+    return base(c, .invalid, null, null, null, false, "", "", null, diags);
+}
+
 fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
     // A CLI doctest is a single command line; fenced block content carries a
     // trailing newline that is not an argv delimiter, so trim it first.
@@ -201,6 +213,7 @@ fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
     };
     const raw = ctx.executor.run(.{ .argv = argv, .cwd = plan.dir });
     ctx.provider.release(plan);
+    if (raw.spawn_error) |err_name| return couldNotRun(ctx, c, argv, err_name);
 
     var r = base(
         c,
@@ -279,6 +292,7 @@ fn runZig(ctx: Context, c: case.Case, content: []const u8, mode: ZigMode) RunErr
     });
     const raw = ctx.executor.run(.{ .argv = argv, .cwd = plan.dir });
     ctx.provider.release(plan);
+    if (raw.spawn_error) |err_name| return couldNotRun(ctx, c, argv, err_name);
 
     var r = base(
         c,

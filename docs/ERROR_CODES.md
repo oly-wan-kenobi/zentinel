@@ -80,7 +80,7 @@ INTERNAL
 | `ZNTL_DOCTEST_UNSUPPORTED_TAG` | Doctest | Executable doctest fence uses an unsupported tag. |
 | `ZNTL_DOCTEST_COMMAND_REJECTED` | Doctest | CLI doctest command is not allowed by doctest policy, or `zentinel doctest` was started from inside a doctest. |
 | `ZNTL_DOCTEST_SNAPSHOT_MISMATCH` | Doctest | Actual doctest output did not match expected output, or a documented mutation example is not produced by a stable mutator. |
-| `ZNTL_DOCTEST_WORKSPACE_FAILED` | Doctest | Doctest workspace could not be created or prepared. |
+| `ZNTL_DOCTEST_WORKSPACE_FAILED` | Doctest | Doctest workspace could not be created or prepared, or the command of a case or of a documentation mutant could not be started in it; the case or mutant is `invalid`. |
 | `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM` | Doctest | Not an error: the case's producer block declares `skip:<os>` for the platform the run is on, so the case is `skipped` and its command is never started. The message names the token. |
 | `ZNTL_INTERNAL_INVARIANT` | Internal | zentinel violated an internal invariant. Also the code of the single stderr line printed for an error no command handled (`unhandled error: <name>`, `out of memory`); the process exits `4`. |
 

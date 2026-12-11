@@ -563,3 +563,94 @@ test "regression: std.debug.assert, return error and an expectation block are be
     const m = (try mutationCases(a, out.report.cases))[0];
     try expectEqualStrings("no_behavioral_assertion", m.mutation.runner_evidence.skip_reason.?);
 }
+
+fn notStarted(err_name: []const u8) proc.RawOutcome {
+    return .{ .exit_code = null, .timed_out = false, .crashed = false, .spawn_error = err_name, .duration_ms = 0, .stdout = "", .stderr = "" };
+}
+
+/// Normal-pass executor whose commands can never be started (the program is
+/// missing, no processes are left).
+const Unstartable = struct {
+    fn run(ctx: *anyopaque, inv: Invocation) proc.RawOutcome {
+        _ = ctx;
+        _ = inv;
+        return notStarted("FileNotFound");
+    }
+};
+
+test "regression: a doctest whose command cannot be started is invalid, not failed or a compile error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A CLI example, a `zig test` example and a compile-pass `zig` example.
+    // None of them ran, so none says anything about the documentation: they
+    // were `failed`, `failed` and `compile_error`.
+    const src = "# Doc\n\n```bash cli\nzentinel check\n```\n\n" ++ add_test ++
+        "\n```zig\nfn one() u8 {\n    return 1;\n}\n```\n";
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try dc.runMutate(a, "docs/m.md", src, observation(), .{
+        .executor = .{ .ctx = &normal, .runFn = Unstartable.run },
+        .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+    }, .{ .ctx = &snippets, .runFn = Snippets.run });
+
+    try expectEqual(@as(u8, 1), out.exit_code);
+    try expectEqual(@as(u64, 3), out.report.summary.total);
+    try expectEqual(@as(u64, 3), out.report.summary.invalid);
+    try expectEqual(@as(u64, 0), out.report.summary.failed);
+    try expectEqual(@as(u64, 0), out.report.summary.compile_error);
+    for (out.report.cases) |c| switch (c) {
+        .ordinary => |o| {
+            try expectEqual(dreport.Status.invalid, o.status);
+            try expectEqual(@as(usize, 1), o.diagnostics.len);
+            try expectEqualStrings("ZNTL_DOCTEST_WORKSPACE_FAILED", o.diagnostics[0].code);
+            // The message names the program and the error.
+            try expect(std.mem.find(u8, o.diagnostics[0].message, "FileNotFound") != null);
+        },
+        .mutation => {},
+    };
+    // The `zig test` example did not pass, so none of its mutants ran.
+    try expectEqual(@as(usize, 0), snippets.calls);
+}
+
+/// Mutation-pass snippet runner that runs the unmutated snippet but cannot
+/// start a mutated one.
+const MutantsUnstartable = struct {
+    fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+        _ = ctx;
+        if (std.mem.find(u8, mutated, "return a + b;") != null and std.mem.find(u8, mutated, "add(2, 3) == 5") != null) {
+            return outcome(0, "", "All 1 tests passed.\n");
+        }
+        return notStarted("SystemResources");
+    }
+};
+
+test "regression: a doctest mutant that cannot be started is invalid, never killed or a compiler crash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var normal = Normal{};
+    var runner = MutantsUnstartable{};
+    const out = try dc.runMutate(a, "docs/m.md", add_test, observation(), .{
+        .executor = .{ .ctx = &normal, .runFn = Normal.run },
+        .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+    }, .{ .ctx = &runner, .runFn = MutantsUnstartable.run });
+
+    const mutation = out.report.summary.mutation;
+    try expect(mutation.total >= 1);
+    // A command that never ran used to count as a kill.
+    try expectEqual(@as(u64, 0), mutation.killed);
+    try expectEqual(@as(u64, 0), mutation.compiler_crash);
+    try expectEqual(mutation.total, mutation.invalid);
+    for (try mutationCases(a, out.report.cases)) |m| {
+        try expectEqualStrings("invalid", m.status);
+        const ev = m.mutation.runner_evidence;
+        try expectEqualStrings("invalid", ev.status);
+        try expectEqualStrings("invalid", ev.failure_kind);
+        try expectEqual(@as(?i64, null), ev.exit_code);
+        try expect(m.mutation.survivor_ref == null);
+        try expect(std.mem.find(u8, ev.failure_summary, "ZNTL_DOCTEST_WORKSPACE_FAILED") != null);
+        try expect(std.mem.find(u8, ev.failure_summary, "SystemResources") != null);
+    }
+    try expectEqual(@as(u8, 0), out.exit_code);
+}

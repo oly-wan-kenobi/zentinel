@@ -153,11 +153,11 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         var outcomes: std.ArrayList(MutantOutcome) = .empty;
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
-            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, snippet_runner.command(mutated));
-            const single = try arena.dupe(report.CommandResult, &.{cr});
-            const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
+            const run_result = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, snippet_runner.command(mutated));
+            const cr = run_result.result;
+            const status = run_result.status(m.id);
             summary.mutants += 1;
-            switch (mr.status) {
+            switch (status) {
                 .killed => summary.killed += 1,
                 .survived => summary.survived += 1,
                 else => summary.other += 1,
@@ -165,10 +165,10 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
             try outcomes.append(arena, .{
                 .mutant_id = m.id,
                 .operator = m.operator,
-                .status = mr.status,
-                .survivor_ref = if (mr.status == .survived) m.id else null,
+                .status = status,
+                .survivor_ref = if (status == .survived) m.id else null,
                 .runner_evidence = .{
-                    .status = @tagName(mr.status),
+                    .status = @tagName(status),
                     .failure_kind = cr.failure_kind,
                     .exit_code = cr.exit_code,
                     .timed_out = cr.timed_out,
@@ -223,6 +223,10 @@ fn preflightPasses(arena: std.mem.Allocator, c: case_mod.Case, blocks: []const b
 /// contract (docs/DOCTEST_SPEC.md "Mutation-Aware Doctest Reports"). The
 /// blocks are matched exactly as an ordinary doctest run matches them
 /// (snapshot.checkExpectations), and the evidence names the block.
+///
+/// A mutated snippet that could not be run at all (its workspace could not be
+/// created, `zig` could not be started) produced no evidence about the mutant:
+/// `not_run` is set and the mutant is `invalid`, never killed by the failure.
 fn runMutant(
     arena: std.mem.Allocator,
     c: case_mod.Case,
@@ -230,18 +234,36 @@ fn runMutant(
     snippet_runner: SnippetRunner,
     mutated: []const u8,
     command: StableCommand,
-) std.mem.Allocator.Error!report.CommandResult {
+) std.mem.Allocator.Error!MutantRun {
     const raw = snippet_runner.run(mutated);
     var cr = try classify(arena, raw, command);
-    if (cr.status != .passed) return cr;
+    if (raw.spawn_error) |err_name| {
+        cr.evidence.failure_summary = try arena.print("{s}: the mutated snippet could not be run: {s}", .{ error_codes.doctest_workspace_failed, err_name });
+        return .{ .result = cr, .not_run = true };
+    }
+    if (cr.status != .passed) return .{ .result = cr };
     const checked = try snapshot.checkExpectations(arena, c, blocks, raw.stdout, raw.stderr, snippet_runner.options(mutated));
     if (checked.first_mismatch_ref) |ref| {
         cr.status = .failed;
         cr.failure_kind = .test_failure;
         cr.evidence.failure_summary = try arena.print("{s}: output does not match the expectation block at {s}", .{ error_codes.doctest_snapshot_mismatch, ref });
     }
-    return cr;
+    return .{ .result = cr };
 }
+
+const MutantRun = struct {
+    result: report.CommandResult,
+    /// The mutated snippet's command never ran (`RawOutcome.spawn_error`).
+    not_run: bool = false,
+
+    /// The mutant's status: `invalid` when nothing ran, otherwise decided by
+    /// the command evidence.
+    fn status(self: MutantRun, mutant_id: []const u8) report.ResultStatus {
+        if (self.not_run) return .invalid;
+        const single = [_]report.CommandResult{self.result};
+        return mutant_runner.classifyFromCommands(mutant_id, .Debug, &single).status;
+    }
+};
 
 /// A doctest has a behavioral assertion when it declares a `test` and checks
 /// something a wrong result would trip (docs/DOCTEST_MUTATION_STRATEGY.md
@@ -697,9 +719,9 @@ pub fn stableMutationCases(
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
             const command = snippet_runner.command(mutated);
-            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, command);
-            const single = try arena.dupe(report.CommandResult, &.{cr});
-            const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
+            const run_result = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, command);
+            const cr = run_result.result;
+            const status = run_result.status(m.id);
 
             const diff = try mutatedDiff(arena, snippet, m);
             const norm = try mutation_id.normalizeDiff(arena, diff);
@@ -713,13 +735,13 @@ pub fn stableMutationCases(
             };
             const dm = try arena.dupe(u8, &mutation_id.mutationCaseId(ident));
             // Survivor refs only for survived mutants; every other status is null.
-            const survivor: ?[]const u8 = if (mr.status == .survived)
+            const survivor: ?[]const u8 = if (status == .survived)
                 try arena.dupe(u8, &mutation_id.survivorRef(ident))
             else
                 null;
 
             mutation_summary.total += 1;
-            switch (mr.status) {
+            switch (status) {
                 .killed => mutation_summary.killed += 1,
                 .survived => mutation_summary.survived += 1,
                 .compile_error => mutation_summary.compile_error += 1,
@@ -736,7 +758,7 @@ pub fn stableMutationCases(
                 .line_end = c.line_end,
                 .source_ref = c.source_ref,
                 .block_refs = try blockRefs(arena, c),
-                .status = @tagName(mr.status),
+                .status = @tagName(status),
                 .mutation = .{
                     .doctest_case_id = c.id,
                     .mutant_id = m.id,
@@ -750,11 +772,11 @@ pub fn stableMutationCases(
                     .mutated_diff = diff,
                     .survivor_ref = survivor,
                     .runner_evidence = .{
-                        .status = @tagName(mr.status),
+                        .status = @tagName(status),
                         .command = command,
                         .exit_code = cr.exit_code,
                         .timed_out = cr.timed_out,
-                        .failure_kind = @tagName(cr.failure_kind),
+                        .failure_kind = if (run_result.not_run) "invalid" else @tagName(cr.failure_kind),
                         .stdout_excerpt = cr.evidence.stdout_excerpt,
                         .stderr_excerpt = cr.evidence.stderr_excerpt,
                         .failure_summary = cr.evidence.failure_summary,

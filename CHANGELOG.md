@@ -110,6 +110,14 @@ change between minor versions; breaking changes are called out here.
   U+FFFD in place of such a byte, as in the mutation report. The `--mutate`
   report file is replaced through a temporary file and a rename, so
   `doctest explain-survivor` never reads a half-written report.
+- **A doctest command that cannot be started is `invalid`.** When a doctest's
+  workspace could not be entered or its command could not be spawned, the
+  case was reported as a crash: `failed` for a CLI or `zig test` example and
+  `compile_error` for a `zig` example, blaming documentation that never ran.
+  A documentation mutant in the same situation was `compiler_crash`, or
+  `killed` when the runner reported the spawn failure. Both are now
+  `invalid` with `ZNTL_DOCTEST_WORKSPACE_FAILED`, naming the program and the
+  error, as `run` treats a mutant whose command cannot be started.
 - **A command ends when its direct process exits.** A descendant that kept
   writing to the inherited output (a helper loop left running by a test
   script) held the command open until its timeout, so a command that had
