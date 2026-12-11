@@ -1387,6 +1387,7 @@ fn skippedPreflight(original: []const u8, argv: []const []const u8, cwd: []const
 /// it as a `selection_preflight` command result.
 fn runPreflight(arena: std.mem.Allocator, executor: runner.Executor, original: []const u8, argv: []const []const u8, cwd: []const u8) std.mem.Allocator.Error!report.CommandResult {
     const raw = executor.run(argv);
+    defer executor.release(raw);
     return try runner.classifyCommand(arena, .selection_preflight, original, argv, cwd, raw);
 }
 

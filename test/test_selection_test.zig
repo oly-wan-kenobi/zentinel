@@ -479,3 +479,102 @@ test "a genuine same-file survivor is confirmed against and recorded with the co
     try expect(saw_configured);
     try expectEqual(report.Violation.ok, report.validate(outcome.report));
 }
+
+// --- captured output ownership ----------------------------------------------
+
+/// Executors whose outcomes own their captured output, as the real ones' do:
+/// each run copies its output into the testing allocator and only `release`
+/// frees it, so a command whose output is never released leaks and fails the
+/// test. Baseline and selection-preflight commands share `baseline`.
+const OwningEnv = struct {
+    arena: std.mem.Allocator,
+    baseline_runs: usize = 0,
+    baseline_releases: usize = 0,
+    mutant_runs: usize = 0,
+    mutant_releases: usize = 0,
+
+    fn owned(o: runner.RawOutcome) runner.RawOutcome {
+        var copy = o;
+        copy.stdout = std.testing.allocator.dupe(u8, o.stdout) catch @panic("out of memory");
+        copy.stderr = std.testing.allocator.dupe(u8, o.stderr) catch @panic("out of memory");
+        return copy;
+    }
+    fn free(raw: runner.RawOutcome) void {
+        std.testing.allocator.free(raw.stdout);
+        std.testing.allocator.free(raw.stderr);
+    }
+    fn baselineRun(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+        _ = argv;
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        env.baseline_runs += 1;
+        return owned(.{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "All 2 tests passed.\n", .stderr = "log\n" });
+    }
+    fn baselineRelease(ctx: *anyopaque, raw: runner.RawOutcome) void {
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        env.baseline_releases += 1;
+        free(raw);
+    }
+    fn mutantRun(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+        _ = argv;
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        env.mutant_runs += 1;
+        return owned(.{ .exit_code = 1, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "out\n", .stderr = "expected 5, found -1\n" });
+    }
+    fn mutantRelease(ctx: *anyopaque, raw: runner.RawOutcome) void {
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        env.mutant_releases += 1;
+        free(raw);
+    }
+    fn mutantExecutor(env: *OwningEnv) runner.Executor {
+        return .{ .ctx = env, .runFn = mutantRun, .releaseFn = mutantRelease };
+    }
+    fn runSpecs(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, commands: []const command.Spec, mode: report.Mode) mutant_runner.MutationResult {
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        return mutant_runner.runSpecs(env.arena, m, source, .created, commands, "<project>", env.mutantExecutor(), mode) catch @panic("mutant run failed");
+    }
+    fn runCommands(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, commands: []const []const u8, mode: report.Mode) mutant_runner.MutationResult {
+        const env: *OwningEnv = @ptrCast(@alignCast(ctx));
+        return mutant_runner.run(env.arena, m, source, .created, commands, "<project>", env.mutantExecutor(), mode) catch @panic("mutant run failed");
+    }
+};
+
+// Each command's full output (up to 1 MiB per stream) used to stay allocated for
+// the whole run; only the bounded excerpts need to outlive classification.
+test "regression: baseline, selection-preflight and mutant output is released once each command is classified" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = try readFixture(a, "test/fixtures/test_selection/with_tests.zig");
+    const files = [_]rc.FileSource{.{ .path = "src/range.zig", .source = source }};
+
+    var diag: config.Diagnostic = .{};
+    const cfg = try config.load(a,
+        \\[project]
+        \\name = "sel"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["zig build test"]
+        \\
+    , &diag);
+
+    var env = OwningEnv{ .arena = a };
+    const baseline_executor = runner.Executor{ .ctx = &env, .runFn = OwningEnv.baselineRun, .releaseFn = OwningEnv.baselineRelease };
+    const mutant_executor = rc.MutantRunner{ .ctx = &env, .runFn = OwningEnv.runCommands, .runSpecsFn = OwningEnv.runSpecs };
+
+    const outcome = try rc.run(a, cfg, &files, .{}, baseline_executor, mutant_executor, runObservation());
+
+    // The baseline command and the same-file preflight both ran.
+    const sel = outcome.report.mutants[0].test_selection;
+    try expectEqual(@as(usize, 1), sel.preflight_commands.len);
+    try expectEqual(@as(usize, 2), env.baseline_runs);
+    try expectEqual(env.baseline_runs, env.baseline_releases);
+    try expect(env.mutant_runs > 0);
+    try expectEqual(env.mutant_runs, env.mutant_releases);
+    // The evidence is the report's own copy, intact after the release.
+    try expectEqualStrings("All 2 tests passed.\n", sel.preflight_commands[0].evidence.stdout_excerpt);
+    try expectEqualStrings("expected 5, found -1\n", outcome.report.mutants[0].result.commands[0].evidence.stderr_excerpt);
+}

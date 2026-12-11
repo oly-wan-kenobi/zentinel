@@ -93,6 +93,8 @@ For `zentinel run`, a completed run's exit code is decided by the report summary
 
 A run that can only be empty does not complete: when `project.include`/`project.exclude` select no source file (`ZNTL_PROJECT_NO_SOURCES`) or `--mutant` names no mutant of the run (`ZNTL_CLI_INVALID_OPTION`), `run` exits `2` before the baseline. A run whose selection is legitimately empty completes with `0 mutants` and exit code `0`: a diff scope that matches no eligible source (`ZNTL_DIFF_SCOPE_EMPTY`), an enabled `--operator` with no site in the sources, or sources with no mutation site at all.
 
+On SIGINT (Ctrl-C), SIGTERM or SIGHUP, zentinel ends every running test command's process tree and then terminates by the signal it received, so a shell reports the conventional status: `130` for SIGINT, `143` for SIGTERM, `129` for SIGHUP. No report is written for the interrupted run. See `docs/SANDBOX_SECURITY.md`, Process Teardown.
+
 An error no command handles ends the process with exit code `4` and exactly one stderr line, `error[ZNTL_INTERNAL_INVARIANT]: unhandled error: <name>` (or `...: out of memory`), never a Zig error trace. A failed write to stdout is reported as `error: could not write to stdout: <reason>` with the same exit code; when the reader simply closed the pipe (`zentinel list-mutants | head -1`) nothing is printed.
 
 AI-only commands never have their own exit code. An AI failure is a

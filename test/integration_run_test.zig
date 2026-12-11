@@ -1164,6 +1164,141 @@ test "Ctrl-C (SIGINT to zentinel's process group) also kills the running test co
     return error.DescendantSurvivedInterrupt;
 }
 
+// SIGTERM is how a supervisor (a CI job's timeout, `kill`, an outer zentinel
+// tearing down a command) stops zentinel. zentinel handles it like Ctrl-C, and
+// gracefully: the running command's group gets SIGTERM first, so a command that
+// cleans up on it can, then SIGKILL; zentinel then ends by SIGTERM itself (exit
+// status 143 in a shell).
+test "regression: SIGTERM to zentinel gives the running command SIGTERM first and ends its process tree" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
+    const pid_file = try absTmpPath(a, tmp, "sleeper.pid");
+    const marker = try absTmpPath(a, tmp, "cleaned");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hang.sh", .data = try std.fmt.allocPrint(a,
+        \\trap 'echo cleaned > "{s}"; exit 0' TERM
+        \\sh -c 'echo $$ > "{s}"; exec sleep 300' &
+        \\wait
+        \\
+    , .{ marker, pid_file }) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try exePath(a), "run" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) {
+        std.posix.kill(child.id.?, .KILL) catch {};
+        _ = child.wait(io) catch {};
+    };
+
+    const pid = blk: {
+        var waited: u32 = 0;
+        while (waited < 20_000) : (waited += 50) {
+            if (tmp.dir.readFileAlloc(io, "sleeper.pid", a, .limited(64))) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) break :blk try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+            } else |_| {}
+            try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+        }
+        return error.SleeperNeverStarted;
+    };
+    defer std.posix.kill(pid, .KILL) catch {};
+
+    // Like `kill <pid>`: to zentinel alone, not to its group.
+    try std.posix.kill(child.id.?, .TERM);
+    const term = try child.wait(io);
+    reaped = true;
+    try std.testing.expect(term == .signal and term.signal == .TERM);
+
+    // The command saw SIGTERM: it used to be sent SIGKILL at once.
+    const cleaned = try tmp.dir.readFileAlloc(io, "cleaned", a, .limited(64));
+    try expectEqualStrings("cleaned\n", cleaned);
+
+    // And nothing of its tree survived.
+    var waited: u32 = 0;
+    while (waited < 5000) : (waited += 50) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.DescendantSurvivedTerm;
+}
+
+// A doctest can run zentinel itself as its command. When that command times
+// out, the outer zentinel tears it down; the nested zentinel must get to end its
+// own children's process groups, which the outer group signal does not reach.
+test "regression: a nested zentinel that times out ends its own test command's process tree" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outer");
+    try tmp.dir.createDirPath(io, "inner");
+    const calc = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n";
+    const pid_file = try absTmpPath(a, tmp, "sleeper.pid");
+    // The inner project's baseline hangs, leaving a sleeper in its own group.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inner/calc.zig", .data = calc });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inner/hang.sh", .data = try std.fmt.allocPrint(a, "sh -c 'echo $$ > \"{s}\"; exec sleep 300' &\nwait\n", .{pid_file}) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "inner/zentinel.toml",
+        .data = "[project]\nname = \"inner\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
+    });
+    // The outer project's baseline is the inner run, with a timeout that ends it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/calc.zig", .data = calc });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/nested.sh", .data = try std.fmt.allocPrint(a, "cd \"{s}\" && exec \"{s}\" run --quiet >/dev/null 2>&1\n", .{ try absTmpPath(a, tmp, "inner"), try exePath(a) }) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outer/zentinel.toml",
+        .data = "[project]\nname = \"outer\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh nested.sh\"]\ntimeout_ms = 10000\n",
+    });
+
+    var outer = try tmp.dir.openDir(io, "outer", .{ .iterate = true });
+    defer outer.close(io);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run", "--quiet", "--report", "json" },
+        .cwd = .{ .dir = outer },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 3);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
+    try expectEqualStrings("timeout", baselineCommand(report).get("status").?.string);
+
+    const raw = tmp.dir.readFileAlloc(io, "sleeper.pid", a, .limited(64)) catch return error.SleeperNeverStarted;
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    var waited: u32 = 0;
+    while (waited < 5000) : (waited += 50) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    std.posix.kill(pid, .KILL) catch {};
+    return error.NestedDescendantSurvived;
+}
+
 // --- cache.directory cannot escape the project through a symlink -------------
 //
 // The config check rejects `..` and absolute cache directories; this covers the
@@ -2382,4 +2517,168 @@ test "regression: a test that reads beside the project root is pointed at projec
     try expect(std.mem.indexOf(u8, run.stderr, "passes in the project root but fails in an unmutated workspace copy") != null);
     try expect(std.mem.indexOf(u8, run.stderr, "nothing inside the project root was left out of the copy") != null);
     try expect(std.mem.indexOf(u8, run.stderr, "`project.workspace_siblings`") != null);
+}
+
+// A safety panic in the code under test kills the program `zig run` executes:
+// zig execs it, so the direct child dies by SIGABRT. That is the test failing,
+// and the mutant is killed. It used to be reported as `compiler_crash`.
+test "regression: a mutant that panics under `zig run` is killed, not a compiler crash" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX signals
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "zig-run-panic"
+        \\include = ["calc.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["zig run check.zig"]
+        \\selection = "all"
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data =
+        \\pub fn sub(a: u8, b: u8) u8 {
+        \\    return a - b;
+        \\}
+        \\
+    });
+    // The mutant computes 250 + 10, which overflows u8 and panics.
+    try tmp.dir.writeFile(io, .{ .sub_path = "check.zig", .data =
+        \\const std = @import("std");
+        \\const calc = @import("calc.zig");
+        \\pub fn main() void {
+        \\    var b: u8 = 10;
+        \\    _ = &b;
+        \\    if (calc.sub(250, b) != 240) std.process.exit(1);
+        \\}
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("killed", try onlyMutantStatus(run.report));
+    const result = run.report.object.get("mutants").?.array.items[0].object.get("result").?.object;
+    const command = result.get("commands").?.array.items[0].object;
+    try expectEqualStrings("failed", command.get("status").?.string);
+    try expectEqualStrings("test_failure", command.get("failure_kind").?.string);
+    try expect(command.get("exit_code").? == .null);
+}
+
+// A test command that cannot be started never produced any evidence about the
+// code. The baseline fails as a failed command with a diagnostic that names the
+// program; it used to be recorded as a `compiler_crash`.
+test "regression: a baseline command that cannot be started is named and fails the run with exit 3" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // shares the script-project helper
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "missing-runner"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["zentinel-no-such-test-runner run"]
+        \\selection = "all"
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expectEqualStrings("baseline_failed", run.report.object.get("run").?.object.get("status").?.string);
+    const baseline = baselineCommand(run.report);
+    try expectEqualStrings("failed", baseline.get("status").?.string);
+    try expect(baseline.get("exit_code").? == .null);
+    try expectEqualStrings("test_failure", baseline.get("failure_kind").?.string);
+    const evidence = baseline.get("evidence").?.object;
+    try expectEqualStrings("zentinel: could not run `zentinel-no-such-test-runner`: FileNotFound\n", evidence.get("stderr_excerpt").?.string);
+    try expect(std.mem.find(u8, run.stderr, "error[ZNTL_RUNNER_COMMAND_FAILED]: baseline command `zentinel-no-such-test-runner run` could not be run") != null);
+    try expect(std.mem.find(u8, run.stderr, "compiler") == null);
+}
+
+// Each test command's full captured output (up to 1 MiB per stream) used to be
+// allocated in the run's never-freed arena, so a run's memory grew with every
+// command it executed: 60 mutants writing 3 MB of stderr each peaked at about
+// 260 MB, against about 25 MB now that the output is released once the
+// command is classified and only its bounded excerpts are kept.
+test "regression: a run's peak memory does not grow with the output of every command it executes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell test command
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mutant_count = 60;
+    var source: std.ArrayList(u8) = .empty;
+    for (0..mutant_count) |i| try source.print(a, "pub fn g{d}(a: i32, b: i32) i32 {{\n    return a + b;\n}}\n\n", .{i});
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = source.items });
+    // Every command writes 3 MB to stderr; a mutant (`a - b`) then fails it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.sh", .data =
+        \\head -c 3000000 /dev/zero | tr '\0' 'x' | fold -w 100 >&2
+        \\if grep -q 'a - b' calc.zig; then exit 1; fi
+        \\exit 0
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "loud"
+        \\include = ["calc.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh t.sh"]
+        \\selection = "all"
+        \\timeout_ms = 60000
+        \\
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try exePath(a), "run", "--jobs", "4", "--no-cache", "--quiet", "--report", "json", "--output", "report.json" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .request_resource_usage_statistics = true,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try expectEqual(@as(u8, 0), code),
+        else => return error.BinaryCrashed,
+    }
+
+    // Every mutant really ran its command (nothing came from a cache).
+    const report_bytes = try tmp.dir.readFileAlloc(io, "report.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, report_bytes, .{});
+    const summary = report.object.get("summary").?.object;
+    try expectEqual(@as(i64, mutant_count), summary.get("total").?.integer);
+    try expectEqual(@as(i64, mutant_count), summary.get("killed").?.integer);
+
+    // The peak covers zentinel and the commands it reaped. 60 commands' worth
+    // of retained output is far above the bound; the run's real working set
+    // (4 parallel commands' capture buffers plus the zig version probe) is far
+    // below it.
+    const max_rss = child.resource_usage_statistics.getMaxRss() orelse return error.SkipZigTest;
+    if (max_rss >= 128 * 1024 * 1024) {
+        std.debug.print("integration: peak RSS {d} bytes\n", .{max_rss});
+        return error.PeakMemoryGrewWithOutput;
+    }
 }

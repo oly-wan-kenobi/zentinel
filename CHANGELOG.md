@@ -81,6 +81,63 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **A command ends when its direct process exits.** A descendant that kept
+  writing to the inherited output (a helper loop left running by a test
+  script) held the command open until its timeout, so a command that had
+  passed was reported as `timeout`. Its output is now read for at most 200 ms
+  after the direct process exits, and the group is torn down.
+- **Teardown is graceful, and zentinel handles SIGTERM like Ctrl-C.** A
+  timed-out command's process group, and zentinel's running commands on
+  SIGINT, SIGTERM or SIGHUP, now get SIGTERM first and SIGKILL only after a
+  grace period. A nested zentinel (a CLI doctest running `zentinel run`) that
+  is torn down therefore ends its own commands' process trees instead of
+  leaving them running. zentinel then ends by the same signal, so a shell sees
+  `130`, `143` or `129`.
+- **On Linux, descendants that leave their command's process group no longer
+  survive it.** A descendant that called `setsid` (a daemonizing test server)
+  escaped the group teardown and outlived the run. zentinel is now a child
+  subreaper and ends such descendants once no command is running. Other POSIX
+  systems still cannot reach them (documented in `docs/SANDBOX_SECURITY.md`).
+- **On Windows, timeouts and teardown reach the whole command.** A command
+  that closed its output and kept running was waited for without a bound, and
+  teardown ended only the direct process. Each command now runs in a Job
+  Object: the deadline bounds the wait, a descendant holding the output open
+  no longer stretches the command, and teardown ends every process the command
+  started. A process that dies of an exception (`0xC0000005` and the like) is
+  reported as ending abnormally instead of as exit code `5`.
+- **Evidence excerpts keep the end of a long output.** A stdout or stderr
+  excerpt was the first 4096 bytes, which dropped a failing command's final
+  summary and the last frames of a panic. An excerpt of a longer stream now
+  keeps its beginning and its end, with one `[zentinel: N bytes omitted]` line
+  for the middle, still within 4096 bytes.
+- **A run's memory no longer grows with every command's output.** Each test
+  command's captured output (up to 1 MiB per stream) stayed in memory until
+  the run ended, so 60 mutants whose tests wrote 3 MB of stderr each peaked
+  at about 260 MB. The capture is now freed once the command is classified
+  and only its 4096-byte excerpts are kept; the same run peaks at about 25 MB.
+- **A crash of the code under test kills the mutant.** A safety panic in a
+  program run by `zig run`, or in a test binary run directly, ended the direct
+  child with a signal, and every such ending was reported as
+  `compiler_crash`, so a mutant the tests caught was not counted. The verdict
+  now comes from evidence: only a Zig compiler that itself ended without an
+  exit status is a compiler crash, and under `zig run` only when the program
+  never ran (no stdout, no source-located stack frame).
+- **A Zig compiler crash under `zig build test` is `compiler_crash`.** The
+  build runner reports it as `error: process terminated with signal ...` for
+  the compile step and exits 1, which was counted as a kill. It is now
+  `compiler_crash`, while a crashing test stays a kill.
+- **A test command that cannot be started is no longer a compiler crash.** A
+  missing program (a typo in `test.commands`) failed the baseline as
+  `compiler_crash`. The baseline command is now `failed` with
+  `ZNTL_RUNNER_COMMAND_FAILED`, its evidence and stderr name the program and
+  the error, and the run exits `3`. In a mutant run the mutant is `invalid`
+  (`sandbox:`), never killed.
+- **A multi-step command in which one step does not compile is
+  `compile_error`, whatever the step order.** In a script running
+  `zig test a.zig` and then `zig test b.zig`, a passing step's test summary
+  hid the other step's compile error, so a mutant that did not compile was
+  counted as killed when the passing step came first or the script ran every
+  step. Compile evidence outside every test binary's output now decides.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended
@@ -666,6 +723,11 @@ change between minor versions; breaking changes are called out here.
   cleared.
 - CI now runs on a Linux/macOS/Windows matrix (Windows is advisory and
   non-blocking) instead of Linux only.
+- `docs/REPORT_FORMAT.md` documents the one case where an evidence excerpt is
+  not repeatable: Zig 0.17.1's build runner splits a failing test's stderr at
+  a point that varies between runs, so the `stderr_excerpt` of a `zig build`
+  command that reports a failing test can differ between two runs. The
+  command's status, failure kind and the mutant's result do not.
 
 
 ## [0.1.0] - 2026-06-24

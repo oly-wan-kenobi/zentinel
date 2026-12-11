@@ -111,10 +111,10 @@ Each failure mode has:
 
 **F-014. Mutant killed**
 - *Phase.* Runner.
-- *Expected outcome.* Mutant result is `killed`.
+- *Expected outcome.* Mutant result is `killed`. A crash of the code under test (a safety panic, a segmentation fault) is a test failure and kills the mutant, whether the command is `zig test`, `zig build test`, `zig run`, or a test binary run directly; how the direct child process ended does not make it a compiler crash (`docs/REPORT_FORMAT.md`, Command Evidence).
 - *Code/status.* `killed`.
 - *Invariants stressed.* I-001, I-003.
-- *Required test surface.* Fixture where selected tests fail only after mutation.
+- *Required test surface.* Fixture where selected tests fail only after mutation; classification tests for a crash under each command form; real-binary test of a mutant that panics under `zig run`.
 
 **F-015. Mutant survived**
 - *Phase.* Runner.
@@ -132,10 +132,10 @@ Each failure mode has:
 
 **F-017. Mutant timeout**
 - *Phase.* Runner.
-- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence, including the output captured before the deadline. The deadline bounds the command's total wall time even when it has closed its output pipes.
+- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence, including the output captured before the deadline. The deadline bounds the command's total wall time even when it has closed its output pipes. A command whose direct process exited in time is not a timeout because a descendant kept its output open or kept writing to it. At the deadline the command's process group gets SIGTERM, then SIGKILL after a grace period (`docs/SANDBOX_SECURITY.md`, Process Teardown).
 - *Code/status.* `ZNTL_RUNNER_TIMEOUT`, `timeout`.
 - *Invariants stressed.* I-001, I-014.
-- *Required test surface.* Runner timeout test with controlled command; executor tests for a command that keeps writing, one that closes its pipes, and one whose descendant outlives it.
+- *Required test surface.* Runner timeout test with controlled command; executor tests for a command that keeps writing, one that closes its pipes, one whose descendant outlives it, one whose descendant keeps writing after it exited, one that cleans up on SIGTERM and one that ignores SIGTERM.
 
 **F-018. Report schema violation**
 - *Phase.* Report.
@@ -230,10 +230,10 @@ Each failure mode has:
 
 **F-032. Mutant compiler crash**
 - *Phase.* Runner.
-- *Expected outcome.* Mutant result is `compiler_crash` with command evidence and bounded compiler output.
+- *Expected outcome.* Mutant result is `compiler_crash` with command evidence and bounded compiler output. Only evidence that the Zig compiler itself crashed counts: a Zig process that ended without an exit status while compiling, or the build runner reporting that a step running the Zig compiler ended abnormally. A crash of the code under test is a kill (F-014), and a command that could not be started is not a crash (F-042).
 - *Code/status.* `ZNTL_RUNNER_COMPILER_CRASH`, `compiler_crash`.
 - *Invariants stressed.* I-001, I-021.
-- *Required test surface.* Mutant runner fixture that simulates abnormal Zig compiler termination distinct from compile diagnostics.
+- *Required test surface.* Mutant runner fixture that simulates abnormal Zig compiler termination distinct from compile diagnostics; classification tests built from captured Zig 0.17.1 output of a compiler crash under `zig test`, `zig run` and `zig build test`.
 
 **F-033. Allocator mutator escapes target allocator boundary**
 - *Phase.* Mutator.
@@ -300,10 +300,10 @@ Each failure mode has:
 
 **F-042. Runner command failed in baseline context**
 - *Phase.* Runner.
-- *Expected outcome.* A non-mutant baseline command failure is recorded as deterministic baseline failure evidence and does not start mutant execution.
+- *Expected outcome.* A non-mutant baseline command failure is recorded as deterministic baseline failure evidence and does not start mutant execution. This includes a command that could not be started at all (for example, its program does not exist): the baseline records it as a `failed` command with `exit_code = null` and zentinel's ``zentinel: could not run `<program>`: <error>`` note as its stderr evidence, stderr names the command, the program and the error, and the run exits `3`. It is never recorded as a compiler crash. A mutant command that cannot be started makes that mutant `invalid` with a `sandbox:` summary, and a selection preflight command that cannot be started fails its preflight, so the configured commands are used (`docs/TEST_SELECTION.md`).
 - *Code/status.* `ZNTL_RUNNER_COMMAND_FAILED`.
 - *Invariants stressed.* I-001, I-014.
-- *Required test surface.* Baseline runner failing-command fixture.
+- *Required test surface.* Baseline runner failing-command fixture; classification and mutant-runner tests for a command that cannot be started; real-binary test of a missing test program.
 
 **F-043. Doctest unsupported executable tag**
 - *Phase.* Doctest.

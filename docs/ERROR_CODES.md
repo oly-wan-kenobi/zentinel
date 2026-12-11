@@ -58,9 +58,9 @@ INTERNAL
 | `ZNTL_SANDBOX_PATCH_MISMATCH` | Sandbox | Source at span does not match mutant original text. |
 | `ZNTL_SANDBOX_PATCH_OUT_OF_RANGE` | Sandbox | Mutant span is outside source bounds. |
 | `ZNTL_RUNNER_BASELINE_FAILED` | Runner | _(reserved — not yet emitted)_ Baseline tests failed before mutation execution; the run currently signals this structurally via `run.status = baseline_failed`. |
-| `ZNTL_RUNNER_COMPILER_CRASH` | Runner | Zig compiler crashed, panicked, or terminated abnormally while compiling a mutant. |
+| `ZNTL_RUNNER_COMPILER_CRASH` | Runner | Zig compiler crashed, panicked, or terminated abnormally while compiling a mutant. A crash of the code under test is a test failure, not this (`docs/REPORT_FORMAT.md`, Command Evidence). |
 | `ZNTL_RUNNER_TIMEOUT` | Runner | Test command exceeded timeout. |
-| `ZNTL_RUNNER_COMMAND_FAILED` | Runner | Process failed in a non-mutant baseline context. |
+| `ZNTL_RUNNER_COMMAND_FAILED` | Runner | Process failed in a non-mutant baseline context, including a baseline command that could not be started at all; stderr then names the program and the error. |
 | `ZNTL_REPORT_SCHEMA_ERROR` | Report | _(reserved — not yet emitted)_ Report object cannot satisfy schema. |
 | `ZNTL_CACHE_KEY_MISMATCH` | Cache | _(reserved — not yet emitted)_ Cache entry does not match current deterministic inputs. |
 | `ZNTL_AI_DISABLED` | AI | AI command requested while AI is disabled. |

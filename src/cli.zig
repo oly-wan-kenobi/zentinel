@@ -580,6 +580,29 @@ const RunCtx = struct {
     /// (`openPreflightWorkspace`); preflights run one at a time.
     preflight: ?WorkspaceCtx = null,
     preflight_rel: []const u8 = "",
+    /// The first command that could not be run at all, for the stderr
+    /// diagnostic after a failed baseline. Claimed once; read after the run.
+    spawn_failure_claimed: std.atomic.Value(bool) = .init(false),
+    spawn_failure: SpawnFailure = .{},
+
+    const SpawnFailure = struct {
+        program_buf: [256]u8 = undefined,
+        program_len: usize = 0,
+        err_name: []const u8 = "",
+
+        fn program(f: *const SpawnFailure) []const u8 {
+            return f.program_buf[0..f.program_len];
+        }
+    };
+
+    fn noteSpawnFailure(rt: *RunCtx, argv: []const []const u8, err: anyerror) void {
+        if (rt.spawn_failure_claimed.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
+        const program = if (argv.len > 0) argv[0] else "";
+        const n = @min(program.len, rt.spawn_failure.program_buf.len);
+        @memcpy(rt.spawn_failure.program_buf[0..n], program[0..n]);
+        rt.spawn_failure.program_len = n;
+        rt.spawn_failure.err_name = @errorName(err);
+    }
 };
 
 /// Run one configured command via direct argv (no shell), honoring the
@@ -595,9 +618,26 @@ fn elapsedMs(io: std.Io, start_ms: i64) u64 {
     return @intCast(@max(0, now_ms - start_ms));
 }
 
+/// Where `execProcess` keeps a command's captured output: an allocator that
+/// returns memory (unlike the run arena behind `rt.gpa`) and is safe to use from
+/// the parallel workers. The output lives until `releaseOutput`, called once the
+/// outcome is classified (`runner.Executor.release`).
+const output_allocator = std.heap.smp_allocator;
+
+/// `runner.Executor.releaseFn` for every executor backed by `execProcess`.
+fn releaseOutput(ctx: *anyopaque, raw: zentinel.runner.RawOutcome) void {
+    _ = ctx;
+    freeOutput(raw);
+}
+
+fn freeOutput(raw: zentinel.runner.RawOutcome) void {
+    output_allocator.free(raw.stdout);
+    output_allocator.free(raw.stderr);
+}
+
 fn execProcess(rt: *RunCtx, argv: []const []const u8, cwd: std.process.Child.Cwd) zentinel.runner.RawOutcome {
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
-    const result = exec.run(rt.gpa, rt.io, .{
+    const result = exec.run(output_allocator, rt.io, .{
         .argv = argv,
         .cwd = cwd,
         .stdout_limit = run_output_limit,
@@ -608,9 +648,13 @@ fn execProcess(rt: *RunCtx, argv: []const []const u8, cwd: std.process.Child.Cwd
         // `environment_policy = minimal` label is truthful
         // (docs/SANDBOX_SECURITY.md). Phase 1 still cannot fully OS-sandbox.
         .environ_map = rt.env,
-    }) catch {
-        // The command could not be started or its output could not be read.
-        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = elapsedMs(rt.io, start_ms), .stdout = "", .stderr = "" };
+    }) catch |err| {
+        // The command could not be started (FileNotFound for a program that is
+        // not installed) or its output could not be read. It never ran, so it
+        // is neither a pass nor a crash: the classifier records a failed
+        // command whose evidence names the error.
+        rt.noteSpawnFailure(argv, err);
+        return .{ .exit_code = null, .timed_out = false, .crashed = false, .spawn_error = @errorName(err), .duration_ms = elapsedMs(rt.io, start_ms), .stdout = "", .stderr = "" };
     };
     return rawOutcome(result, elapsedMs(rt.io, start_ms));
 }
@@ -637,7 +681,9 @@ fn rawOutcome(result: exec.RunResult, duration_ms: u64) zentinel.runner.RawOutco
             .stdout = result.stdout,
             .stderr = result.stderr,
         },
-        // A signal/stop/unknown termination is a crash, not a test failure.
+        // A signal/stop/unknown termination: the direct child ended without an
+        // exit status. Whether that was the compiler or the code under test is
+        // the classifier's call, made from the evidence (runner.classifyCommand).
         else => .{
             .exit_code = null,
             .timed_out = false,
@@ -692,7 +738,7 @@ fn openPreflightWorkspace(ctx: *anyopaque) ?zentinel.runner.Executor {
     };
     rt.preflight = .{ .rt = rt, .dir = ws.dir };
     rt.preflight_rel = ws.rel;
-    return .{ .ctx = &rt.preflight.?, .runFn = workspaceRunFn };
+    return .{ .ctx = &rt.preflight.?, .runFn = workspaceRunFn, .releaseFn = releaseOutput };
 }
 
 /// `run_command.PreflightWorkspaces.closeFn`: remove the preflight workspace.
@@ -718,6 +764,7 @@ fn explainWorkspaceOnlyFailure(
     stderr: *std.Io.Writer,
 ) !void {
     const in_root = execProcess(rt, failed.command.argv, .{ .dir = rt.root_dir });
+    defer freeOutput(in_root);
     const passes_in_root = !in_root.timed_out and !in_root.crashed and in_root.exit_code != null and in_root.exit_code.? == 0;
     if (!passes_in_root) return;
     try stderr.print(
@@ -876,7 +923,7 @@ fn mutantRunSpecsFn(
         };
     }
     var wctx = WorkspaceCtx{ .rt = rt, .dir = ws.dir };
-    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn };
+    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn, .releaseFn = releaseOutput };
     return zentinel.mutant_runner.runSpecs(rt.gpa, m, source, .created, commands, rt.root_label, executor, mode) catch return oomInvalidResult(m, mode);
 }
 
@@ -917,7 +964,7 @@ fn mutantRunModesFn(
         };
     }
     var wctx = WorkspaceCtx{ .rt = rt, .dir = ws.dir };
-    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn };
+    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn, .releaseFn = releaseOutput };
     for (modes, 0..) |mode, k| {
         const narrowed = zentinel.mutant_runner.runSpecs(rt.gpa, m, source, .created, specs, rt.root_label, executor, mode) catch {
             out[k] = .invalid;
@@ -1503,11 +1550,13 @@ fn runRun(
     obs.environment_hash = try zentinel.cache.environmentHash(gpa, &minimal_env);
 
     // The parallel mutant phase (worker_pool.run with --jobs > 1) has worker
-    // threads allocate concurrently through rt.gpa (sandbox.apply, std.process.run
-    // output capture, mutant_runner). `gpa` here is the process arena, which is
-    // NOT thread-safe, so route rt.gpa through a mutex-guarded wrapper. Serial
-    // phases (baseline, reverification, report building) keep using the wrapped
-    // allocator too -- the lock is uncontended off the parallel phase.
+    // threads allocate concurrently through rt.gpa (sandbox.apply, mutant_runner).
+    // `gpa` here is the process arena, which is NOT thread-safe, so route rt.gpa
+    // through a mutex-guarded wrapper. Serial phases (baseline, reverification,
+    // report building) keep using the wrapped allocator too -- the lock is
+    // uncontended off the parallel phase. A test command's captured output does
+    // not go through it: the arena never frees, so the capture lives in
+    // `output_allocator` until the command is classified (`releaseOutput`).
     var locked_gpa = zentinel.worker_pool.LockedAllocator{ .child = gpa };
     var rt = RunCtx{
         .gpa = locked_gpa.allocator(),
@@ -1623,7 +1672,7 @@ fn runRun(
             if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs: {s}: {s}\n", .{ if (at.len != 0) at else "project.workspace_siblings", @errorName(if (at.len != 0) siblings_failure.cause else err) }) catch {};
         }
     }
-    const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
+    const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn, .releaseFn = releaseOutput };
     options.preflight_workspaces = .{ .ctx = &rt, .openFn = openPreflightWorkspace, .closeFn = closePreflightWorkspace };
     const mutant_executor = zentinel.run_command.MutantRunner{ .ctx = &rt, .runFn = mutantRunFn, .runSpecsFn = mutantRunSpecsFn, .runModesFn = mutantRunModesFn };
 
@@ -1732,7 +1781,18 @@ fn runRun(
         }
     }
 
-    if (outcome.report.run.status == .baseline_failed and !options.quiet) {
+    // The baseline stops at its first failing command, and no command ran before
+    // it failed to start, so a recorded spawn failure is that command's.
+    const baseline_not_started = outcome.report.run.status == .baseline_failed and rt.spawn_failure_claimed.load(.acquire);
+    if (baseline_not_started) {
+        const executed = outcome.report.baseline.commands;
+        const original = if (executed.len != 0) executed[executed.len - 1].command.original else "";
+        const failure = &rt.spawn_failure;
+        try stderr.print("error[ZNTL_RUNNER_COMMAND_FAILED]: baseline command `{s}` could not be run: `{s}`: {s}\n", .{ original, failure.program(), failure.err_name });
+        if (std.mem.eql(u8, failure.err_name, "FileNotFound")) {
+            try stderr.print("note: `{s}` was not found; check that it is installed and on PATH, or that the path is right relative to the project root\n", .{failure.program()});
+        }
+    } else if (outcome.report.run.status == .baseline_failed and !options.quiet) {
         const executed = outcome.report.baseline.commands;
         if (executed.len != 0) explainWorkspaceOnlyFailure(&rt, executed[executed.len - 1], &copy_skips, stderr) catch {};
     }
