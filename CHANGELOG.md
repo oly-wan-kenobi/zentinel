@@ -320,6 +320,13 @@ change between minor versions; breaking changes are called out here.
   fence that would still hide a doctest fence (a stray closer) is reported as
   `ZNTL_DOCTEST_INVALID_BLOCK`, and parsing resumes after it so the doctests
   below still run.
+- **A CLI doctest can no longer write to the real repository.** It runs in a
+  copy of the project, but a path argument could point back out of the copy:
+  `zentinel --root ../../../../.. run --output README.md` replaced the
+  project's README with a report and the case passed. Every argument of a
+  `bash cli` doctest that is absolute, drive-prefixed or has a `..` segment
+  (including `--option=value` values and `--scope-files` entries) is now
+  rejected with `ZNTL_DOCTEST_COMMAND_REJECTED` before anything runs.
 
 ### Added
 

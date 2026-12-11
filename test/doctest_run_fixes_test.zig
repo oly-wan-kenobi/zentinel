@@ -445,6 +445,70 @@ test "a rejected CLI command records no command evidence" {
     try expect(std.mem.find(u8, json, "\"argv\": []") == null);
 }
 
+test "a CLI doctest path argument that leaves the project copy is rejected and never run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `--root ../../../../..` from the copy under .zig-cache/zentinel/doctest/
+    // named the real project, so `run --output README.md` overwrote the
+    // repository's README with a report while the case passed.
+    const escapes = [_][]const u8{
+        "zentinel --root ../../../../.. run --output README.md",
+        "zentinel run --output /tmp/report.json",
+        "zentinel --config ../zentinel.toml check",
+        "zentinel run --root=../..",
+        "zentinel doctest --file docs/../../x.md",
+        "zentinel explain m_1 --input-report \"..\\\\..\\\\report.json\"",
+        "zentinel run --scope-files src/a.zig,../b.zig",
+        "zentinel run --scope-files src/a.zig,/etc/b.zig",
+        "zentinel run --output \"C:\\\\report.json\"",
+        "zentinel run --output C:report.json",
+        "zentinel run --output \"\\\\\\\\server\\\\share\\\\r.json\"",
+        "zentinel doctest suggest ../docs/x.md",
+    };
+    for (escapes) |line| {
+        var rec = Recorder{};
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\n{s}\n```\n", .{line});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        const c = out.report.cases[0];
+        expectEqual(dreport.Status.invalid, c.status) catch |err| {
+            std.debug.print("not rejected: {s}\n", .{line});
+            return err;
+        };
+        try expectEqualStrings(drunner.command_rejected_code, c.diagnostics[0].code);
+        expect(std.mem.find(u8, c.diagnostics[0].message, "project copy") != null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ line, c.diagnostics[0].message });
+            return err;
+        };
+        try expectEqual(@as(usize, 0), rec.calls);
+        try expectEqual(@as(usize, 0), plans.materialized);
+        try expect(c.command == null);
+    }
+
+    // Paths that stay inside the copy, and arguments that only look like
+    // paths, still run.
+    const inside = [_][]const u8{
+        "zentinel --root . run --output out/report.json",
+        "zentinel --config ./ci/zentinel.toml check",
+        "zentinel run --scope-files src/a.zig,./src/b.zig",
+        "zentinel run --diff HEAD~1",
+        "zentinel doctest --case docs/x.md:3",
+        "zentinel run --root=sub/dir",
+    };
+    for (inside) |line| {
+        var rec = Recorder{};
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\n{s}\n```\n", .{line});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        expectEqual(dreport.Status.passed, out.report.cases[0].status) catch |err| {
+            std.debug.print("rejected: {s}\n", .{line});
+            return err;
+        };
+        try expectEqual(@as(usize, 1), rec.calls);
+    }
+}
+
 test "nested doctest runs are refused only for the routes that execute examples" {
     try expect(dc.nestedRunRejected(.parse, true));
     try expect(dc.nestedRunRejected(.mutate, true));

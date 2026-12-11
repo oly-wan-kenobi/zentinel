@@ -361,6 +361,41 @@ test "a CLI doctest cannot modify the project it documents" {
     try expectEqualStrings(project_config, after);
 }
 
+test "regression: a CLI doctest cannot point --root back at the real project" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The copy lives at .zig-cache/zentinel/doctest/<run>/<case>, five levels
+    // below the project: this `--root` named the real project and the report
+    // replaced its README while the case passed.
+    const doc =
+        \\# Escape
+        \\
+        \\```bash cli
+        \\zentinel --root ../../../../.. run --output README.md
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "escape.md", doc, a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "README.md", .data = "ORIGINAL README\n" });
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/escape.md", "--format", "json" });
+    try expectExit(result, 1);
+    const cases = try reportCases(a, result);
+    try expectEqualStrings("invalid", status(cases[0]));
+    const diag = cases[0].object.get("diagnostics").?.array.items[0].object;
+    try expectEqualStrings("ZNTL_DOCTEST_COMMAND_REJECTED", diag.get("code").?.string);
+    const readme = try proj.readFileAlloc(io, "README.md", a, read_limit);
+    try expectEqualStrings("ORIGINAL README\n", readme);
+}
+
 test "zentinel doctest refuses to run from inside a doctest" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

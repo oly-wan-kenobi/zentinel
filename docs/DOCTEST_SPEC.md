@@ -224,6 +224,7 @@ Rules:
 - no network commands
 - output is normalized before matching
 - the command runs in a generated workspace that is a copy of the project (without `.zig-cache`, `zig-out` and `.git`), so it reads the project but can never modify a repository file. The copy's path is reported and normalized as `<project>`.
+- every argument is checked as a possible path before the command runs: one that is absolute (`/x`, `\\server\x`, `C:\x`), carries a drive prefix (`C:x`) or has a `..` segment would leave the copy, so the command is rejected. This covers each option value (`--root`, `--config`, `--output`, `--input-report`, `--file`, ...), the value of an `--option=value` spelling, each entry of a comma-separated list (`--scope-files`) and positional paths. Write paths relative to the project, without `..`.
 - `zentinel` is the binary that is running the doctest, not whatever `zentinel` is on `PATH`
 - a command that breaks these rules is `invalid` with `ZNTL_DOCTEST_COMMAND_REJECTED`; it is never executed and records no command evidence
 

@@ -216,7 +216,7 @@ Rules:
 - workspace name is derived from durable case ID, block content hash, Zig version, and doctest engine version
 - a Zig case's command runs with the workspace as its working directory, so its recorded `argv` and its diagnostics use the stable path `src/doctest.zig`
 - a CLI case's workspace is a copy of the project tree without `.zig-cache`, `zig-out` and `.git`; the command runs at its root
-- original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy
+- original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy, and a CLI example with a path argument that would leave the copy (absolute, drive-prefixed, or with a `..` segment, such as `--root ../../..`) is rejected before it runs
 - a workspace is removed as soon as its case has run, and the run removes its `<run-id>` directory when it ends; it never removes the shared `.zig-cache/zentinel/doctest/` parent or another run's directory. A run that is killed leaves its directory behind; it is safe to delete.
 - generated workspaces are safe to delete
 - absolute paths are normalized out of snapshots: the workspace path becomes `<workspace>` for a Zig case and `<project>` for a CLI case
