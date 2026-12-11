@@ -1419,11 +1419,13 @@ fn runRun(
     }
 
     // The parallel mutant phase (worker_pool.run with --jobs > 1) has worker
-    // threads allocate concurrently through rt.gpa (sandbox.apply, std.process.run
-    // output capture, mutant_runner). `gpa` here is the process arena, which is
-    // NOT thread-safe, so route rt.gpa through a mutex-guarded wrapper. Serial
-    // phases (baseline, reverification, report building) keep using the wrapped
-    // allocator too -- the lock is uncontended off the parallel phase.
+    // threads allocate concurrently through rt.gpa (sandbox.apply, mutant_runner).
+    // `gpa` here is the process arena, which is NOT thread-safe, so route rt.gpa
+    // through a mutex-guarded wrapper. Serial phases (baseline, reverification,
+    // report building) keep using the wrapped allocator too -- the lock is
+    // uncontended off the parallel phase. A test command's captured output does
+    // not go through it: the arena never frees, so the capture lives in
+    // `output_allocator` until the command is classified (`releaseOutput`).
     var locked_gpa = zentinel.worker_pool.LockedAllocator{ .child = gpa };
     var rt = RunCtx{
         .gpa = locked_gpa.allocator(),
