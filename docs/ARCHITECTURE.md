@@ -164,7 +164,7 @@ The display ID is stable only within one report after canonical sorting. It is u
 7. Generate mutants through the selected backend.
 8. Filter by include/exclude rules, operator settings, and safety constraints, then drop the control-flow candidates whose mutated file can no longer pass the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates").
 9. Select tests for each mutant.
-10. Run unmutated preflight for selected commands that were generated after baseline discovery, in the same unmutated workspace copy as the baseline.
+10. Run unmutated preflight for selected commands that were generated after baseline discovery, each in a fresh unmutated workspace copy (never in the baseline's, which its commands have already changed).
 11. Apply one mutant in an isolated worktree or patch sandbox.
 12. Run selected tests with deterministic timeout and environment.
 13. Classify result from process status, compiler output, compiler crash evidence, and test output.

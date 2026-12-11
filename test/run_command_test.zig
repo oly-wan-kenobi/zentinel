@@ -464,6 +464,95 @@ test "a mode-matrix selection preflight green in every mode keeps the narrowed c
     try expectEqual(report.Violation.ok, report.validate(outcome.report));
 }
 
+// --- Selection preflight runs in a fresh workspace -------------------------
+
+/// The baseline workspace after the configured commands ran: the generated
+/// command passes there, because they left what it needs behind.
+fn generatedGreenOnlyAfterBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    const calls: *usize = @ptrCast(@alignCast(ctx));
+    if (isGeneratedZigTest(argv)) calls.* += 1;
+    return pass();
+}
+
+/// A fresh unmutated workspace: the generated command fails there, as it does
+/// in every fresh mutant workspace.
+fn generatedRedWhenFresh(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = ctx;
+    if (isGeneratedZigTest(argv)) return failure();
+    return pass();
+}
+
+const FreshWorkspaces = struct {
+    can_create: bool,
+    opened: usize = 0,
+    closed: usize = 0,
+
+    fn open(ctx: *anyopaque) ?runner.Executor {
+        const self: *FreshWorkspaces = @ptrCast(@alignCast(ctx));
+        if (!self.can_create) return null;
+        self.opened += 1;
+        return .{ .ctx = self, .runFn = generatedRedWhenFresh };
+    }
+    fn close(ctx: *anyopaque) void {
+        const self: *FreshWorkspaces = @ptrCast(@alignCast(ctx));
+        self.closed += 1;
+    }
+    fn workspaces(self: *FreshWorkspaces) rc.PreflightWorkspaces {
+        return .{ .ctx = self, .openFn = open, .closeFn = close };
+    }
+};
+
+test "regression: the selection preflight runs in a fresh workspace, never through the baseline executor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    var generated_in_baseline_dir: usize = 0;
+    var fresh = FreshWorkspaces{ .can_create = true };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const bx = runner.Executor{ .ctx = &generated_in_baseline_dir, .runFn = generatedGreenOnlyAfterBaseline };
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{ .preflight_workspaces = fresh.workspaces() }, bx, mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 0), generated_in_baseline_dir);
+    // One workspace for the file, shared by its modes like a mutant's, and removed.
+    try expectEqual(@as(usize, 1), fresh.opened);
+    try expectEqual(@as(usize, 1), fresh.closed);
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(m.test_selection.fallback_used);
+        try expectEqualStrings("zig build test", m.test_selection.commands[0]);
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 1), pf.len);
+        try expectEqual(report.CommandStatus.failed, pf[0].status);
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a selection preflight whose workspace cannot be created is recorded skipped and falls back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    var fresh = FreshWorkspaces{ .can_create = false };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .preflight_workspaces = fresh.workspaces() }, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 0), fresh.closed);
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(m.test_selection.fallback_used);
+        try expectEqualStrings("zig build test", m.test_selection.commands[0]);
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 1), pf.len);
+        try expectEqual(report.CommandStatus.skipped, pf[0].status);
+        try expectEqualStrings(rc.preflight_workspace_skip_reason, pf[0].skip_reason.?);
+        try expectEqualStrings("zig test src/calc.zig", pf[0].command.original);
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
 // --- Orchestration / classification ---------------------------------------
 
 test "baseline failure exits 3 with a baseline_failed report and no mutants" {

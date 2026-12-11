@@ -121,12 +121,36 @@ pub const Options = struct {
     /// Adapter-injected per-mutant progress sink (stderr in the binary). Never
     /// set by `parseArgs`; the adapter leaves it null under `--quiet`.
     progress: ?Progress = null,
+    /// Adapter-injected fresh workspaces for the same-file selection preflight
+    /// (docs/TEST_SELECTION.md). Never set by `parseArgs`. `null` (unit tests
+    /// with a mock executor) runs the preflight through the baseline executor.
+    preflight_workspaces: ?PreflightWorkspaces = null,
     /// `--config <path>` / `--root <path>` written after `run` (docs/CLI_SPEC.md,
     /// docs/CONFIG_SPEC.md). The adapter folds them into the leading globals with
     /// `mergeLocalGlobals`; the deterministic run never reads them.
     local_config: ?[]const u8 = null,
     local_root: ?[]const u8 = null,
 };
+
+/// Where a same-file selection preflight runs. A generated command is judged
+/// in fresh mutant workspaces, so its preflight must run in a fresh unmutated
+/// one too: run in the baseline workspace it would see whatever the configured
+/// commands left there (a `zig-out` file a build step installed, say), pass only
+/// because of it, then fail in every mutant workspace and "kill" every mutant of
+/// the file whatever the mutation. The binary copies each one from the run's
+/// snapshot, exactly as it copies mutant workspaces.
+pub const PreflightWorkspaces = struct {
+    ctx: *anyopaque,
+    /// Create a fresh unmutated workspace and return an executor that runs
+    /// commands in it, or null when it could not be created.
+    openFn: *const fn (ctx: *anyopaque) ?runner.Executor,
+    /// Remove the workspace the last successful `openFn` created.
+    closeFn: *const fn (ctx: *anyopaque) void,
+};
+
+/// `skip_reason` of the one preflight entry recorded when the preflight's
+/// workspace could not be created; the selection then falls back.
+pub const preflight_workspace_skip_reason = "the selection preflight workspace could not be created";
 
 /// Observation metadata supplied by the caller. Normalized in snapshots/tests.
 pub const Observation = struct {
@@ -574,9 +598,10 @@ pub fn run(
     const strategy = strategyFromConfig(cfg.test_selection);
 
     // Phase A (serial): resolve per-file selection -- including the unmutated
-    // generated-command preflight, which must run serially through the baseline
-    // executor -- and assemble one deterministic job per mutant. Selection state
-    // and the baseline executor are only touched here, never on a worker thread.
+    // generated-command preflight, which runs serially in a fresh preflight
+    // workspace -- and assemble one deterministic job per mutant. Selection state,
+    // the preflight workspaces and the baseline executor are only touched here,
+    // never on a worker thread.
     var file_cache: std.ArrayList(FileSelection) = .empty;
     // The resolution + selection specs are a pure function of the file (and the
     // run-constant config), so memoize them per file instead of recomputing for
@@ -592,7 +617,7 @@ pub fn run(
             for (spec_cache.items) |c| {
                 if (std.mem.eql(u8, c.file, candidate.file)) break :blk c;
             }
-            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, obs.project_root, matrix_modes);
+            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, options.preflight_workspaces, obs.project_root, matrix_modes);
             const resolution = try test_selection.resolve(arena, strategy, candidate.file, fsel.same_file_tests, cfg.test_commands, fsel.preflights, fsel.generated_in_baseline);
             const specs = try commandSpecsForSelection(arena, resolution.commands, candidate.file);
             const computed = FileSpec{ .file = candidate.file, .resolution = resolution, .specs = specs };
@@ -1165,12 +1190,15 @@ pub var ast_parse_count: usize = 0;
 /// Compute (and cache) the selection inputs for `file`. When the strategy uses
 /// same-file tests and the generated `zig test <file>` command is not already a
 /// baseline command, this runs the generated command against the UNMUTATED
-/// project through the baseline executor and records the preflight evidence, so
-/// a generated command must pass an unmutated preflight before it classifies a
-/// mutant (docs/TEST_SELECTION.md). Like the baseline, the preflight runs in every
-/// evaluated mode (canonical order, with the mutant commands' optimize flag) and
-/// stops at the first non-passing mode: a command red in some mode before any
-/// mutation cannot be evidence about a mutant in that mode.
+/// project and records the preflight evidence, so a generated command must pass
+/// an unmutated preflight before it classifies a mutant (docs/TEST_SELECTION.md).
+/// The preflight runs in a fresh workspace from `preflight_workspaces` (one per
+/// file, as a mutant's modes share one workspace), never where the baseline ran;
+/// without it (unit tests) it runs through the baseline executor. Like the
+/// baseline, the preflight runs in every evaluated mode (canonical order, with
+/// the mutant commands' optimize flag) and stops at the first non-passing mode: a
+/// command red in some mode before any mutation cannot be evidence about a mutant
+/// in that mode.
 fn selectionForFile(
     arena: std.mem.Allocator,
     sel_cache: *std.ArrayList(FileSelection),
@@ -1179,6 +1207,7 @@ fn selectionForFile(
     same_file_tests_by_file: *const std.StringHashMap([]const report.SelectedTest),
     configured: []const []const u8,
     baseline_executor: runner.Executor,
+    preflight_workspaces: ?PreflightWorkspaces,
     cwd: []const u8,
     modes: []const report.Mode,
 ) std.mem.Allocator.Error!FileSelection {
@@ -1200,12 +1229,25 @@ fn selectionForFile(
     var preflights: std.ArrayList(report.CommandResult) = .empty;
     if (same_file_enabled and same_file_tests.len > 0 and !generated_in_baseline) {
         const base_argv = try test_selection.generatedCommandArgv(arena, file);
-        for (modes) |mode| {
-            const argv = try safety_modes.argvForMode(arena, base_argv, mode);
-            const result = try runPreflight(arena, baseline_executor, generated, argv, cwd);
-            try preflights.append(arena, result);
-            // Fail-fast: one non-passing mode already forces the fallback.
-            if (result.status != .passed) break;
+        var executor: ?runner.Executor = baseline_executor;
+        var opened: ?PreflightWorkspaces = null;
+        if (preflight_workspaces) |pw| {
+            executor = pw.openFn(pw.ctx);
+            if (executor != null) opened = pw;
+        }
+        defer if (opened) |pw| pw.closeFn(pw.ctx);
+        if (executor) |e| {
+            for (modes) |mode| {
+                const argv = try safety_modes.argvForMode(arena, base_argv, mode);
+                const result = try runPreflight(arena, e, generated, argv, cwd);
+                try preflights.append(arena, result);
+                // Fail-fast: one non-passing mode already forces the fallback.
+                if (result.status != .passed) break;
+            }
+        } else {
+            // No unmutated workspace to run it in: the generated command has no
+            // preflight evidence, so the selection falls back.
+            try preflights.append(arena, skippedPreflight(generated, try safety_modes.argvForMode(arena, base_argv, modes[0]), cwd));
         }
     }
 
@@ -1224,6 +1266,21 @@ fn contains(haystack: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
+}
+
+/// The preflight entry recorded when its workspace could not be created.
+fn skippedPreflight(original: []const u8, argv: []const []const u8, cwd: []const u8) report.CommandResult {
+    return .{
+        .command = .{ .original = original, .argv = argv, .cwd = cwd },
+        .phase = .selection_preflight,
+        .status = .skipped,
+        .exit_code = null,
+        .timed_out = false,
+        .failure_kind = .skipped,
+        .duration_ms = 0,
+        .evidence = .{},
+        .skip_reason = preflight_workspace_skip_reason,
+    };
 }
 
 /// Run the generated selected command against the unmutated project and classify

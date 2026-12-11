@@ -333,6 +333,15 @@ change between minor versions; breaking changes are called out here.
   (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
   now neither copied nor hashed, and the key is computed in the same walk as
   the copy. It also covers each file's executable bit, which the copy keeps.
+- **Same-file test selection no longer reports untested code killed when the
+  configured command leaves files behind.** The narrowed `zig test <file>`
+  command's preflight ran in the baseline workspace, after the configured
+  command (a `zig build test` whose build step installs a fixture, say) had
+  left its outputs there. It passed only because of them, then failed in every
+  fresh mutant workspace, killing every mutant of the file. Each preflight now
+  runs in a fresh unmutated workspace copied from the run's snapshot; a
+  preflight whose workspace cannot be created is recorded skipped and the
+  selection falls back to the configured commands.
 - **The cache key covers everything a test reads through a
   `project.workspace_siblings` link.** Siblings are linked, not copied, but
   were hashed like a workspace copy, skipping their `zig-out` and anything

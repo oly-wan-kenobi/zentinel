@@ -516,6 +516,10 @@ const RunCtx = struct {
     /// The run's snapshot of the project (worker_pool.createSnapshot): every
     /// workspace of the run is copied from it.
     snapshot_dir: ?std.Io.Dir = null,
+    /// The fresh workspace the current selection preflight runs in
+    /// (`openPreflightWorkspace`); preflights run one at a time.
+    preflight: ?WorkspaceCtx = null,
+    preflight_rel: []const u8 = "",
 };
 
 /// Run one configured command via direct argv (no shell), honoring the
@@ -585,11 +589,12 @@ fn rawOutcome(result: exec.RunResult, duration_ms: u64) zentinel.runner.RawOutco
     };
 }
 
-/// Baseline and selection-preflight commands run in the unmutated workspace
-/// copy, never in the developer's tree: a mutant is judged in a copy, so "the
-/// tests pass without a mutation" has to be established in a copy too. Otherwise
-/// a test that needs something the copy lacks passes here, fails in every mutant
-/// workspace, and every mutant is reported `killed`.
+/// Baseline commands run in the unmutated workspace copy, never in the
+/// developer's tree: a mutant is judged in a copy, so "the tests pass without a
+/// mutation" has to be established in a copy too. Otherwise a test that needs
+/// something the copy lacks passes here, fails in every mutant workspace, and
+/// every mutant is reported `killed`. Selection preflights do not run here (see
+/// `openPreflightWorkspace`).
 fn baselineRunFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawOutcome {
     const rt: *RunCtx = @ptrCast(@alignCast(ctx));
     return execProcess(rt, argv, .{ .dir = rt.baseline_dir.? });
@@ -606,6 +611,39 @@ fn setupBaselineWorkspace(rt: *RunCtx) !Workspace {
             continue;
         };
     }
+}
+
+/// `run_command.PreflightWorkspaces.openFn`: a fresh unmutated workspace for
+/// one selection preflight, copied from the run's snapshot like a mutant
+/// workspace. Not the baseline workspace, where the configured commands have
+/// already left their outputs: a generated command that passes only because of
+/// them would fail in every mutant workspace and "kill" every mutant of its
+/// file. Null when the copy fails; the selection then falls back.
+fn openPreflightWorkspace(ctx: *anyopaque) ?zentinel.runner.Executor {
+    const rt: *RunCtx = @ptrCast(@alignCast(ctx));
+    std.debug.assert(rt.preflight == null);
+    var attempt: usize = 0;
+    const ws = while (true) : (attempt += 1) {
+        break zentinel.worker_pool.createWorkspaceFromSnapshot(rt.io, rt.gpa, rt.root_dir, rt.snapshot_dir.?, rt.run_id, zentinel.worker_pool.preflight_workspace_name, null, &rt.cleanup_failures, rt.siblings) catch {
+            if (attempt + 1 >= workspace_setup_attempts) return null;
+            std.Thread.yield() catch {};
+            continue;
+        };
+    };
+    rt.preflight = .{ .rt = rt, .dir = ws.dir };
+    rt.preflight_rel = ws.rel;
+    return .{ .ctx = &rt.preflight.?, .runFn = workspaceRunFn };
+}
+
+/// `run_command.PreflightWorkspaces.closeFn`: remove the preflight workspace.
+fn closePreflightWorkspace(ctx: *anyopaque) void {
+    const rt: *RunCtx = @ptrCast(@alignCast(ctx));
+    const w = rt.preflight orelse return;
+    w.dir.close(rt.io);
+    rt.root_dir.deleteTree(rt.io, rt.preflight_rel) catch {
+        _ = rt.cleanup_failures.fetchAdd(1, .monotonic);
+    };
+    rt.preflight = null;
 }
 
 /// After a baseline failure in the unmutated workspace: run the failing command
@@ -1442,6 +1480,7 @@ fn runRun(
         }
     }
     const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
+    options.preflight_workspaces = .{ .ctx = &rt, .openFn = openPreflightWorkspace, .closeFn = closePreflightWorkspace };
     const mutant_executor = zentinel.run_command.MutantRunner{ .ctx = &rt, .runFn = mutantRunFn, .runSpecsFn = mutantRunSpecsFn, .runModesFn = mutantRunModesFn };
 
     // Per-mutant progress on stderr as results complete; `--quiet` suppresses

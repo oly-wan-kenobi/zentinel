@@ -2183,3 +2183,73 @@ test "regression: a run during which a workspace sibling changes stores no resul
     try tmp.dir.deleteFile(io, "shared/runs.log");
     try expectEqual(@as(i64, 0), cacheHits(try runSiblingProject(a, io, tmp.dir)));
 }
+
+// The same-file preflight ran in the baseline workspace, after the configured
+// command had left its outputs there. The narrowed `zig test` passed only
+// because of them, then failed in every fresh mutant workspace, so the mutant
+// of `untested`, which no test covers, was reported killed.
+test "regression: the same-file selection preflight runs in a fresh workspace, not where the baseline ran" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "preflight-fresh"
+        \\include = ["src/**/*.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub", "arithmetic_mul_div"]
+        \\
+        \\[test]
+        \\commands = ["sh tools/build.sh"]
+        \\selection = "same_file_then_package"
+        \\
+    });
+    // Like a build step that installs a fixture before running the tests.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/build.sh", .data =
+        \\mkdir -p zig-out && echo 5 > zig-out/data.txt || exit 1
+        \\exec zig test src/calc.zig
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data =
+        \\const std = @import("std");
+        \\pub fn add(a: i64, b: i64) i64 {
+        \\    return a + b;
+        \\}
+        \\pub fn untested(a: i64, b: i64) i64 {
+        \\    return a * b;
+        \\}
+        \\test "add" {
+        \\    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "zig-out/data.txt", std.testing.allocator, .limited(100));
+        \\    defer std.testing.allocator.free(text);
+        \\    const want = try std.fmt.parseInt(i64, std.mem.trim(u8, text, "\n"), 10);
+        \\    try std.testing.expectEqual(want, add(2, 3));
+        \\}
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    var killed: usize = 0;
+    var survived: usize = 0;
+    for (run.report.object.get("mutants").?.array.items) |m| {
+        const status = m.object.get("result").?.object.get("status").?.string;
+        if (std.mem.eql(u8, status, "killed")) killed += 1;
+        if (std.mem.eql(u8, status, "survived")) survived += 1;
+        // The narrowed command failed its preflight in a fresh workspace, so
+        // the configured command classified the mutant.
+        const selection = m.object.get("test_selection").?.object;
+        try expect(selection.get("fallback_used").?.bool);
+        const preflight = selection.get("preflight_commands").?.array.items[0].object;
+        try expectEqualStrings("failed", preflight.get("status").?.string);
+    }
+    try expectEqual(@as(usize, 1), killed);
+    try expectEqual(@as(usize, 1), survived);
+}
