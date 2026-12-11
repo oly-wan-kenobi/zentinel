@@ -170,7 +170,7 @@ fn runCheck(
     // Once the config itself checks out, validate what only the filesystem can
     // answer, so `check` never passes a config `run` then refuses.
     if (result.exit_code == 0) {
-        if (try checkProjectFilesystem(gpa, io, dir, globals.root, config_source, stderr)) |code| return code;
+        if (try checkProjectFilesystem(gpa, io, dir, globals.root, resolved, config_source, stderr)) |code| return code;
     }
     if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
     if (result.code.len > 0) {
@@ -362,7 +362,38 @@ fn readConfigFile(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []c
         else => .{ .unreadable = @errorName(err) },
     };
     if (bytes.len > config_size_limit) return .{ .unreadable = "file is larger than the 1 MiB config limit" };
+    config_read = .{ .config_path = path, .source = bytes };
     return .{ .bytes = bytes };
+}
+
+/// The config file this process read. Every command reads at most one, always
+/// through `readConfigFile`. `project.root` is opened after loading by code that
+/// is handed only the value (`openEffectiveProjectRoot`); this lets its
+/// diagnostics name the file and line like every other config diagnostic
+/// (docs/CONFIG_SPEC.md) without threading the origin through every command.
+var config_read: ?zentinel.check_command.Origin = null;
+
+/// Print `error[<code>]: <config path>:<line>: <message> [<section>.<key>]` for
+/// a value of the config this process read. Without one the value is a default
+/// and only the message and key are printed.
+fn printConfigValueError(
+    stderr: *std.Io.Writer,
+    code: zentinel.config.Code,
+    section: []const u8,
+    key: []const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    // An error path: a short-lived arena keeps the callers allocator-free.
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const message = try std.fmt.allocPrint(arena, fmt, args);
+    const origin = config_read orelse {
+        try stderr.print("error[{s}]: {s} [{s}.{s}]\n", .{ code.token(), message, section, key });
+        return;
+    };
+    try stderr.print("error[{s}]: {s}\n", .{ code.token(), try zentinel.config.formatValueDiagnostic(arena, origin.config_path, origin.source, section, key, message) });
 }
 
 fn printConfigUnreadable(stderr: *std.Io.Writer, path: []const u8, why: []const u8) !void {
@@ -971,12 +1002,12 @@ fn openEffectiveProjectRoot(
     if (std.mem.eql(u8, project_root, ".")) return .{ .selected = selected };
     // Like the config file, `project.root` may be an in-root symlink.
     if (zentinel.config.readPathEscapesRoot(io, selected, project_root)) {
-        try stderr.writeAll("error[ZNTL_CONFIG_INVALID_VALUE]: project.root must stay within the selected root\n");
+        try printConfigValueError(stderr, .invalid_value, "project", "root", "project.root must stay within the selected root: {s}", .{project_root});
         selected.close(io);
         return null;
     }
     const nested = selected.openDir(io, project_root, .{ .iterate = true }) catch |err| {
-        try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: could not open project.root {s}: {s}\n", .{ project_root, @errorName(err) });
+        try printConfigValueError(stderr, .invalid_value, "project", "root", "could not open project.root {s}: {s}", .{ project_root, @errorName(err) });
         selected.close(io);
         return null;
     };
@@ -1012,22 +1043,24 @@ fn checkProjectFilesystem(
     io: std.Io,
     dir: std.Io.Dir,
     selected_root: []const u8,
+    resolved_config: []const u8,
     config_source: ?[]const u8,
     stderr: *std.Io.Writer,
 ) !?u8 {
     const bytes = config_source orelse return null;
+    const origin: zentinel.check_command.Origin = .{ .config_path = resolved_config, .source = bytes };
     var diag: zentinel.config.Diagnostic = .{};
     const cfg = zentinel.config.load(gpa, bytes, &diag) catch return null;
     var roots = (try openEffectiveProjectRoot(io, dir, selected_root, cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
     if (zentinel.config.pathEscapesRoot(io, roots.dir(), cfg.report_output_dir)) {
-        try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: report.output_dir must stay within the project root (a path component is a symlink): {s}\n", .{cfg.report_output_dir});
+        try printConfigValueError(stderr, .invalid_value, "report", "output_dir", "report.output_dir must stay within the project root (a path component is a symlink): {s}", .{cfg.report_output_dir});
         return 2;
     }
     if (cfg.workspace_siblings.len == 0) return null;
     var fs_probe: SiblingFsProbe = .{ .io = io, .root_dir = roots.dir() };
     const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &fs_probe, .existsFn = SiblingFsProbe.exists };
-    if (try zentinel.check_command.missingSibling(gpa, cfg, probe)) |failure| {
+    if (try zentinel.check_command.missingSibling(gpa, cfg, probe, origin)) |failure| {
         try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
         return failure.exit_code;
     }
@@ -1306,6 +1339,13 @@ fn runRun(
     const loaded = (try loadProjectConfig(gpa, io, dir, globals, stderr)) orelse return 2;
     const cfg = loaded.cfg;
     const cfg_bytes = loaded.bytes;
+    const origin: zentinel.check_command.Origin = .{ .config_path = loaded.path, .source = cfg_bytes };
+    // A test command the grammar rejects is refused before anything runs, with
+    // the config line, as `check` reports it.
+    if (try zentinel.check_command.invalidCommand(gpa, cfg, origin)) |failure| {
+        try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
+        return failure.exit_code;
+    }
 
     // A known operator the config does not enable can match no candidate; that
     // is a mistake in the invocation, not a clean run with 0 mutants.
@@ -1374,11 +1414,11 @@ fn runRun(
 
     // A sibling that is not there makes every workspace link dangle and every
     // mutant fail to build, which the gate reads as nothing decided; refuse first.
-    for (cfg.workspace_siblings) |entry| {
-        root_dir.access(io, entry, .{}) catch {
-            try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: workspace sibling not found beside the project root: {s}\n", .{entry});
-            return 2;
-        };
+    var sibling_probe: SiblingFsProbe = .{ .io = io, .root_dir = root_dir };
+    const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &sibling_probe, .existsFn = SiblingFsProbe.exists };
+    if (try zentinel.check_command.missingSibling(gpa, cfg, probe, origin)) |failure| {
+        try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
+        return failure.exit_code;
     }
 
     // Build the minimal command environment once; every test command this run
@@ -1505,7 +1545,8 @@ fn runRun(
             return 4;
         },
         error.InvalidCommand => {
-            try stderr.writeAll("error[ZNTL_CONFIG_INVALID_COMMAND]: configured test command cannot be parsed\n");
+            // Unreachable in practice: every command was parsed up front.
+            try printConfigValueError(stderr, .invalid_command, "test", "commands", "configured test command cannot be parsed", .{});
             return 2;
         },
         error.SourceFileMissing => {

@@ -219,7 +219,7 @@ It does not generate or run mutants. `check` passes only a config `run` and `lis
 
 `check` takes only the global options `--config <path>`, `--root <path>` and `--no-color`, before or after the command name. Any other option and any positional argument (`zentinel check --frobnicate`, `zentinel check bogus`) fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` instead of being ignored.
 
-A config that exists but cannot be read — it is a directory, it is unreadable, or it is larger than the 1 MiB config limit — fails with `ZNTL_CONFIG_IO_FAILED`, not `ZNTL_CONFIG_NOT_FOUND`. Every command that loads the config reports these the same way, and every config diagnostic names the config path, the line and the key (`docs/CONFIG_SPEC.md`, Validation Rules).
+A config that exists but cannot be read — it is a directory, it is unreadable, or it is larger than the 1 MiB config limit — fails with `ZNTL_CONFIG_IO_FAILED`, not `ZNTL_CONFIG_NOT_FOUND`. Every command that loads the config reports these the same way, and every config diagnostic names the config path, the line and the key (`docs/CONFIG_SPEC.md`, Validation Rules), including the ones `check` and `run` make after loading (a test command the grammar rejects, a missing workspace sibling, a `project.root` that cannot be opened).
 
 ## `list-mutants`
 

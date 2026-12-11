@@ -402,6 +402,8 @@ error[<CODE>]: <config path>[:<line>]: <message>[ [<section>.<key>]]
 
 for example `error[ZNTL_CONFIG_UNKNOWN_KEY]: ci/zentinel.toml:3: unknown config section or key [project.bogus]`. The line is the line of the offending key, table header or token.
 
+The checks made after loading use the same line, with the line of the key whose value failed: an `include`/`exclude` pattern that escapes the project root, a test command the shell-free grammar rejects (`ZNTL_CONFIG_INVALID_COMMAND`, reported by `check` and by `run` before anything runs), a `project.root` that cannot be opened or leaves the selected root, a `report.output_dir` reached through a symlink, and a missing `project.workspace_siblings` entry. For example `error[ZNTL_CONFIG_INVALID_VALUE]: ci/zentinel.toml:3: could not open project.root nope: FileNotFound [project.root]`.
+
 Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened and must not leave the selected root through a symlink, `report.output_dir` must not leave the project root through a symlink, and every `project.workspace_siblings` entry must exist.
 
 AI command-line overrides are validated after config normalization. Passing `--ai-provider remote` while the normalized config has `remote_allowed = false` fails with `ZNTL_AI_PROVIDER_NOT_ALLOWED`; a persisted config that directly selects `provider = "remote"` with `remote_allowed = false` fails config validation with `ZNTL_CONFIG_INVALID_VALUE`.

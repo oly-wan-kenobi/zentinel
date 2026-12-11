@@ -59,6 +59,38 @@ pub fn formatDiagnostic(arena: std.mem.Allocator, config_path: []const u8, diag:
     return out.toOwnedSlice(arena);
 }
 
+/// Render a diagnostic about `[section] key` of the config `source` read from
+/// `config_path`, for a check made after loading (the filesystem checks, the
+/// test command grammar), in the same shape as a load error: the path, the line
+/// the file defines the key on (none when the value is a default), the message
+/// and the key.
+pub fn formatValueDiagnostic(
+    arena: std.mem.Allocator,
+    config_path: []const u8,
+    source: []const u8,
+    section: []const u8,
+    key: []const u8,
+    message: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return formatDiagnostic(arena, config_path, .{
+        .section = section,
+        .key = key,
+        .message = message,
+        .line = try keyLine(arena, source, section, key),
+    });
+}
+
+/// Line `source` defines `[section] key` on, or 0 when it does not (a default)
+/// or does not parse.
+pub fn keyLine(arena: std.mem.Allocator, source: []const u8, section: []const u8, key: []const u8) std.mem.Allocator.Error!usize {
+    var diag: toml.Diagnostic = .{};
+    const doc = toml.parse(arena, source, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseError => return 0,
+    };
+    return definitionLine(doc, section, key);
+}
+
 pub const Config = struct {
     /// `project.name`, or `default_project_name` when the config omits it.
     project_name: []const u8,

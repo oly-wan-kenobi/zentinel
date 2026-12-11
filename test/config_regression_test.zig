@@ -491,3 +491,23 @@ test "regression: a read path may pass an in-root symlink, never one that leaves
     try expect(config.pathEscapesRoot(io, proj, "zentinel.toml"));
     try expect(config.pathEscapesRoot(io, proj, "pkglink"));
 }
+
+test "regression: a value diagnostic made after loading carries the path, the key's line and the key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "# ci\n[project]\nname = \"x\"\nroot = \"nope\"\n";
+    try expectEqualStrings(
+        "ci/zentinel.toml:4: could not open project.root nope: FileNotFound [project.root]",
+        try config.formatValueDiagnostic(a, "ci/zentinel.toml", source, "project", "root", "could not open project.root nope: FileNotFound"),
+    );
+    // A default value has no line; the section header's line is used when only
+    // the table is there, and nothing when the source does not parse.
+    try expectEqual(@as(usize, 2), try config.keyLine(a, source, "project", "include"));
+    try expectEqual(@as(usize, 0), try config.keyLine(a, source, "test", "commands"));
+    try expectEqual(@as(usize, 0), try config.keyLine(a, "[project\n", "project", "root"));
+    try expectEqualStrings(
+        "zentinel.toml: m [test.commands]",
+        try config.formatValueDiagnostic(a, "zentinel.toml", source, "test", "commands", "m"),
+    );
+}

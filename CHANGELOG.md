@@ -98,6 +98,14 @@ change between minor versions; breaking changes are called out here.
   `exclude = ["src/gen\\x.zig"]` did not exclude the file `src/gen\x.zig` and
   the same pattern in `include` selected nothing. A backslash is now a
   separator only on Windows, as `docs/CONFIG_SPEC.md` says.
+- **Config errors found after loading name the file, line and key too.**
+  `could not open project.root nope: FileNotFound`, `workspace sibling not
+  found beside the project root` and `run`'s `configured test command cannot
+  be parsed` named neither the config file nor the line, and `check`'s
+  escaping-pattern and invalid-command errors had no line. They now use the
+  one config diagnostic shape, e.g. `ci/zentinel.toml:5: invalid test command
+  syntax (metacharacter): zig build test | tee log [test.commands]`; `run`
+  rejects such a command before reading any source.
 - **A config or `project.root` reached through an in-root symlink is read.**
   A `zentinel.toml` linking to `ci/zentinel.toml`, a `--config` through a
   symlinked directory and a `project.root` naming an in-root link were all

@@ -1249,3 +1249,61 @@ test "regression: a symlink that leads out of the root is refused under the name
         try expectContains(rooted.stderr, "project.root must stay within the selected root");
     }
 }
+
+// --- Diagnostics from checks made after loading name the config line too ----------
+
+test "regression: project.root, sibling and test command errors name the config path, line and key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    try tmp.dir.createDirPath(io, "ci");
+
+    // A project.root that cannot be opened, for every command that opens it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\nroot = \"nope\"\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "list-mutants" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+        &.{ "--config", "ci/zentinel.toml", "doctest" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(out.stderr, "ci/zentinel.toml:3: could not open project.root nope: FileNotFound [project.root]");
+    }
+
+    // A missing workspace sibling, from check and from run.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\nworkspace_siblings = [\"../absent\"]\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(out.stderr, "ci/zentinel.toml:4: workspace sibling not found beside the project root: ../absent [project.workspace_siblings]");
+    }
+
+    // A test command the grammar rejects, from check and from run.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\n[test]\ncommands = [\"true\", \"zig build test | tee log\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_COMMAND");
+        try expectContains(out.stderr, "ci/zentinel.toml:5: invalid test command syntax (metacharacter): zig build test | tee log [test.commands]");
+        try expectAbsent(out.stderr, "[1/");
+    }
+
+    // report.output_dir reached through a symlink, from check.
+    if (!is_posix) return;
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "elsewhere", "outlink", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\n[report]\noutput_dir = \"outlink/r\"\n\n[test]\ncommands = [\"true\"]\n" });
+    const out = try zentinel(a, tmp.dir, &.{ "--config", "ci/zentinel.toml", "check" });
+    try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+    try expectContains(out.stderr, "ci/zentinel.toml:5: report.output_dir must stay within the project root (a path component is a symlink): outlink/r [report.output_dir]");
+}
