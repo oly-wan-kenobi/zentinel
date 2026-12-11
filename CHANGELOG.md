@@ -312,6 +312,14 @@ change between minor versions; breaking changes are called out here.
   the stub no longer tells you to add a test for a mutant that is already
   killed, and `privacy.redactions_applied` now records redactions made in
   `result.skip_reason`.
+- **A doctest fence on a list-item line is found.** A fence that starts a
+  list item's line (`- ```zig test`, `1. ```bash cli`) was not recognized, so
+  its closer opened a phantom block that swallowed the doctests after it
+  without a diagnostic. Such a fence now opens a block, and the item's content
+  indentation is removed from its lines, as CommonMark does. An info-less
+  fence that would still hide a doctest fence (a stray closer) is reported as
+  `ZNTL_DOCTEST_INVALID_BLOCK`, and parsing resumes after it so the doctests
+  below still run.
 
 ### Added
 

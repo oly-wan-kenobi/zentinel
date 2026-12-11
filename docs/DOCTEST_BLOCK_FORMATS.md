@@ -47,6 +47,8 @@ Tag rules (a fence that breaks one is an `invalid` case, never silently treated 
 - longer backtick fences are documentation-only until a future task explicitly extends parser support
 - a fence opens only when the backticks start the line (after optional indentation) and the info string contains no backtick, so an inline code span such as `` ```zig test`` `` in prose is not a fence
 - indentation before a fence is ignored, whatever its depth (a fence inside a list item is still a fence). The same amount of leading whitespace, at most, is removed from each content line.
+- a fence may also start a list item's line (`- ```zig test`, after `-`, `*`, `+`, `1.` or `1)` and at least one space). The marker and the spaces after it count as the fence's indentation, so the item's content indentation is removed from each content line, as CommonMark does. A list-item line never closes a fence.
+- a fence with no info string that encloses a line opening a doctest fence at least as long as itself is `invalid`: it is a stray closing fence whose opener was not recognized, and as documentation it would hide that doctest. The line is reported and parsing continues right after it, so the doctests below still run. A longer info-less fence that shows a shorter doctest fence as an example is documentation.
 - apart from that de-indentation, content is preserved exactly before normalization
 - a fence inside a blockquote (`>`) is not supported: one that carries doctest tags is `invalid`
 - fences inside an HTML comment (`<!-- ... -->`) are ignored

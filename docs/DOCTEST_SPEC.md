@@ -599,6 +599,7 @@ Invalid doctests include:
 - duplicate case labels in the same file, and labels that do not match the label pattern
 - unsupported fence tags, more than one kind or match mode on a fence, and a kind or match mode the fence language does not take (see `docs/DOCTEST_BLOCK_FORMATS.md`)
 - a doctest fence that is unterminated, closed with a different fence length, written with `~~~`, or placed inside a blockquote
+- a fence with no info string that would hide a doctest fence after it (a stray closing fence; see `docs/DOCTEST_BLOCK_FORMATS.md`)
 - CLI blocks that do not start with `zentinel`, or that hold more than one command line
 - expectation blocks without a producer, and expectation blocks whose `case:` label matches no producer
 - an expectation block after a producer that takes none (`zig`, `toml config`, a mutation example)

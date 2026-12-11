@@ -126,10 +126,10 @@ Rules:
 - Supported doctest fences use exactly three or four backticks.
 - the opening fence info string is split into language plus tags
 - a fence opens only at the start of a line (after optional indentation) and its info string contains no backtick, so an inline code span is never a fence
-- indentation outside fences is ignored; the indentation of the opening fence is removed from each content line
+- indentation outside fences is ignored; the indentation of the opening fence is removed from each content line. A fence that starts a list item's line takes the item's content indentation (marker plus spaces) as its indentation
 - apart from that de-indentation, fenced content is preserved exactly before normalization
 - `~~~` fences are code fences but never doctests; fences inside blockquotes are not supported; fences inside HTML comments are ignored
-- malformed fences (unterminated, mismatched fence length, unsupported tags or tag combinations, a doctest-tagged `~~~` or blockquoted fence) are reported as invalid doctest cases
+- malformed fences (unterminated, mismatched fence length, unsupported tags or tag combinations, a doctest-tagged `~~~` or blockquoted fence, an info-less stray fence that would hide a doctest fence) are reported as invalid doctest cases
 
 The parser must preserve:
 
