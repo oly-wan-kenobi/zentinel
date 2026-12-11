@@ -16,6 +16,7 @@ const context = @import("context.zig");
 const provider = @import("provider.zig");
 const redaction = @import("redaction.zig");
 const zig_policy = @import("../zig_version.zig");
+const config = @import("../config.zig");
 
 pub const Mode = provider.Mode;
 
@@ -189,7 +190,9 @@ pub const Settings = struct {
     config_mode: Mode,
     remote_allowed: bool,
     redact_patterns: []const []const u8 = &.{},
-    project_name: []const u8 = "zentinel",
+    /// The project the context names: `project.name`, else the project root
+    /// directory's name (`projectNameWithoutConfig`), never the tool's.
+    project_name: []const u8 = config.default_project_name,
     zig_version: []const u8 = zig_policy.supported_version,
     zentinel_version: []const u8 = "0.0.0",
     /// Configured source-context window (`ai.source_context_lines`): lines before/
@@ -269,6 +272,15 @@ pub fn sourceSnippet(arena: std.mem.Allocator, source: []const u8, span: context
         try lines.append(arena, if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line);
     }
     return lines.items;
+}
+
+/// The project name an AI context carries when no `zentinel.toml` exists:
+/// what an omitted `project.name` gives (docs/CONFIG_SPEC.md), the project
+/// root directory's basename, and `config.default_project_name` only when no
+/// basename is available. Never the tool's own name.
+pub fn projectNameWithoutConfig(root_basename: ?[]const u8) []const u8 {
+    const base = root_basename orelse return config.default_project_name;
+    return if (base.len == 0) config.default_project_name else base;
 }
 
 /// Resolve the effective provider mode from normalized config plus an optional

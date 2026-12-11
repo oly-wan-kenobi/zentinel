@@ -127,6 +127,8 @@ This example is a minimal valid payload shape. Do not use empty placeholder obje
 }
 ```
 
+`project.name` is the config's `project.name`. When there is none (no `zentinel.toml`, or one that omits the key), it is the project root directory's name, and `example` only when no directory name is available, as `docs/CONFIG_SPEC.md` defines for `project.name`.
+
 ## Flow Values
 
 Allowed `flow` values:

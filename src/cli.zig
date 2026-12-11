@@ -2079,7 +2079,6 @@ fn aiSettings(
         .config_mode = .disabled,
         .remote_allowed = false,
         .redact_patterns = &zentinel.ai.command.default_redact_patterns,
-        .project_name = zentinel.project_name,
         .zig_version = zig_label,
         .zentinel_version = zentinel.version,
     };
@@ -2092,7 +2091,9 @@ fn aiSettings(
                 return null;
             }
             // No config at the default path is the documented "AI disabled"
-            // default.
+            // default. With no `project.name`, the project is named after
+            // its root directory, as with a config that omits it.
+            settings.project_name = zentinel.ai.command.projectNameWithoutConfig(projectRootBasename(arena, io, dir, globals.root, "."));
             return .{ .settings = settings, .project_root = "." };
         },
         // One that is there but could not be read is not: it fails like it

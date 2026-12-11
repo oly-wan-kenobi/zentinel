@@ -406,6 +406,10 @@ change between minor versions; breaking changes are called out here.
   each survivor operator, and the counts. Every string is cut to 4096 bytes
   after redaction and every list to 256 items; the gate and the schema
   enforce both, and an over-long identifier is `ZNTL_AI_REPORT_INVALID`.
+- **Without a config, the AI context names the project, not the tool.** An
+  AI command in a project with no `zentinel.toml` sent `project.name`
+  `zentinel`. It is now the project root directory's name (`example` only
+  when none is available), as for a config that omits `project.name`.
 
 ### Added
 

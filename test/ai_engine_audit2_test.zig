@@ -1070,3 +1070,25 @@ test "the source policy is the same in both places and none carries no source" {
     try leaked.object.getPtr("source_context").?.object.put(a, "snippet", try parse(a, "[\"const x = 1;\"]"));
     try expectEqual(ctxmod.Violation.bad_constraint, ctxmod.validate(leaked));
 }
+
+// --- 6.7e: the context names the project, not the tool ----------------------
+
+test "without a config the context names the project's root directory, never zentinel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The rule an omitted `project.name` follows (docs/CONFIG_SPEC.md).
+    try expectEqualStrings("calc-lib", command.projectNameWithoutConfig("calc-lib"));
+    try expectEqualStrings(zentinel.config.default_project_name, command.projectNameWithoutConfig(null));
+    try expectEqualStrings(zentinel.config.default_project_name, command.projectNameWithoutConfig(""));
+
+    // Settings that name no project fall back to the same default, not to
+    // the tool's name.
+    const report = try parse(a, mutation_report);
+    const s = command.Settings{ .ai_enabled = true, .config_mode = .stub, .remote_allowed = false };
+    const prompt = try command.buildPromptValue(a, .explain, .stub, command.resolveMutant(report, "1").?, report, s);
+    const name = prompt.object.get("context").?.object.get("project").?.object.get("name").?.string;
+    try expectEqualStrings(zentinel.config.default_project_name, name);
+    try expect(!std.mem.eql(u8, name, "zentinel"));
+}
