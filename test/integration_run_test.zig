@@ -1569,9 +1569,18 @@ fn writeScriptProject(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, script:
 
 /// Run the built binary (`run --report json`) with `dir` as its project root.
 fn runProjectIn(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !ScriptRun {
+    return runProjectAs(a, io, dir, &.{});
+}
+
+/// `runProjectIn`, with the binary started through `prefix` (see
+/// `permissionsEnforcedPrefix`).
+fn runProjectAs(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const []const u8) !ScriptRun {
     const start = std.Io.Clock.Timestamp.now(io, .awake);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, prefix);
+    try argv.appendSlice(a, &.{ try exePath(a), "run", "--report", "json" });
     const result = try std.process.run(a, io, .{
-        .argv = &.{ try exePath(a), "run", "--report", "json" },
+        .argv = argv.items,
         .cwd = .{ .dir = dir },
         .stdout_limit = read_limit,
         .stderr_limit = read_limit,
@@ -1589,6 +1598,24 @@ fn runProjectIn(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !ScriptRun {
         return err;
     };
     return .{ .exit_code = exit_code, .took_ms = @intCast(@divTrunc(took_ns, std.time.ns_per_ms)), .report = report, .stderr = result.stderr };
+}
+
+/// The argv prefix that starts the built binary as a process for which file
+/// permissions hold, so that a read-only or unreadable file behaves as it does
+/// for any ordinary user: none when they already hold for this process, and
+/// `capsh` dropping the capabilities that let root ignore them otherwise (tests
+/// running as root in a container). Null when neither is possible.
+fn permissionsEnforcedPrefix(io: std.Io, dir: std.Io.Dir) !?[]const []const u8 {
+    try dir.writeFile(io, .{ .sub_path = "perm_probe", .data = "" });
+    defer dir.deleteFile(io, "perm_probe") catch {};
+    try dir.setFilePermissions(io, "perm_probe", std.Io.File.Permissions.fromMode(0), .{});
+    if (dir.openFile(io, "perm_probe", .{})) |f| {
+        f.close(io);
+    } else |_| return &.{};
+    const capsh = "/usr/sbin/capsh";
+    if (@import("builtin").os.tag != .linux) return null;
+    std.Io.Dir.accessAbsolute(io, capsh, .{}) catch return null;
+    return &.{ capsh, "--drop=cap_dac_override,cap_dac_read_search", "--", "-c", "exec \"$0\" \"$@\"" };
 }
 
 fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeout_ms: u32) !ScriptRun {
@@ -1921,4 +1948,438 @@ test "regression: a .zig-cache symlink that leaves the project stops the run and
         try expectEqualStrings("keep.txt", entry.name);
     }
     try expectEqual(@as(usize, 1), entries);
+}
+
+// --- Concurrent runs in one project -----------------------------------------------
+
+/// Poll until `path` exists under `dir`, or fail after `limit_ms`.
+fn waitForFile(io: std.Io, dir: std.Io.Dir, path: []const u8, limit_ms: u32) !void {
+    var waited: u32 = 0;
+    while (waited < limit_ms) : (waited += 50) {
+        if (dir.access(io, path, .{})) |_| return else |_| {}
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.MarkerNeverAppeared;
+}
+
+// A starting run used to delete every other `run_*` workspace container,
+// including one whose commands were still running in it. The first run's
+// commands then failed in a deleted directory: its baseline failed, or its
+// mutants were reported `killed` and the false kills were cached.
+test "regression: a second run in the same project leaves the first run's workspaces alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "signals");
+    var project = try tmp.dir.openDir(io, "project", .{ .iterate = true });
+    defer project.close(io);
+
+    // The first run's suite says it has started, waits for the go-ahead, then
+    // reads a file from its working directory. Its result does not depend on
+    // the mutation, so its one mutant survives -- unless the workspace it runs
+    // in disappears underneath it.
+    const started = try absTmpPath(a, tmp, "signals/started");
+    const go = try absTmpPath(a, tmp, "signals/go");
+    try writeScriptProject(a, io, project, try a.print(
+        \\touch "{s}"
+        \\while [ ! -f "{s}" ]; do sleep 0.05; done
+        \\test -f data.txt
+        \\
+    , .{ started, go }), 120000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "x\n" });
+    // The second run uses a suite that finishes at once.
+    try project.writeFile(io, .{ .sub_path = "quick.toml", .data = "[project]\nname = \"q\"\n\n[mutators]\nenabled = [\"arithmetic_add_sub\"]\n\n[test]\ncommands = [\"true\"]\nselection = \"all\"\n" });
+
+    const exe = try exePath(a);
+    var first = try std.process.spawn(io, .{
+        .argv = &.{ exe, "run", "--quiet", "--output", "first.json" },
+        .cwd = .{ .dir = project },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    // Whatever happens, let the first run finish and reap it.
+    defer if (!reaped) {
+        tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" }) catch {};
+        _ = first.wait(io) catch {};
+    };
+
+    // The first run's baseline is now running inside its workspace container.
+    try waitForFile(io, tmp.dir, "signals/started", 60_000);
+
+    // A complete second run in the same project, while the first is in flight.
+    const second = try std.process.run(a, io, .{
+        .argv = &.{ exe, "--config", "quick.toml", "run", "--quiet", "--output", "second.json" },
+        .cwd = .{ .dir = project },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(second, 0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" });
+    const term = try first.wait(io);
+    reaped = true;
+    try expect(term == .exited);
+    const bytes = try project.readFileAlloc(io, "first.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try expectEqualStrings("passed", baselineCommand(report).get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(report));
+    try expectEqual(@as(u8, 0), term.exited);
+}
+
+// Every workspace used to be copied from the live project when it was created,
+// while the cache key was computed once at the start. A file saved during a run
+// (an editor, a `git checkout`) reached every later mutant workspace, and the
+// verdicts it produced were cached under the key of the tree before the edit.
+test "regression: a file edited while a run is going reaches none of its workspaces" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "signals");
+    var project = try tmp.dir.openDir(io, "project", .{ .iterate = true });
+    defer project.close(io);
+
+    // The suite passes while data.txt holds 1, whatever the mutation does, so
+    // its one mutant survives -- in a copy of the tree the run started with.
+    const started = try absTmpPath(a, tmp, "signals/started");
+    const go = try absTmpPath(a, tmp, "signals/go");
+    try writeScriptProject(a, io, project, try a.print(
+        \\touch "{s}"
+        \\while [ ! -f "{s}" ]; do sleep 0.05; done
+        \\test "$(cat data.txt)" = 1
+        \\
+    , .{ started, go }), 120000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "1\n" });
+
+    const exe = try exePath(a);
+    var run = try std.process.spawn(io, .{
+        .argv = &.{ exe, "run", "--quiet", "--output", "out.json" },
+        .cwd = .{ .dir = project },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) {
+        tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" }) catch {};
+        _ = run.wait(io) catch {};
+    };
+
+    // The baseline is running; the mutant's workspace does not exist yet.
+    try waitForFile(io, tmp.dir, "signals/started", 60_000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" });
+
+    const term = try run.wait(io);
+    reaped = true;
+    try expect(term == .exited);
+    const bytes = try project.readFileAlloc(io, "out.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try expectEqualStrings("passed", baselineCommand(report).get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(report));
+    try expectEqual(@as(u8, 0), term.exited);
+}
+
+// `--output ci.json` inside the project put the previous run's report into the
+// tree the cache key was computed from, so every run had a new key and the
+// cache never hit, the example docs/CLI_SPEC.md gives included.
+test "regression: a report written with --output inside the project does not defeat the result cache" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    const exe = try exePath(a);
+    for (0..2) |_| {
+        const result = try std.process.run(a, io, .{
+            .argv = &.{ exe, "run", "--quiet", "--output", "ci.json" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdout_limit = read_limit,
+            .stderr_limit = read_limit,
+        });
+        try expectExit(result, 0);
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "ci.json", a, read_limit);
+    try expect(std.mem.find(u8, bytes, "\"hits\": 1") != null);
+}
+
+/// A project whose suite reads `../shared/zig-out/mode` through
+/// `project.workspace_siblings`: in `strict` mode it checks the source, so the
+/// one `+` -> `-` mutant is killed; otherwise it passes, and the mutant survives.
+fn writeSiblingProject(a: std.mem.Allocator, io: std.Io, repo: std.Io.Dir, script_tail: []const u8) !void {
+    try repo.createDirPath(io, "shared/zig-out");
+    try repo.createDirPath(io, "proj");
+    var proj = try repo.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try writeScriptProject(a, io, proj, try a.print(
+        \\if [ "$(cat ../shared/zig-out/mode)" = strict ]; then grep -q "a + b" src/calc.zig || exit 1; fi
+        \\{s}
+        \\exit 0
+        \\
+    , .{script_tail}), 30000);
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "siblings"
+        \\workspace_siblings = ["../shared"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh tools/check.sh"]
+        \\selection = "all"
+        \\
+    });
+}
+
+fn runSiblingProject(a: std.mem.Allocator, io: std.Io, repo: std.Io.Dir) !std.json.Value {
+    var proj = try repo.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run" },
+        .cwd = .{ .dir = proj },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+    const bytes = try proj.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit);
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+}
+
+fn cacheHits(report: std.json.Value) i64 {
+    return report.object.get("diagnostics").?.object.get("cache").?.object.get("hits").?.integer;
+}
+
+// The key hashed a workspace sibling the way a workspace copy is made, skipping
+// its `zig-out`, but the sibling is linked, not copied: a test reads all of it.
+test "regression: a change under a workspace sibling's zig-out invalidates the cached verdict" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeSiblingProject(a, io, tmp.dir, "");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "lax\n" });
+    try expectEqualStrings("survived", try onlyMutantStatus(try runSiblingProject(a, io, tmp.dir)));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "strict\n" });
+    const strict = try runSiblingProject(a, io, tmp.dir);
+    try expectEqualStrings("killed", try onlyMutantStatus(strict));
+    try expectEqual(@as(i64, 0), cacheHits(strict));
+}
+
+// Workspaces read a sibling live, so a sibling that changes during a run makes
+// its verdicts come from content the key, taken at the start, does not
+// describe. Such a run stores nothing.
+test "regression: a run during which a workspace sibling changes stores no results" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Every command run appends to a file in the sibling.
+    try writeSiblingProject(a, io, tmp.dir, "echo ran >> ../shared/runs.log");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "lax\n" });
+    _ = try runSiblingProject(a, io, tmp.dir);
+
+    // The sibling is back to the state the first run started from, so a stored
+    // verdict would be served under the same key.
+    try tmp.dir.deleteFile(io, "shared/runs.log");
+    try expectEqual(@as(i64, 0), cacheHits(try runSiblingProject(a, io, tmp.dir)));
+}
+
+// The same-file preflight ran in the baseline workspace, after the configured
+// command had left its outputs there. The narrowed `zig test` passed only
+// because of them, then failed in every fresh mutant workspace, so the mutant
+// of `untested`, which no test covers, was reported killed.
+test "regression: the same-file selection preflight runs in a fresh workspace, not where the baseline ran" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "preflight-fresh"
+        \\include = ["src/**/*.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub", "arithmetic_mul_div"]
+        \\
+        \\[test]
+        \\commands = ["sh tools/build.sh"]
+        \\selection = "same_file_then_package"
+        \\
+    });
+    // Like a build step that installs a fixture before running the tests.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/build.sh", .data =
+        \\mkdir -p zig-out && echo 5 > zig-out/data.txt || exit 1
+        \\exec zig test src/calc.zig
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data =
+        \\const std = @import("std");
+        \\pub fn add(a: i64, b: i64) i64 {
+        \\    return a + b;
+        \\}
+        \\pub fn untested(a: i64, b: i64) i64 {
+        \\    return a * b;
+        \\}
+        \\test "add" {
+        \\    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "zig-out/data.txt", std.testing.allocator, .limited(100));
+        \\    defer std.testing.allocator.free(text);
+        \\    const want = try std.fmt.parseInt(i64, std.mem.trim(u8, text, "\n"), 10);
+        \\    try std.testing.expectEqual(want, add(2, 3));
+        \\}
+        \\
+    });
+
+    const run = try runProjectIn(a, io, tmp.dir);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    var killed: usize = 0;
+    var survived: usize = 0;
+    for (run.report.object.get("mutants").?.array.items) |m| {
+        const status = m.object.get("result").?.object.get("status").?.string;
+        if (std.mem.eql(u8, status, "killed")) killed += 1;
+        if (std.mem.eql(u8, status, "survived")) survived += 1;
+        // The narrowed command failed its preflight in a fresh workspace, so
+        // the configured command classified the mutant.
+        const selection = m.object.get("test_selection").?.object;
+        try expect(selection.get("fallback_used").?.bool);
+        const preflight = selection.get("preflight_commands").?.array.items[0].object;
+        try expectEqualStrings("failed", preflight.get("status").?.string);
+    }
+    try expectEqual(@as(usize, 1), killed);
+    try expectEqual(@as(usize, 1), survived);
+}
+
+// The workspace copy keeps a source's permissions, and the patched bytes were
+// written by opening that copy for writing: a read-only source made every one
+// of its mutants `invalid` and the run exit 4.
+test "regression: a read-only source is mutated in its workspace copy, not reported invalid" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    // The check fails once the source no longer says `a + b`: the mutant is
+    // killed only if its patched bytes reached the workspace.
+    try writeScriptProject(a, io, tmp.dir,
+        \\grep -q 'a + b' src/calc.zig || exit 1
+        \\exit 0
+        \\
+    , 30000);
+    try tmp.dir.setFilePermissions(io, "src/calc.zig", std.Io.File.Permissions.fromMode(0o444), .{});
+
+    const run = try runProjectAs(a, io, tmp.dir, prefix);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("killed", try onlyMutantStatus(run.report));
+}
+
+// One unreadable file or directory anywhere in the project stopped the run
+// with exit 4 and a bare `AccessDenied`. Outside the sources it is now left
+// out, with a warning naming it; a test that needs it fails the baseline.
+test "regression: an unreadable file or directory outside the sources is left out with a warning naming it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    const none = std.Io.File.Permissions.fromMode(0);
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/private.txt", .data = "secret\n" });
+    try tmp.dir.setFilePermissions(io, "docs/private.txt", none, .{});
+    try tmp.dir.createDirPath(io, "locked/inner");
+    try tmp.dir.setFilePermissions(io, "locked", none, .{});
+    defer tmp.dir.setFilePermissions(io, "locked", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+    const run = try runProjectAs(a, io, tmp.dir, prefix);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+    try expect(std.mem.indexOf(u8, run.stderr, "warning: docs/private.txt is not readable") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "warning: locked is not readable") != null);
+}
+
+test "an unreadable source stops the run with a coded error naming it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    try tmp.dir.setFilePermissions(io, "src/calc.zig", std.Io.File.Permissions.fromMode(0), .{});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, prefix);
+    try argv.appendSlice(a, &.{ try exePath(a), "run" });
+    const result = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .dir = tmp.dir }, .stdout_limit = read_limit, .stderr_limit = read_limit });
+    try expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try expect(std.mem.indexOf(u8, result.stderr, "ZNTL_SOURCE_READ_FAILED") != null);
+    try expect(std.mem.indexOf(u8, result.stderr, "src/calc.zig") != null);
+}
+
+// The hint that names `project.workspace_siblings` was printed only when the
+// copy left nothing out, which never happened: the root `.zig-cache` holding
+// the run's own workspaces was always listed as left out instead.
+test "regression: a test that reads beside the project root is pointed at project.workspace_siblings" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "beside.txt", .data = "7\n" });
+    try tmp.dir.createDirPath(io, "proj");
+    var proj = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer proj.close(io);
+    try writeScriptProject(a, io, proj, "test -f ../beside.txt || exit 1\n", 30000);
+
+    const run = try runProjectIn(a, io, proj);
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expect(std.mem.indexOf(u8, run.stderr, "passes in the project root but fails in an unmutated workspace copy") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "nothing inside the project root was left out of the copy") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "`project.workspace_siblings`") != null);
 }

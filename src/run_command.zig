@@ -64,12 +64,19 @@ pub const ResultStore = struct {
     ctx: *anyopaque,
     getFn: *const fn (ctx: *anyopaque, key: []const u8) ?[]const u8,
     putFn: *const fn (ctx: *anyopaque, key: []const u8, bytes: []const u8) void,
+    /// Deletes the entry under a key; called for an entry that is not a valid
+    /// result (`deserializeCachedResult`), so it is not read again by every
+    /// later run whose fresh verdict is not stored over it. Optional.
+    removeFn: ?*const fn (ctx: *anyopaque, key: []const u8) void = null,
 
     pub fn get(self: ResultStore, key: []const u8) ?[]const u8 {
         return self.getFn(self.ctx, key);
     }
     pub fn put(self: ResultStore, key: []const u8, bytes: []const u8) void {
         self.putFn(self.ctx, key, bytes);
+    }
+    pub fn remove(self: ResultStore, key: []const u8) void {
+        if (self.removeFn) |f| f(self.ctx, key);
     }
 };
 
@@ -121,12 +128,36 @@ pub const Options = struct {
     /// Adapter-injected per-mutant progress sink (stderr in the binary). Never
     /// set by `parseArgs`; the adapter leaves it null under `--quiet`.
     progress: ?Progress = null,
+    /// Adapter-injected fresh workspaces for the same-file selection preflight
+    /// (docs/TEST_SELECTION.md). Never set by `parseArgs`. `null` (unit tests
+    /// with a mock executor) runs the preflight through the baseline executor.
+    preflight_workspaces: ?PreflightWorkspaces = null,
     /// `--config <path>` / `--root <path>` written after `run` (docs/CLI_SPEC.md,
     /// docs/CONFIG_SPEC.md). The adapter folds them into the leading globals with
     /// `mergeLocalGlobals`; the deterministic run never reads them.
     local_config: ?[]const u8 = null,
     local_root: ?[]const u8 = null,
 };
+
+/// Where a same-file selection preflight runs. A generated command is judged
+/// in fresh mutant workspaces, so its preflight must run in a fresh unmutated
+/// one too: run in the baseline workspace it would see whatever the configured
+/// commands left there (a `zig-out` file a build step installed, say), pass only
+/// because of it, then fail in every mutant workspace and "kill" every mutant of
+/// the file whatever the mutation. The binary copies each one from the run's
+/// snapshot, exactly as it copies mutant workspaces.
+pub const PreflightWorkspaces = struct {
+    ctx: *anyopaque,
+    /// Create a fresh unmutated workspace and return an executor that runs
+    /// commands in it, or null when it could not be created.
+    openFn: *const fn (ctx: *anyopaque) ?runner.Executor,
+    /// Remove the workspace the last successful `openFn` created.
+    closeFn: *const fn (ctx: *anyopaque) void,
+};
+
+/// `skip_reason` of the one preflight entry recorded when the preflight's
+/// workspace could not be created; the selection then falls back.
+pub const preflight_workspace_skip_reason = "the selection preflight workspace could not be created";
 
 /// Observation metadata supplied by the caller. Normalized in snapshots/tests.
 pub const Observation = struct {
@@ -141,10 +172,12 @@ pub const Observation = struct {
     /// Hash of the minimal command environment actually used for execution.
     environment_hash: []const u8 = "",
     /// Hex SHA-256 of every input a mutant's workspace can observe beyond the
-    /// discovered sources: the full workspace copy (tests, build.zig, helpers,
-    /// data files) and the contents of `project.workspace_siblings`. Computed by
-    /// the adapter (src/cli.zig, worker_pool.hashProjectTree) and folded into the
-    /// result-cache `project_hash`, so editing a test invalidates cached verdicts.
+    /// discovered sources: the run's snapshot of the project, which every
+    /// workspace is copied from (tests, build.zig, helpers, data files), and
+    /// everything readable through `project.workspace_siblings`. Computed by
+    /// the adapter (src/cli.zig: the snapshot digest and
+    /// worker_pool.siblingsDigest) and folded into the result-cache
+    /// `project_hash`, so editing a test invalidates cached verdicts.
     /// Empty only where no workspace exists (unit tests with a mock executor).
     workspace_inputs_hash: []const u8 = "",
     duration_ms: u64 = 0,
@@ -358,6 +391,9 @@ pub const RunError = error{
     InvalidCandidate,
     InvalidCommand,
     SourceFileMissing,
+    /// `--mutant <id>` names no mutant of this run (after the operator filter
+    /// and the diff scope); detected before the baseline runs.
+    UnknownMutant,
 } || std.mem.Allocator.Error;
 
 pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidReportFormat, InvalidJobs, InvalidMode, BackendNotInRun, ConflictingOptions, DuplicateOption };
@@ -568,6 +604,18 @@ pub fn run(
     const matrix_modes = try safety_modes.matrixModes(arena, cfg.zig_modes, options.mode_override);
     const multi_mode = matrix_modes.len > 1;
 
+    // `--mutant <id>` asks for one mutant: one that does not exist (a typo, a
+    // display number instead of an ID, a mutant the scope excludes) is a usage
+    // error, found before the baseline spends a full test run on a run that
+    // can only report 0 mutants. The candidates generated here are reused
+    // below, so every file is still parsed once.
+    var early_generated: ?GeneratedCandidates = null;
+    if (options.mutant_filter != null) {
+        const g = try generateCandidates(arena, cfg, files, options);
+        if (g.mutants.len == 0) return error.UnknownMutant;
+        early_generated = g;
+    }
+
     // Baseline, in every mode mutants will run in: a mutant is only `killed` in a
     // mode where the unmutated tests are green.
     const baseline = runner.runBaselineModes(arena, baseline_executor, cfg.test_commands, obs.project_root, matrix_modes) catch |err| switch (err) {
@@ -575,8 +623,14 @@ pub fn run(
         error.InvalidCommand => return error.InvalidCommand,
     };
 
+    // Whether results are served from and stored to the injected store: only
+    // with an enabled cache and a single-mode run (see the reuse phase below).
+    // Known before the baseline, so a failed baseline reports the store's
+    // real mode too.
+    const reuse_enabled = options.result_cache != null and !no_cache and !multi_mode;
+
     if (baseline.status != .passed) {
-        const meta = buildCacheMetadata(&.{}, no_cache, obs.zig_cache_namespace, false, 0);
+        const meta = buildCacheMetadata(&.{}, no_cache, obs.zig_cache_namespace, reuse_enabled, 0, 0);
         return .{
             .exit_code = 3,
             .report = .{
@@ -592,15 +646,16 @@ pub fn run(
 
     // Generate candidates over the discovered files, then filter. The single parse
     // per file also yields each file's same-file tests, reused by selection.
-    const generated = try generateCandidates(arena, cfg, files, options);
+    const generated = early_generated orelse try generateCandidates(arena, cfg, files, options);
     const candidates = generated.mutants;
 
     const strategy = strategyFromConfig(cfg.test_selection);
 
     // Phase A (serial): resolve per-file selection -- including the unmutated
-    // generated-command preflight, which must run serially through the baseline
-    // executor -- and assemble one deterministic job per mutant. Selection state
-    // and the baseline executor are only touched here, never on a worker thread.
+    // generated-command preflight, which runs serially in a fresh preflight
+    // workspace -- and assemble one deterministic job per mutant. Selection state,
+    // the preflight workspaces and the baseline executor are only touched here,
+    // never on a worker thread.
     var file_cache: std.ArrayList(FileSelection) = .empty;
     // The resolution + selection specs are a pure function of the file (and the
     // run-constant config), so memoize them per file instead of recomputing for
@@ -616,7 +671,7 @@ pub fn run(
             for (spec_cache.items) |c| {
                 if (std.mem.eql(u8, c.file, candidate.file)) break :blk c;
             }
-            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, obs.project_root, matrix_modes);
+            const fsel = try selectionForFile(arena, &file_cache, strategy, candidate.file, &generated.same_file_tests, cfg.test_commands, baseline_executor, options.preflight_workspaces, obs.project_root, matrix_modes);
             const resolution = try test_selection.resolve(arena, strategy, candidate.file, fsel.same_file_tests, cfg.test_commands, fsel.preflights, fsel.generated_in_baseline);
             const specs = try commandSpecsForSelection(arena, resolution.commands, candidate.file);
             const computed = FileSpec{ .file = candidate.file, .resolution = resolution, .specs = specs };
@@ -662,17 +717,20 @@ pub fn run(
     // a hit fills `results[i]` directly and skips both Phase B and Phase B.5 for
     // that mutant. SOUNDNESS: the configured-suite reverify remains the survivor
     // authority -- it is what was stored -- and an unreadable/stale/non-terminal
-    // entry deserializes to null and is treated as a miss, never served.
+    // or otherwise invalid entry deserializes to null, is treated as a miss and is
+    // removed from the store, never served.
     const hits = try arena.alloc(bool, jobs.len);
     @memset(hits, false);
     var hit_count: u64 = 0;
-    const reuse_enabled = options.result_cache != null and !no_cache and !multi_mode;
     if (reuse_enabled) {
         const store = options.result_cache.?;
         for (job_keys, 0..) |maybe_key, ji| {
             const key = maybe_key orelse continue;
             const bytes = store.get(key) orelse continue;
-            const served = deserializeCachedResult(arena, bytes, mode) orelse continue;
+            const served = deserializeCachedResult(arena, bytes, mode, jobs[ji].candidate.id) orelse {
+                store.remove(key);
+                continue;
+            };
             results[ji] = served;
             hits[ji] = true;
             hit_count += 1;
@@ -819,7 +877,7 @@ pub fn run(
 
     const exit_code = exitCodeFor(summary, options.fail_on_survivors);
 
-    const cache_meta = buildCacheMetadata(try result_keys.toOwnedSlice(arena), no_cache, obs.zig_cache_namespace, reuse_enabled, hit_count);
+    const cache_meta = buildCacheMetadata(try result_keys.toOwnedSlice(arena), no_cache, obs.zig_cache_namespace, reuse_enabled, hit_count, jobs.len - hit_count);
     return .{
         .exit_code = exit_code,
         .report = .{
@@ -893,17 +951,13 @@ fn serializeCachedResult(arena: std.mem.Allocator, result: mutant_runner.Mutatio
     return std.json.Stringify.valueAlloc(arena, entry, .{});
 }
 
-/// Reconstruct a `MutationResult` from a persisted entry, or null when the bytes
-/// are unreadable, carry an unexpected schema, or hold a non-terminal verdict.
-/// Any of those is treated as a miss: a corrupt or stale entry can never be served
-/// as a verdict. `mode` is the run's primary mode; an entry whose recorded mode
-/// disagrees is rejected (the key encodes the primary mode, so this is a
-/// belt-and-braces guard against a hand-edited or stale store).
-fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: report.Mode) ?mutant_runner.MutationResult {
+/// Reconstruct a `MutationResult` from a persisted entry for mutant
+/// `mutant_id` in the run's primary `mode`, or null when the entry is not one
+/// this version could have stored for it (`cachedEntryValid`). Null is a miss:
+/// a corrupt, stale or hand-edited entry can never be served as a verdict.
+fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: report.Mode, mutant_id: []const u8) ?mutant_runner.MutationResult {
     const entry = std.json.parseFromSliceLeaky(CachedResult, arena, bytes, .{}) catch return null;
-    if (!std.mem.eql(u8, entry.schema_version, cached_result_schema)) return null;
-    if (entry.mode != mode) return null;
-    if (!cacheableOutcome(entry.status)) return null;
+    if (!cachedEntryValid(entry, mode, mutant_id)) return null;
     return .{
         .mutant_id = entry.mutant_id,
         .status = entry.status,
@@ -913,6 +967,51 @@ fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: re
         .evidence = entry.evidence,
         .skip_reason = entry.skip_reason,
     };
+}
+
+/// Whether a parsed entry is one `serializeCachedResult` could have written for
+/// `mutant_id` in `mode`: the current schema, a terminal verdict from command
+/// evidence, well-formed mutant command results, and a status that is exactly
+/// what those commands classify to. The verdict is recomputed, never taken on
+/// trust: a `survived` edited to `killed` would otherwise be served (a killed
+/// mutant whose every command passed), and a malformed command (a `baseline`
+/// phase, an empty argv) would make every report that serves it fail its
+/// schema. The key encodes the mode and the mutant, so a mismatch on either
+/// means a stale or foreign entry.
+fn cachedEntryValid(entry: CachedResult, mode: report.Mode, mutant_id: []const u8) bool {
+    if (!std.mem.eql(u8, entry.schema_version, cached_result_schema)) return false;
+    if (entry.mode != mode) return false;
+    if (!std.mem.eql(u8, entry.mutant_id, mutant_id)) return false;
+    if (!cacheableOutcome(entry.status)) return false;
+    if (entry.classifier_source != .runner_command_evidence) return false;
+    if (entry.skip_reason != null) return false;
+    if (entry.commands.len == 0) return false;
+    for (entry.commands) |c| {
+        if (!cachedCommandValid(c)) return false;
+    }
+    return mutant_runner.classifyFromCommands(mutant_id, mode, entry.commands).status == entry.status;
+}
+
+/// One stored mutant command result: the shape `runner.classifyCommand` and
+/// the fail-fast skip produce, which `report.validate` requires of a mutant.
+fn cachedCommandValid(c: report.CommandResult) bool {
+    if (c.phase != .mutant or c.command.shell) return false;
+    if (c.command.original.len == 0) return false;
+    if (c.command.argv.len == 0 or c.command.argv[0].len == 0) return false;
+    const kind_matches = switch (c.status) {
+        .passed => c.failure_kind == .none and c.exit_code != null and c.exit_code.? == 0,
+        .failed => c.failure_kind == .compile_error or c.failure_kind == .test_failure,
+        .timeout => c.failure_kind == .timeout,
+        .compiler_crash => c.failure_kind == .compiler_crash,
+        .skipped => c.failure_kind == .skipped,
+    };
+    if (!kind_matches) return false;
+    if (c.timed_out != (c.status == .timeout)) return false;
+    if (c.status == .skipped) {
+        const reason = c.skip_reason orelse return false;
+        return reason.len != 0;
+    }
+    return c.skip_reason == null;
 }
 
 fn baseRun(obs: Observation, status: report.RunStatus) report.Run {
@@ -1013,13 +1112,15 @@ pub fn firstBackendParseFailure(arena: std.mem.Allocator, files: []const FileSou
 /// and `hits` counts the served verdicts. With the cache enabled but no store
 /// wired, `reuse` is false, so the mode stays `metadata_only` and `hits` is 0 --
 /// byte-identical to the prior metadata-only behavior.
-fn buildCacheMetadata(result_keys: []const cache.ResultKey, no_cache: bool, namespace: []const u8, reuse: bool, hits: u64) cache.Metadata {
+/// `hits` mutants were served from the store and `misses` computed fresh.
+fn buildCacheMetadata(result_keys: []const cache.ResultKey, no_cache: bool, namespace: []const u8, reuse: bool, hits: u64, misses: u64) cache.Metadata {
     return .{
         .enabled = !no_cache,
         .mode = if (no_cache) .disabled else if (reuse) .read_write else .metadata_only,
         .result_keys = if (no_cache) &.{} else result_keys,
         .build_cache = .{ .namespace = namespace, .isolated = true },
         .hits = if (no_cache) 0 else hits,
+        .misses = if (no_cache) 0 else misses,
     };
 }
 
@@ -1189,12 +1290,15 @@ pub var ast_parse_count: usize = 0;
 /// Compute (and cache) the selection inputs for `file`. When the strategy uses
 /// same-file tests and the generated `zig test <file>` command is not already a
 /// baseline command, this runs the generated command against the UNMUTATED
-/// project through the baseline executor and records the preflight evidence, so
-/// a generated command must pass an unmutated preflight before it classifies a
-/// mutant (docs/TEST_SELECTION.md). Like the baseline, the preflight runs in every
-/// evaluated mode (canonical order, with the mutant commands' optimize flag) and
-/// stops at the first non-passing mode: a command red in some mode before any
-/// mutation cannot be evidence about a mutant in that mode.
+/// project and records the preflight evidence, so a generated command must pass
+/// an unmutated preflight before it classifies a mutant (docs/TEST_SELECTION.md).
+/// The preflight runs in a fresh workspace from `preflight_workspaces` (one per
+/// file, as a mutant's modes share one workspace), never where the baseline ran;
+/// without it (unit tests) it runs through the baseline executor. Like the
+/// baseline, the preflight runs in every evaluated mode (canonical order, with
+/// the mutant commands' optimize flag) and stops at the first non-passing mode: a
+/// command red in some mode before any mutation cannot be evidence about a mutant
+/// in that mode.
 fn selectionForFile(
     arena: std.mem.Allocator,
     sel_cache: *std.ArrayList(FileSelection),
@@ -1203,6 +1307,7 @@ fn selectionForFile(
     same_file_tests_by_file: *const std.StringHashMap([]const report.SelectedTest),
     configured: []const []const u8,
     baseline_executor: runner.Executor,
+    preflight_workspaces: ?PreflightWorkspaces,
     cwd: []const u8,
     modes: []const report.Mode,
 ) std.mem.Allocator.Error!FileSelection {
@@ -1224,12 +1329,25 @@ fn selectionForFile(
     var preflights: std.ArrayList(report.CommandResult) = .empty;
     if (same_file_enabled and same_file_tests.len > 0 and !generated_in_baseline) {
         const base_argv = try test_selection.generatedCommandArgv(arena, file);
-        for (modes) |mode| {
-            const argv = try safety_modes.argvForMode(arena, base_argv, mode);
-            const result = try runPreflight(arena, baseline_executor, generated, argv, cwd);
-            try preflights.append(arena, result);
-            // Fail-fast: one non-passing mode already forces the fallback.
-            if (result.status != .passed) break;
+        var executor: ?runner.Executor = baseline_executor;
+        var opened: ?PreflightWorkspaces = null;
+        if (preflight_workspaces) |pw| {
+            executor = pw.openFn(pw.ctx);
+            if (executor != null) opened = pw;
+        }
+        defer if (opened) |pw| pw.closeFn(pw.ctx);
+        if (executor) |e| {
+            for (modes) |mode| {
+                const argv = try safety_modes.argvForMode(arena, base_argv, mode);
+                const result = try runPreflight(arena, e, generated, argv, cwd);
+                try preflights.append(arena, result);
+                // Fail-fast: one non-passing mode already forces the fallback.
+                if (result.status != .passed) break;
+            }
+        } else {
+            // No unmutated workspace to run it in: the generated command has no
+            // preflight evidence, so the selection falls back.
+            try preflights.append(arena, skippedPreflight(generated, try safety_modes.argvForMode(arena, base_argv, modes[0]), cwd));
         }
     }
 
@@ -1248,6 +1366,21 @@ fn contains(haystack: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
+}
+
+/// The preflight entry recorded when its workspace could not be created.
+fn skippedPreflight(original: []const u8, argv: []const []const u8, cwd: []const u8) report.CommandResult {
+    return .{
+        .command = .{ .original = original, .argv = argv, .cwd = cwd },
+        .phase = .selection_preflight,
+        .status = .skipped,
+        .exit_code = null,
+        .timed_out = false,
+        .failure_kind = .skipped,
+        .duration_ms = 0,
+        .evidence = .{},
+        .skip_reason = preflight_workspace_skip_reason,
+    };
 }
 
 /// Run the generated selected command against the unmutated project and classify

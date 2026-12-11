@@ -159,7 +159,14 @@ Mitigations that exist now:
 - Scoped `include` globs and operator selection keep the mutant count down.
 - The result cache skips unchanged mutants on re-runs (single-mode runs). A
   mutant is re-run whenever anything its workspace can see changes, including
-  tests and build files. `--no-cache` or `cache.enabled = false` turns it off.
+  tests and build files: the key is the digest of the snapshot of the project
+  that every workspace of a run is copied from, plus everything readable
+  through a `project.workspace_siblings` link. zentinel's own outputs
+  (`cache.directory`, `report.output_dir`, `--output`) are neither copied nor
+  hashed, and edits made while a run is going reach neither its workspaces nor
+  its key. Details in
+  [docs/PERFORMANCE_STRATEGY.md](docs/PERFORMANCE_STRATEGY.md#what-the-project-hash-covers).
+  `--no-cache` or `cache.enabled = false` turns it off.
 
 Next on the roadmap is coverage-guided test selection (run only the tests that
 exercise a mutant).

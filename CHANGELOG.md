@@ -531,6 +531,98 @@ change between minor versions; breaking changes are called out here.
 - **`doctest --mutate --no-color` was rejected as an unsupported option.**
   CLI_SPEC accepts `--no-color` after every command; `--mutate` now accepts
   it too (a no-op, as everywhere).
+- **Two runs in one project no longer delete each other's workspaces.** A
+  starting `run` removed every other `run_*` workspace container, including
+  one whose commands were still running, so the earlier run's baseline failed
+  or its mutants were reported (and cached) as `killed`. Each run now holds an
+  OS file lock on its container for its whole life, and a run removes only
+  containers whose lock it can take or that have no lock file.
+- **Editing the project during a run no longer leaks into it or into the
+  cache.** Each mutant workspace was copied from the live project when it was
+  created, while the cache key was computed once at the start: a file saved
+  mid-run changed the remaining verdicts, which were then cached as if they
+  belonged to the original tree. A run now copies the project once, at its
+  start, builds every workspace from that snapshot, and computes the key from
+  the same snapshot.
+- **The cache key and the workspace copy agree on which files count.**
+  `cache.directory` and `report.output_dir` were copied into every workspace
+  but left out of the key, so a test reading data there was served a stale
+  verdict after the data changed. An `--output` file inside the project was
+  copied and hashed, so every run changed the key and the cache never hit
+  (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
+  now neither copied nor hashed, and the key is computed in the same walk as
+  the copy. It also covers each file's executable bit, which the copy keeps.
+- **An unreadable file or directory no longer stops a run.** One entry the
+  process may not read anywhere in the project stopped `run` with exit `4` and
+  a bare `AccessDenied`. Outside the sources it is now left out of every
+  workspace copy, with a stderr warning naming it; an unreadable source still
+  stops the run, with `ZNTL_SOURCE_READ_FAILED` naming it.
+- **Workspace copies keep entries whose kind the filesystem does not report.**
+  On filesystems that return every directory entry as of unknown type (XFS
+  without `ftype`, some FUSE and network filesystems) the copy dropped every
+  file; such an entry is now statted and copied as what it is.
+- **The workspace-only baseline note names `project.workspace_siblings`.** The
+  hint for inputs beside the project root was printed only when the copy left
+  nothing out, which never happened: zentinel's own root `.zig-cache` was
+  always listed. That directory is no longer listed, and the hint is always
+  printed.
+- **A read-only source file is mutated like any other.** Workspace copies
+  keep each file's permissions, and the patched bytes were written by opening
+  the copy for writing, so every mutant of a read-only (`0444`) source was
+  `invalid` and the run exited `4`. The patched file is now written beside the
+  copy with its permissions, executable bit included, and renamed over it.
+- **Same-file test selection no longer reports untested code killed when the
+  configured command leaves files behind.** The narrowed `zig test <file>`
+  command's preflight ran in the baseline workspace, after the configured
+  command (a `zig build test` whose build step installs a fixture, say) had
+  left its outputs there. It passed only because of them, then failed in every
+  fresh mutant workspace, killing every mutant of the file. Each preflight now
+  runs in a fresh unmutated workspace copied from the run's snapshot; a
+  preflight whose workspace cannot be created is recorded skipped and the
+  selection falls back to the configured commands.
+- **A run that can only be empty fails instead of passing.** When
+  `project.include`/`project.exclude` selected no source file, and when
+  `run --mutant` named an ID no mutant has (a typo, or a report's display
+  number), the baseline ran and the run reported `0 mutants` with exit code
+  `0`, even under `--fail-on-survivors`. The first now fails with
+  `ZNTL_PROJECT_NO_SOURCES` (no longer reserved), the second with
+  `ZNTL_CLI_INVALID_OPTION` naming the ID, both with exit code `2` before the
+  baseline. An empty diff scope, or an enabled operator with no site, still
+  completes with `0 mutants` and exit code `0`.
+- **`--changed-only` and `--diff` no longer fail on a large untracked
+  `.zig-cache`.** Without a `.gitignore`, `git ls-files --others` listed every
+  untracked file, and past 1 MiB of listing the scope failed with a bare
+  `GitFailed` and the question "is this a git repository?". git is now asked
+  only about `.zig` files outside `.zig-cache` and `zig-out`, a listing may
+  reach 64 MiB, and `ZNTL_DIFF_SCOPE_FAILED` names the git command and its
+  reason (exit code and git's first line, a timeout, or the size limit).
+- **`diagnostics.cache` counts every mutant run fresh as a miss.** `misses`
+  counted only the stored-verdict keys that were not served, so a timeout or
+  a crash, which is run but never stored, was counted nowhere. A report whose
+  baseline failed also gave the cache mode as `metadata_only` when the store
+  was in use; it now says `read_write`.
+- **A project with more than 4096 mutants is no longer partly cold forever.**
+  The result store deleted its oldest entries by modification time beyond
+  4096, but serving an entry did not update it, so every run evicted entries
+  it had just served (4500 mutants: 404 misses on every unchanged run). A hit
+  now marks its entry used, and pruning keeps every entry the run read or
+  wrote. The bound is documented.
+- **A result-cache entry is checked before it is served.** Only the schema
+  tag, the mode and a cacheable status were checked, so a parseable but wrong
+  entry was served run after run: a `survived` entry edited to `killed` showed
+  a killed mutant whose only command passed, and an entry with a `baseline`
+  phase or an empty argv made `report.json` fail its schema. An entry must now
+  belong to the mutant, carry well-formed mutant command results, and hold
+  exactly the verdict those results classify to; anything else is a miss, and
+  the entry is deleted.
+- **The cache key covers everything a test reads through a
+  `project.workspace_siblings` link.** Siblings are linked, not copied, but
+  were hashed like a workspace copy, skipping their `zig-out` and anything
+  reached through a symlink: a test reading `../shared/zig-out/...` was served
+  a stale verdict after that file changed. The key now covers the whole
+  sibling tree except `.git` and `.zig-cache` directories, including what its
+  symlinks resolve to, and a run during which a sibling changes stores no
+  results.
 
 ### Added
 

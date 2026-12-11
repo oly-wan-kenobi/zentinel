@@ -735,6 +735,100 @@ test "diff scope keeps files git would quote and includes untracked files" {
     }
 }
 
+// With no .gitignore, `git ls-files --others` listed every untracked file of
+// the project, `.zig-cache` included. Past 1 MiB of listing the diff scope
+// failed with a bare `GitFailed`, blaming the repository.
+test "regression: a large untracked .zig-cache does not fail the diff scope" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = spawn(a, tmp.dir, &.{ "git", "--version" }) catch return error.SkipZigTest;
+
+    try writeProject(tmp.dir, "proj", a, true_config);
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "src/other.zig", .data = calc_src });
+    try git(a, proj, &.{ "init", "-q", "." });
+    try git(a, proj, &.{ "add", "-A" });
+    try git(a, proj, &.{ "commit", "-q", "-m", "init" });
+    try proj.writeFile(io, .{ .sub_path = "src/calc.zig", .data = calc_src ++ "// changed\n" });
+    // Over 1 MiB of untracked paths, none of them a source.
+    try proj.createDirPath(io, ".zig-cache/o");
+    const long: [200]u8 = @splat('x');
+    for (0..5500) |i| {
+        try proj.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, ".zig-cache/o/{s}{d}", .{ &long, i }), .data = "" });
+    }
+
+    const out = try zentinel(a, proj, &.{ "run", "--changed-only", "--report", "json" });
+    try expectOk(out);
+    const files = try mutantFiles(a, out.stdout);
+    try expectEqual(@as(usize, 1), files.len);
+    try expectEqualStrings("src/calc.zig", files[0]);
+}
+
+test "a failed git query names the command and git's own reason" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = spawn(a, tmp.dir, &.{ "git", "--version" }) catch return error.SkipZigTest;
+
+    try writeProject(tmp.dir, "proj", a, true_config);
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try git(a, proj, &.{ "init", "-q", "." });
+    try git(a, proj, &.{ "add", "-A" });
+    try git(a, proj, &.{ "commit", "-q", "-m", "init" });
+
+    const out = try zentinel(a, proj, &.{ "run", "--diff", "no-such-ref" });
+    try expectCoded(out, 2, "ZNTL_DIFF_SCOPE_FAILED");
+    try expectContains(out.stderr, "`git -c core.quotePath=false diff");
+    try expectContains(out.stderr, "exited with code 128: fatal:");
+    try expectContains(out.stderr, "no-such-ref");
+}
+
+// A run with nothing to mutate reported "0 mutants" and exit code 0, even
+// with --fail-on-survivors, after running the baseline.
+test "regression: a run whose include rules select no source fails before the baseline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    // The only source sits outside the default include (`src/**/*.zig`).
+    try tmp.dir.rename("src/calc.zig", tmp.dir, "calc.zig", io);
+
+    const out = try zentinel(a, tmp.dir, &.{ "run", "--fail-on-survivors" });
+    try expectCoded(out, 2, "ZNTL_PROJECT_NO_SOURCES");
+    try expect(!exists(tmp.dir, "zig-out/zentinel/report.json"));
+}
+
+test "regression: run --mutant with an ID no mutant has is a usage error naming it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const typo = try zentinel(a, tmp.dir, &.{ "run", "--mutant", "m_nosuchmutant", "--fail-on-survivors" });
+    try expectCoded(typo, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(typo.stderr, "m_nosuchmutant");
+    // A display number is not an ID; say so.
+    const number = try zentinel(a, tmp.dir, &.{ "run", "--mutant", "1" });
+    try expectCoded(number, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(number.stderr, "not the number a report shows");
+}
+
 test "--scope-files entries are matched in canonical form and a miss is announced" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

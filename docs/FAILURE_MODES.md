@@ -55,7 +55,7 @@ Each failure mode has:
 
 **F-006. Project has no eligible sources**
 - *Phase.* Project model.
-- *Expected outcome.* Project analysis fails before mutation generation.
+- *Expected outcome.* `run` fails with exit code `2` after source discovery and before the baseline: a run with nothing to mutate is a configuration problem, not a clean result, even under `--fail-on-survivors`. `check` and `list-mutants` do not fail (`list-mutants` lists `0 mutants`). A diff scope (`--changed-only`, `--diff`, `--scope-files`) that leaves no source in a project that has some is not this failure: it is the advisory `ZNTL_DIFF_SCOPE_EMPTY` and a 0-mutant run.
 - *Code/status.* `ZNTL_PROJECT_NO_SOURCES`.
 - *Invariants stressed.* I-001.
 - *Required test surface.* Project model fixture.
@@ -83,7 +83,7 @@ Each failure mode has:
 
 **F-010. Sandbox creation failed**
 - *Phase.* Sandbox.
-- *Expected outcome.* Run stops before applying mutants. This covers the unmutated workspace copy the baseline runs in: when it cannot be created nothing can be judged, and the run exits `4` before any command is executed. That includes a `.zig-cache` (or `.zig-cache/zentinel/workspaces`) that leaves the project root through a symlink: no workspace is created and nothing is deleted through it, and the message names the link. A per-mutant workspace that cannot be created classifies that one mutant `invalid`, and a run with any `invalid` mutant exits `4`.
+- *Expected outcome.* Run stops before applying mutants. This covers the run's locked workspace container (`.zig-cache/zentinel/workspaces/<run_id>` and its `.lock` file) and the unmutated workspace copy the baseline runs in: when either cannot be created nothing can be judged, and the run exits `4` before any command is executed. That includes a `.zig-cache` (or `.zig-cache/zentinel/workspaces`) that leaves the project root through a symlink: no workspace is created and nothing is deleted through it, and the message names the link. A per-mutant workspace that cannot be created classifies that one mutant `invalid`, and a run with any `invalid` mutant exits `4`.
 - *Code/status.* `ZNTL_SANDBOX_CREATE_FAILED`.
 - *Invariants stressed.* I-007.
 - *Required test surface.* Sandbox error-path test.
@@ -104,7 +104,7 @@ Each failure mode has:
 
 **F-013. Baseline failed**
 - *Phase.* Runner.
-- *Expected outcome.* Mutation execution stops and report records baseline failure. The baseline runs in an unmutated workspace copy, so this includes a suite that passes in the project root but not in a copy of it (it depends on something a copy leaves out, see `docs/SANDBOX_SECURITY.md` Workspace Policy); stderr then states that the command passes in the project root and lists what was not copied, because otherwise every mutant would fail for that reason and be counted as killed.
+- *Expected outcome.* Mutation execution stops and report records baseline failure. The baseline runs in an unmutated workspace copy, so this includes a suite that passes in the project root but not in a copy of it (it depends on something a copy leaves out, see `docs/SANDBOX_SECURITY.md` Workspace Policy); stderr then states that the command passes in the project root, lists what was not copied (zentinel's own root `.zig-cache` aside), and points at `project.workspace_siblings` for inputs beside the root, because otherwise every mutant would fail for that reason and be counted as killed.
 - *Code/status.* `ZNTL_RUNNER_BASELINE_FAILED`, run-level `baseline_failed`.
 - *Invariants stressed.* I-001.
 - *Required test surface.* Runner baseline-failure fixture; real-binary test of a suite that passes only outside a workspace copy.

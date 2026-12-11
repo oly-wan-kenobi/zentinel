@@ -349,3 +349,213 @@ test "the workspace-inputs hash does not depend on whether a directory is implie
     const dir_digest = try treeDigest(io, gpa, two.dir, &.{});
     try expect(!std.mem.eql(u8, &file_digest, &dir_digest));
 }
+
+// --- The run snapshot -----------------------------------------------------------
+
+fn snapshotHas(io: std.Io, snap: std.Io.Dir, path: []const u8) bool {
+    return kindOf(io, snap, path) != null;
+}
+
+test "regression: the run snapshot leaves zentinel's outputs out and its digest describes exactly what it holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    // `report.output_dir = "reports"`: a test reading reports/limit.txt used to
+    // see it in every workspace while the cache key ignored it, so editing it
+    // served a stale verdict.
+    try tmp.dir.createDirPath(io, "reports");
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/limit.txt", .data = "5\n" });
+    try tmp.dir.createDirPath(io, "reports-old");
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports-old/keep.txt", .data = "k\n" });
+    // `--output ci.json`, and a temporary file a write of it left behind.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json.1a2b.tmp", .data = "{" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.jsonl", .data = "not ours\n" });
+    // A discovered source under an output directory is still copied.
+    try tmp.dir.createDirPath(io, "gen");
+    try tmp.dir.writeFile(io, .{ .sub_path = "gen/table.zig", .data = "pub const t = 0;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gen/other.txt", .data = "o\n" });
+    try tmp.dir.createDirPath(io, "scratch");
+
+    const options: wp.SnapshotOptions = .{
+        .output_dirs = &.{ "reports", "gen" },
+        .output_files = &.{"ci.json"},
+        .required = &.{ "src/main.zig", "gen/table.zig" },
+    };
+    const first = try wp.createSnapshot(io, a, tmp.dir, "run_s1000000000000000000", &.{}, options);
+    defer first.dir.close(io);
+
+    try expect(snapshotHas(io, first.dir, "src/main.zig"));
+    try expect(snapshotHas(io, first.dir, "reports-old/keep.txt"));
+    try expect(snapshotHas(io, first.dir, "ci.jsonl"));
+    try expect(snapshotHas(io, first.dir, "gen/table.zig"));
+    try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, first.dir, "scratch"));
+    try expect(!snapshotHas(io, first.dir, "reports"));
+    try expect(!snapshotHas(io, first.dir, "ci.json"));
+    try expect(!snapshotHas(io, first.dir, "ci.json.1a2b.tmp"));
+    try expect(!snapshotHas(io, first.dir, "gen/other.txt"));
+    // The run's own container is under .zig-cache and never copied into itself.
+    try expect(!snapshotHas(io, first.dir, ".zig-cache"));
+
+    // The key is the digest of exactly what the snapshot holds.
+    try expectEqual(try treeDigest(io, std.testing.allocator, first.dir, &.{}), first.digest);
+
+    // A later run's outputs do not change the key...
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/report.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json", .data = "{\"run\": 2}" });
+    const second = try wp.createSnapshot(io, a, tmp.dir, "run_s2000000000000000000", &.{}, options);
+    defer second.dir.close(io);
+    try expectEqual(first.digest, second.digest);
+    // ...an input does.
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports-old/keep.txt", .data = "changed\n" });
+    const third = try wp.createSnapshot(io, a, tmp.dir, "run_s3000000000000000000", &.{}, options);
+    defer third.dir.close(io);
+    try expect(!std.mem.eql(u8, &first.digest, &third.digest));
+}
+
+test "the run snapshot keeps a file's executable bit, and the key covers it" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/check.sh", .data = "exit 0\n" });
+    const plain = try wp.createSnapshot(io, a, tmp.dir, "run_x1000000000000000000", &.{}, .{});
+    defer plain.dir.close(io);
+
+    try tmp.dir.setFilePermissions(io, "tools/check.sh", std.Io.File.Permissions.fromMode(0o755), .{});
+    const executable = try wp.createSnapshot(io, a, tmp.dir, "run_x2000000000000000000", &.{}, .{});
+    defer executable.dir.close(io);
+    const st = try executable.dir.statFile(io, "tools/check.sh", .{});
+    try expect(st.permissions.toMode() & 0o111 != 0);
+    try expect(!std.mem.eql(u8, &plain.digest, &executable.digest));
+}
+
+test "a patched file keeps its permissions in the mutant workspace, the read-only and executable bits included" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.setFilePermissions(io, "src/main.zig", std.Io.File.Permissions.fromMode(0o555), .{});
+
+    var cleanup_failures = std.atomic.Value(u32).init(0);
+    const run_id = "run_p1000000000000000000";
+    const snapshot = try wp.createSnapshot(io, a, tmp.dir, run_id, &.{}, .{ .digest = false });
+    defer snapshot.dir.close(io);
+    const ws = try wp.createWorkspaceFromSnapshot(io, a, tmp.dir, snapshot.dir, run_id, "m_p1aaaaaaaaaaaaaaaaaaaaaa", .{ .file = "src/main.zig", .bytes = "pub const x = 2;\n" }, &cleanup_failures, &.{});
+    defer ws.dir.close(io);
+
+    try expectEqualStrings("pub const x = 2;\n", try ws.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+    const st = try ws.dir.statFile(io, "src/main.zig", .{});
+    try expectEqual(@as(std.posix.mode_t, 0o555), st.permissions.toMode() & 0o777);
+    // The snapshot every other workspace is copied from is untouched.
+    try expectEqualStrings("pub const x = 1;\n", try snapshot.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+}
+
+// Some filesystems (XFS without ftype, some FUSE and network filesystems)
+// report every entry's kind as unknown. The walk dropped such entries, so a
+// workspace copy of a project there was empty.
+test "an entry whose kind the filesystem does not report is statted, not dropped" {
+    if (!symlinks_available) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.txt", .data = "x" });
+    try tmp.dir.symLink(io, "sub", "link", .{});
+
+    try expectEqual(std.Io.File.Kind.directory, try wp.effectiveKind(io, tmp.dir, "sub", .unknown));
+    try expectEqual(std.Io.File.Kind.file, try wp.effectiveKind(io, tmp.dir, "file.txt", .unknown));
+    // A link is reported as a link, never followed.
+    try expectEqual(std.Io.File.Kind.sym_link, try wp.effectiveKind(io, tmp.dir, "link", .unknown));
+    // A reported kind is taken as is.
+    try expectEqual(std.Io.File.Kind.file, try wp.effectiveKind(io, tmp.dir, "sub", .file));
+}
+
+// --- Workspace siblings: the key covers what a test reads through the link -----
+
+fn siblingDigest(io: std.Io, a: std.mem.Allocator, root: std.Io.Dir) ![32]u8 {
+    return wp.siblingsDigest(io, a, root, &.{"../shared"}, null);
+}
+
+test "regression: the sibling digest covers everything a test can read through the link" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/proj");
+    try tmp.dir.createDirPath(io, "repo/shared/zig-out");
+    try tmp.dir.createDirPath(io, "repo/shared/.zig-cache");
+    try tmp.dir.createDirPath(io, "repo/shared/.git");
+    try tmp.dir.createDirPath(io, "repo/elsewhere");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/build.zig", .data = "b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/zig-out/n.txt", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.zig-cache/h", .data = "c\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.git/HEAD", .data = "ref\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/elsewhere/v.txt", .data = "v\n" });
+    try tmp.dir.symLink(io, "../elsewhere", "repo/shared/data", .{ .is_directory = true });
+    var root = try tmp.dir.openDir(io, "repo/proj", .{ .iterate = true });
+    defer root.close(io);
+
+    const base = try siblingDigest(io, a, root);
+    try expectEqual(base, try siblingDigest(io, a, root));
+
+    // `zig-out` of a sibling is read through the link like any other file; the
+    // digest used to skip it, so editing it served a stale verdict.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/zig-out/n.txt", .data = "2\n" });
+    const zig_out = try siblingDigest(io, a, root);
+    try expect(!std.mem.eql(u8, &base, &zig_out));
+
+    // A directory a sibling links to outside itself is read through the link too.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/elsewhere/v.txt", .data = "w\n" });
+    const followed = try siblingDigest(io, a, root);
+    try expect(!std.mem.eql(u8, &zig_out, &followed));
+
+    // `.git` and `.zig-cache` are the documented exceptions.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.zig-cache/h", .data = "d\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.git/HEAD", .data = "other\n" });
+    try expectEqual(followed, try siblingDigest(io, a, root));
+}
+
+test "a sibling link cycle stops the sibling digest instead of looping" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/proj");
+    try tmp.dir.createDirPath(io, "repo/shared");
+    try tmp.dir.createDirPath(io, "repo/loop");
+    // shared/out -> ../loop, loop/back -> ../shared: each leaves its tree.
+    try tmp.dir.symLink(io, "../loop", "repo/shared/out", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../shared", "repo/loop/back", .{ .is_directory = true });
+    var root = try tmp.dir.openDir(io, "repo/proj", .{ .iterate = true });
+    defer root.close(io);
+
+    var failure: wp.CopyFailure = .{};
+    try std.testing.expectError(error.SymLinkLoop, wp.siblingsDigest(io, a, root, &.{"../shared"}, &failure));
+    try expect(std.mem.startsWith(u8, failure.path(), "../shared/out"));
+}
