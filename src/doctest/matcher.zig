@@ -358,6 +358,14 @@ fn regexSearch(re: Regex, text: []const u8) bool {
 
 const JMode = enum { exact, subset, unordered };
 
+/// Whether `text` parses as the JSON a `json expected` block is matched as.
+/// The planner rejects a block that does not, so a malformed expectation is
+/// reported `invalid` instead of failing every match.
+pub fn isJson(arena: std.mem.Allocator, text: []const u8) bool {
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return false;
+    return true;
+}
+
 fn jsonText(arena: std.mem.Allocator, expected: []const u8, actual: []const u8, jmode: JMode) std.mem.Allocator.Error!bool {
     const e = std.json.parseFromSliceLeaky(std.json.Value, arena, expected, .{}) catch return false;
     const a = std.json.parseFromSliceLeaky(std.json.Value, arena, actual, .{}) catch return false;

@@ -409,6 +409,44 @@ test "output is normalized against the real project root and the case workspace"
     try expectEqualStrings("<project>", cli.report.run.project_root);
 }
 
+test "regression: a json expected block that is not JSON is invalid at planning time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The block is parsed as JSON during planning (docs/DOCTEST_BLOCK_FORMATS.md
+    // `json expected`). A malformed one used to run the command and report a
+    // plain `failed` with no diagnostic, as if the output were wrong.
+    const bad = [_][]const u8{
+        "{ \"total\": 3, }",
+        "{ total: 3 }",
+        "",
+        "[1, 2",
+    };
+    for (bad) |body| {
+        var rec = Recorder{ .out = ok("{\"total\": 3}\n") };
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\nzentinel version\n```\n\n```json expected subset\n{s}\n```\n", .{body});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        try expectEqual(@as(usize, 1), out.report.cases.len);
+        const c = out.report.cases[0];
+        try expectEqual(dreport.Status.invalid, c.status);
+        try expectEqualStrings("ZNTL_DOCTEST_INVALID_BLOCK", c.diagnostics[0].code);
+        try expect(std.mem.find(u8, c.diagnostics[0].message, "not valid JSON") != null);
+        try expectEqual(@as(usize, 0), rec.calls);
+        try expectEqual(@as(u8, 1), out.exit_code);
+    }
+
+    // Valid JSON, including a bare scalar, is still matched normally.
+    for ([_][]const u8{ "{ \"total\": 3 }", "3" }) |body| {
+        var rec = Recorder{ .out = ok("{\"total\": 3}\n") };
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\nzentinel version\n```\n\n```json expected subset\n{s}\n```\n", .{body});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        try expect(out.report.cases[0].status != .invalid);
+        try expectEqual(@as(usize, 1), rec.calls);
+    }
+}
+
 // --- CLI command policy ----------------------------------------------------
 
 test "a multi-line bash cli block is rejected instead of embedding a newline in argv" {

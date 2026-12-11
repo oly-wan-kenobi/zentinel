@@ -223,7 +223,7 @@ Semantics:
 Execution:
 
 - no direct execution
-- parses as JSON during doctest planning
+- parses as JSON during doctest planning: a block that is not valid JSON makes its case `invalid` with `ZNTL_DOCTEST_INVALID_BLOCK` (`json expected block is not valid JSON`), and the producer is not run
 
 Matching:
 

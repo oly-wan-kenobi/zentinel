@@ -10,6 +10,7 @@ const block = @import("block.zig");
 const case = @import("case.zig");
 const parser = @import("parser.zig");
 const error_codes = @import("../error_codes.zig");
+const matcher = @import("matcher.zig");
 
 pub const Diagnostic = struct {
     code: []const u8,
@@ -169,6 +170,9 @@ const Builder = struct {
 
 const invalid_code = error_codes.doctest_invalid_block;
 
+/// Diagnostic for a `json expected` block whose content is not JSON.
+pub const json_expected_message = "json expected block is not valid JSON";
+
 /// Why a producer of `kind` cannot carry an expectation block, or null when it
 /// can. An expectation that can never be checked must be reported, not attached
 /// to a case that then fails (or passes) for an unrelated reason.
@@ -281,6 +285,14 @@ pub fn extract(
             try g.indices.append(arena, idx);
             g.problem = message;
             if (current == ti) current = null;
+        } else if (b.language == .json and !matcher.isJson(arena, b.content)) {
+            // A `json expected` block is parsed as JSON during planning
+            // (docs/DOCTEST_BLOCK_FORMATS.md): a malformed one would fail
+            // every match and read as wrong output, so the case is invalid
+            // and its producer never runs.
+            try bld.diag(invalid_code, json_expected_message, b.line_start);
+            try g.indices.append(arena, idx);
+            if (g.problem == null) g.problem = json_expected_message;
         } else {
             try g.indices.append(arena, idx);
         }

@@ -367,6 +367,11 @@ change between minor versions; breaking changes are called out here.
   `zig before`/`zig after` pair documenting it passed. Snippet mutants and
   pair validation now go through the same filter as `run` and
   `list-mutants`.
+- **A malformed `json expected` block is reported as `invalid`.** It was
+  only parsed when matched, so the command ran and the case was `failed`
+  with no diagnostic, as if the output were wrong. The block is now parsed
+  during planning; one that is not JSON makes the case `invalid` with
+  `ZNTL_DOCTEST_INVALID_BLOCK`, and its producer is not run.
 
 ### Added
 
