@@ -1,5 +1,6 @@
 // Layer: presentation_adapter
 const std = @import("std");
+const builtin = @import("builtin");
 const zentinel = @import("zentinel");
 // Wall-bounded, process-group-aware execution for every test, doctest and git
 // command (src/exec.zig). A separate module, not a root.zig export: the
@@ -974,9 +975,11 @@ const SiblingFsProbe = struct {
 /// only later -- some of it after executing every mutant:
 ///
 /// - `project.root` must open and stay inside the selected root;
-/// - `report.output_dir` must not be reached through a symlink (the report
-///   write refuses such a path, after the whole run). `cache.directory` is not
-///   checked here: `run` degrades to no result cache with a note instead;
+/// - `report.output_dir` must not be reached through a symlink, must not name
+///   or sit below an existing non-directory, and no report file the run writes
+///   there may be an existing directory -- the same check `run` makes before
+///   its baseline. `cache.directory` is not checked here: `run` degrades to no
+///   result cache with a note instead;
 /// - every `project.workspace_siblings` entry must exist beside the root.
 fn checkProjectFilesystem(
     gpa: std.mem.Allocator,
@@ -991,10 +994,7 @@ fn checkProjectFilesystem(
     const cfg = zentinel.config.load(gpa, bytes, &diag) catch return null;
     var roots = (try openEffectiveProjectRoot(io, dir, selected_root, cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
-    if (zentinel.config.pathEscapesRoot(io, roots.dir(), cfg.report_output_dir)) {
-        try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: report.output_dir must stay within the project root (a path component is a symlink): {s}\n", .{cfg.report_output_dir});
-        return 2;
-    }
+    if (try refuseUnusableOutputDir(gpa, io, roots.dir(), cfg, true, stderr)) |code| return code;
     if (cfg.workspace_siblings.len == 0) return null;
     var fs_probe: SiblingFsProbe = .{ .io = io, .root_dir = roots.dir() };
     const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &fs_probe, .existsFn = SiblingFsProbe.exists };
@@ -1296,24 +1296,9 @@ fn runRun(
     defer roots.close(io);
     const root_dir = roots.dir();
 
-    // An `--output` that can never be written is a usage error now, not a
-    // failed write after every mutant has been run.
-    if (options.output) |out| {
-        if (out.len == 0) {
-            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output: must not be empty\n");
-            return 2;
-        }
-        if (zentinel.config.pathEscapesRoot(io, root_dir, out)) {
-            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output must stay within the project root\n");
-            return 2;
-        }
-        if (root_dir.openDir(io, out, .{})) |opened| {
-            var existing = opened;
-            existing.close(io);
-            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is a directory; name the report file\n", .{out});
-            return 2;
-        } else |_| {}
-    }
+    // Every report path this run will write is checked now, not when the
+    // report is written after every mutant has run.
+    if (try refuseUnusableReportPaths(gpa, io, root_dir, cfg, options.output, stderr)) |code| return code;
 
     // Discover Zig exactly as the baseline will run it (cwd = the effective
     // project root, minimal command environment), so the version validated and
@@ -1535,8 +1520,14 @@ fn runRun(
     // symlink that leaves the project tree could redirect the report outside the
     // root. Refuse a symlinked output component before creating any directory or
     // writing, so an untrusted checkout cannot escape the analyzed project.
+    // Checked before the baseline too; this repeat catches a symlink planted
+    // while the mutants ran, and names whichever setting chose the path.
     if (zentinel.config.pathEscapesRoot(io, root_dir, out_path)) {
-        try stderr.writeAll("error: --output must stay within the project root\n");
+        if (options.output != null) {
+            try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output must stay within the project root\n");
+        } else {
+            _ = try outputDirProblem(stderr, out_path, .escapes);
+        }
         return 2;
     }
     if (std.Io.Dir.path.dirname(out_path)) |parent| {
@@ -1621,16 +1612,155 @@ fn writeFormatArtifacts(
             .junit => try zentinel.report_junit.render(gpa, rep, fail_on_survivors),
         };
         const path = try gpa.print("{s}/{s}", .{ cfg.report_output_dir, kind.fileName() });
-        if (zentinel.config.pathEscapesRoot(io, root_dir, path)) {
-            try stderr.print("error: report artifact must stay within the project root: {s}\n", .{path});
-            return 2;
-        }
+        if (zentinel.config.pathEscapesRoot(io, root_dir, path)) return try outputDirProblem(stderr, path, .escapes);
         root_dir.createDirPath(io, cfg.report_output_dir) catch {};
         root_dir.writeFile(io, .{ .sub_path = path, .data = rendered }) catch |err| {
             try stderr.print("error: could not write report artifact {s}: {s}\n", .{ path, @errorName(err) });
             return 2;
         };
     }
+    return null;
+}
+
+/// Why a report destination can never be written.
+const DestinationProblem = union(enum) {
+    /// The path leaves the project root, lexically or through a symlink.
+    escapes,
+    /// This existing prefix of the path (or, for a directory destination, the
+    /// path itself) is not a directory.
+    not_directory: []const u8,
+    /// A file destination that is an existing directory.
+    is_directory,
+    /// A file destination that ends in a path separator.
+    trailing_separator,
+};
+
+/// A static check of one report destination: no-follow stats only, nothing is
+/// created or written, so `check` can share it and stays read-only. A prefix
+/// that does not exist yet is fine (the write creates it); a stat error other
+/// than not-found is left for the write to report.
+fn destinationProblem(io: std.Io, root_dir: std.Io.Dir, path: []const u8, kind: enum { file, dir }) ?DestinationProblem {
+    if (zentinel.config.pathEscapesRoot(io, root_dir, path)) return .escapes;
+    // A backslash separates components only where it is the platform separator.
+    const separators = if (std.Io.Dir.path.sep == '\\') "/\\" else "/";
+    if (kind == .file and path.len > 0 and std.mem.findScalar(u8, separators, path[path.len - 1]) != null) return .trailing_separator;
+    var start: usize = 0;
+    while (start < path.len) {
+        const end = std.mem.findAnyPos(u8, path, start, separators) orelse path.len;
+        defer start = end + 1;
+        if (end == start) continue;
+        const prefix = path[0..end];
+        // pathEscapesRoot refused every symlinked component, so no-follow
+        // stats see what the write would traverse.
+        const st = root_dir.statFile(io, prefix, .{ .follow_symlinks = false }) catch return null;
+        if (end < path.len or kind == .dir) {
+            if (st.kind != .directory) return .{ .not_directory = prefix };
+        } else if (st.kind == .directory) {
+            return .is_directory;
+        }
+    }
+    return null;
+}
+
+/// Two spellings of one report path name the same file: compared after
+/// canonicalisation, and without regard to case where the usual filesystem
+/// ignores it.
+fn samePath(a: []const u8, b: []const u8) bool {
+    return switch (builtin.os.tag) {
+        .windows, .macos, .ios => std.ascii.eqlIgnoreCase(a, b),
+        else => std.mem.eql(u8, a, b),
+    };
+}
+
+/// Check `report.output_dir` and every report file a run writes into it (the
+/// canonical `report.json` when `with_canonical_json`, and each non-JSON
+/// `report.formats` artifact). Prints a `ZNTL_CONFIG_INVALID_VALUE` diagnostic
+/// naming `report.output_dir` and returns the exit code when one can never be
+/// written, else null. `run` calls this before the baseline and `check` calls
+/// it too, so a destination that would fail is refused before any mutant runs.
+fn refuseUnusableOutputDir(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    cfg: zentinel.config.Config,
+    with_canonical_json: bool,
+    stderr: *std.Io.Writer,
+) !?u8 {
+    const dir = cfg.report_output_dir;
+    if (destinationProblem(io, root_dir, dir, .dir)) |problem| return try outputDirProblem(stderr, dir, problem);
+    for (cfg.report_formats) |format| {
+        const kind = zentinel.config.reportArtifact(format) orelse continue;
+        if (kind == .json) continue; // the canonical report, checked below
+        const path = try gpa.print("{s}/{s}", .{ dir, kind.fileName() });
+        if (destinationProblem(io, root_dir, path, .file)) |problem| return try outputDirProblem(stderr, path, problem);
+    }
+    if (with_canonical_json) {
+        const path = try gpa.print("{s}/report.json", .{dir});
+        if (destinationProblem(io, root_dir, path, .file)) |problem| return try outputDirProblem(stderr, path, problem);
+    }
+    return null;
+}
+
+fn outputDirProblem(stderr: *std.Io.Writer, path: []const u8, problem: DestinationProblem) !u8 {
+    const prefix = "error[ZNTL_CONFIG_INVALID_VALUE]: report.output_dir";
+    switch (problem) {
+        .escapes => try stderr.print("{s} must stay within the project root (a path component is a symlink): {s}\n", .{ prefix, path }),
+        .not_directory => |at| if (std.mem.eql(u8, at, path))
+            try stderr.print("{s}: {s} is not a directory\n", .{ prefix, at })
+        else
+            try stderr.print("{s}: {s} is not a directory, so {s} cannot be created\n", .{ prefix, at, path }),
+        .is_directory, .trailing_separator => try stderr.print("{s}: {s} is a directory; the run writes a report file there\n", .{ prefix, path }),
+    }
+    return 2;
+}
+
+/// Refuse, before the baseline, every report path this run would fail to
+/// write after running every mutant: an unusable `--output`
+/// (`ZNTL_CLI_INVALID_OPTION`), an `--output` naming a file the run also
+/// writes (a `report.formats` artifact or `cache.json`, which would silently
+/// replace the canonical report), and an unusable `report.output_dir` or
+/// artifact path (`ZNTL_CONFIG_INVALID_VALUE`). `report.output_dir` is checked
+/// only when the run writes into it.
+fn refuseUnusableReportPaths(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    cfg: zentinel.config.Config,
+    output: ?[]const u8,
+    stderr: *std.Io.Writer,
+) !?u8 {
+    const out = output orelse return refuseUnusableOutputDir(gpa, io, root_dir, cfg, true, stderr);
+    if (out.len == 0) {
+        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output: must not be empty\n");
+        return 2;
+    }
+    if (destinationProblem(io, root_dir, out, .file)) |problem| {
+        switch (problem) {
+            .escapes => try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --output must stay within the project root\n"),
+            .is_directory => try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is a directory; name the report file\n", .{out}),
+            .trailing_separator => try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} ends in a path separator; name the report file\n", .{out}),
+            .not_directory => |at| try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is not a directory, so {s} cannot be created\n", .{ at, out }),
+        }
+        return 2;
+    }
+    const canonical = try zentinel.project_model.canonicalRelativePath(gpa, out);
+    var writes_output_dir = false;
+    for (cfg.report_formats) |format| {
+        const kind = zentinel.config.reportArtifact(format) orelse continue;
+        if (kind == .json) continue; // with --output, report.json is not written
+        writes_output_dir = true;
+        const artifact = try gpa.print("{s}/{s}", .{ cfg.report_output_dir, kind.fileName() });
+        if (samePath(canonical, artifact)) {
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is {s}, the \"{s}\" artifact of report.formats; name another file\n", .{ out, artifact, format });
+            return 2;
+        }
+    }
+    const cache_json = try gpa.print("{s}/cache.json", .{cfg.cache_directory});
+    if (samePath(canonical, cache_json)) {
+        try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --output: {s} is {s}, the run's cache metadata; name another file\n", .{ out, cache_json });
+        return 2;
+    }
+    if (writes_output_dir) return refuseUnusableOutputDir(gpa, io, root_dir, cfg, false, stderr);
     return null;
 }
 

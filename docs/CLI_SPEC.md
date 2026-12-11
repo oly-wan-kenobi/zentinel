@@ -210,7 +210,7 @@ Validates:
 - test commands
 - include/exclude globs
 - report output directory
-- what only the filesystem can answer: `project.root` names a directory that can be opened, `report.output_dir` does not leave the project root through a symlink, and every `project.workspace_siblings` entry exists
+- what only the filesystem can answer: `project.root` names a directory that can be opened, `report.output_dir` does not leave the project root through a symlink and does not name or sit below an existing file, no report file `run` writes there (`report.json` and each `report.formats` artifact) is an existing directory, and every `project.workspace_siblings` entry exists
 
 It does not generate or run mutants. `check` passes only a config `run` and `list-mutants` accept: a config that those commands refuse must fail `check` with the same code.
 
@@ -319,7 +319,12 @@ The git-derived scopes read file names exactly as git stores them (NUL-separated
 
 Default text output emphasizes survivors and diagnostics, not percentages.
 
-Explicit `--output <path>` inherits the same project-root restriction as `report.output_dir`; paths outside the project root are rejected unless a future policy explicitly allows them. An `--output` that is empty, leaves the project root, or names an existing directory is rejected with `ZNTL_CLI_INVALID_OPTION` and exit code `2` before the baseline runs, not after the run when the report is written.
+Explicit `--output <path>` inherits the same project-root restriction as `report.output_dir`; paths outside the project root are rejected unless a future policy explicitly allows them.
+
+Every report path a run writes is checked before the baseline runs, not after the run when the report is written, so a destination that can never be written does not cost the results of every mutant. The checks are static (nothing is created or written) and exit `2`:
+
+- An `--output` that is empty, leaves the project root, ends in a path separator, names an existing directory, or sits below an existing file is rejected with `ZNTL_CLI_INVALID_OPTION`. So is an `--output` that names a file the run also writes: a `report.formats` artifact in `report.output_dir` (`report.txt`, `report.jsonl`, `report.junit.xml`) or `cache.json` in `cache.directory`, compared in canonical form (`./out//report.txt` is `out/report.txt`) and without regard to case on Windows and macOS. Naming `report.json` in `report.output_dir` is allowed: with `--output`, `run` does not write that file.
+- When the run writes into `report.output_dir` (always without `--output`; with it, only when `report.formats` lists a format other than `json`), a `report.output_dir` that leaves the project root through a symlink, names or sits below an existing file, or whose report file (`report.json`, or a listed artifact) is an existing directory is rejected with `ZNTL_CONFIG_INVALID_VALUE`, naming `report.output_dir`. `check` applies the same rule.
 
 ## AI Commands
 

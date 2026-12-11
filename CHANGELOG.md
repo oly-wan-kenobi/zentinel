@@ -143,6 +143,20 @@ change between minor versions; breaking changes are called out here.
   `\u{9b}`) and invalid UTF-8 as U+FFFD, the same rules the `list-mutants`
   text listing now follows (it used to pass C1 controls and invalid UTF-8
   through).
+- **An unusable report destination is refused before the baseline, not after
+  every mutant has run.** Only an explicit `--output` was checked up front. A
+  `report.output_dir` naming a file, or an artifact path that is a directory,
+  failed only when the report was written, with an uncoded `NotDir` and every
+  result lost; a symlinked `zig-out` was blamed on an `--output` that was never
+  passed. `run` now checks `report.output_dir` and every report file it will
+  write before the baseline (`ZNTL_CONFIG_INVALID_VALUE`, naming
+  `report.output_dir`), and `check` refuses the same configs. An `--output`
+  below an existing file or ending in a path separator is a usage error too.
+- **`--output` can no longer name a file the run also writes.** Pointing it at
+  a `report.formats` artifact (`out/report.junit.xml`) or at `cache.json`
+  replaced the canonical JSON report with that file, which `explain` then
+  rejected. It is now a usage error (`ZNTL_CLI_INVALID_OPTION`) before the
+  baseline; spellings such as `./out//report.txt` are recognised.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

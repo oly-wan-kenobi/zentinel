@@ -978,6 +978,127 @@ test "regression: run names an unknown option and rejects an unusable --output b
     try expect(exists(tmp.dir, "out/ci.json"));
 }
 
+/// A project whose only test command appends to `<tmp>/baseline-ran` (an
+/// absolute path: commands run in a workspace copy), so a test can tell
+/// whether the baseline started.
+fn writeMarkerProject(a: std.mem.Allocator, tmp: std.testing.TmpDir, report_section: []const u8) !void {
+    const io = std.testing.io;
+    const marker = try std.Io.Dir.path.join(a, &.{ try rootDir(a), ".zig-cache/tmp", &tmp.sub_path, "baseline-ran" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mark.sh", .data = try std.fmt.allocPrint(a, "echo ran >> \"{s}\"\n", .{marker}) });
+    try writeProject(tmp.dir, ".", a, try std.fmt.allocPrint(a,
+        \\[project]
+        \\name = "cli"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh mark.sh"]
+        \\
+        \\{s}
+    , .{report_section}));
+}
+
+fn expectRefusedBeforeBaseline(tmp: std.testing.TmpDir, out: Outcome, code: []const u8, needle: []const u8) !void {
+    try expectCoded(out, 2, code);
+    try expectContains(out.stderr, needle);
+    try expectEqualStrings("", out.stdout);
+    if (exists(tmp.dir, "baseline-ran")) {
+        std.debug.print("the baseline ran before the refusal; stderr:\n{s}\n", .{out.stderr});
+        return error.TestBaselineRan;
+    }
+}
+
+// The report destination used to be checked only when the report was written,
+// after every mutant had run: a report.output_dir naming a file failed with an
+// uncoded `NotDir`, and a symlinked zig-out was blamed on an `--output` that was
+// never passed. All results were lost either way.
+test "regression: an unusable report.output_dir stops run before the baseline and fails check" {
+    if (!is_posix) return error.SkipZigTest; // sh marker script, symlink
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "not a directory\n" });
+    try tmp.dir.createDirPath(io, "out/report.txt");
+    try tmp.dir.createDirPath(io, "elsewhere");
+
+    const Case = struct { report: []const u8, needle: []const u8 };
+    for ([_]Case{
+        // An existing file, or a path below one.
+        .{ .report = "[report]\noutput_dir = \"notes.txt\"\n", .needle = "notes.txt is not a directory" },
+        .{ .report = "[report]\noutput_dir = \"notes.txt/reports\"\n", .needle = "notes.txt is not a directory" },
+        // An artifact the run writes there is an existing directory.
+        .{ .report = "[report]\noutput_dir = \"out\"\nformats = [\"text\", \"json\"]\n", .needle = "out/report.txt is a directory" },
+    }) |case| {
+        try writeMarkerProject(a, tmp, case.report);
+        const run = try zentinel(a, tmp.dir, &.{"run"});
+        try expectRefusedBeforeBaseline(tmp, run, "ZNTL_CONFIG_INVALID_VALUE", "report.output_dir");
+        try expectContains(run.stderr, case.needle);
+        // `check` refuses the same config with the same code.
+        const check = try zentinel(a, tmp.dir, &.{"check"});
+        try expectCoded(check, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(check.stderr, "report.output_dir");
+        try expectContains(check.stderr, case.needle);
+    }
+
+    // The default report.output_dir, through a zig-out that leaves the project.
+    try writeMarkerProject(a, tmp, "");
+    try tmp.dir.symLink(io, "elsewhere", "zig-out", .{ .is_directory = true });
+    const escaped = try zentinel(a, tmp.dir, &.{"run"});
+    try expectRefusedBeforeBaseline(tmp, escaped, "ZNTL_CONFIG_INVALID_VALUE", "report.output_dir");
+    try expectAbsent(escaped.stderr, "--output");
+    try tmp.dir.deleteFile(io, "zig-out");
+
+    // An --output below a file is the option's fault, not the config's.
+    const below_file = try zentinel(a, tmp.dir, &.{ "run", "--output", "notes.txt/ci.json" });
+    try expectRefusedBeforeBaseline(tmp, below_file, "ZNTL_CLI_INVALID_OPTION", "--output: notes.txt is not a directory");
+
+    // Only what this run writes is checked: with --output and only the JSON
+    // format, nothing goes to report.output_dir.
+    try writeMarkerProject(a, tmp, "[report]\noutput_dir = \"notes.txt\"\nformats = [\"json\"]\n");
+    try expectOk(try zentinel(a, tmp.dir, &.{ "run", "--quiet", "--output", "ci.json" }));
+    try expect(exists(tmp.dir, "ci.json"));
+}
+
+// `--output` naming one of the artifacts the run also writes silently replaced
+// the canonical JSON with that artifact, and `explain` then rejected it.
+test "regression: --output naming a file the run also writes is a usage error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config ++
+        \\
+        \\[report]
+        \\formats = ["text", "junit"]
+        \\output_dir = "out"
+        \\
+    );
+
+    const Case = struct { output: []const u8, needle: []const u8 };
+    for ([_]Case{
+        .{ .output = "out/report.junit.xml", .needle = "out/report.junit.xml" },
+        .{ .output = "./out//report.txt", .needle = "out/report.txt" },
+        .{ .output = ".zig-cache/zentinel/cache.json", .needle = ".zig-cache/zentinel/cache.json" },
+    }) |case| {
+        const out = try zentinel(a, tmp.dir, &.{ "run", "--output", case.output });
+        try expectCoded(out, 2, "ZNTL_CLI_INVALID_OPTION");
+        try expectContains(out.stderr, case.needle);
+        try expectAbsent(out.stderr, "[1/");
+        try expectEqualStrings("", out.stdout);
+        try expect(!exists(tmp.dir, "out"));
+    }
+
+    // An artifact path whose format is not listed is free to use, and so is
+    // the default canonical path itself.
+    try expectOk(try zentinel(a, tmp.dir, &.{ "run", "--quiet", "--output", "out/report.jsonl" }));
+    try expectOk(try zentinel(a, tmp.dir, &.{ "run", "--quiet", "--output", "out/report.json" }));
+}
+
 // --- Source files the backend refuses ---------------------------------------------
 
 test "regression: a source file that does not parse is reported with its real line and column" {

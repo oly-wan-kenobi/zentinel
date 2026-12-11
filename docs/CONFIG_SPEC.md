@@ -329,14 +329,14 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `formats` | list(enum) | `["text", "json"]` | Report artifact files `run` writes to `output_dir`, one per listed format: `text` → `report.txt`, `json` → `report.json`, `jsonl` → `report.jsonl`, `junit` → `report.junit.xml`. Must not be empty. |
-| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). |
+| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). On disk it must not leave the root through a symlink, must not name or sit below an existing file, and no report file `run` writes there may be an existing directory; `run` refuses such a value before its baseline and `check` refuses it too, both with `ZNTL_CONFIG_INVALID_VALUE`. |
 
 What `formats` does and does not control:
 
 - The canonical JSON report (`report.json`) is always written, whether or not `json` is listed: `--input-report` consumers and the advisory AI commands read it back.
 - Each other listed format is written beside it under its fixed file name. The text artifact is the default (neither `--verbose` nor `--quiet`) rendering.
 - `--report <format>` selects only what `run` prints to stdout; it neither adds nor removes an artifact file.
-- `--output <path>` relocates the canonical JSON report only. The other artifacts stay in `output_dir`.
+- `--output <path>` relocates the canonical JSON report only. The other artifacts stay in `output_dir`, and `--output` must not name one of them (`ZNTL_CLI_INVALID_OPTION`, `docs/CLI_SPEC.md`).
 
 ## AI Section
 
@@ -397,6 +397,6 @@ error[<CODE>]: <config path>[:<line>]: <message>[ [<section>.<key>]]
 
 for example `error[ZNTL_CONFIG_UNKNOWN_KEY]: ci/zentinel.toml:3: unknown config section or key [project.bogus]`. The line is the line of the offending key, table header or token.
 
-Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened, `report.output_dir` must not leave the project root through a symlink, and every `project.workspace_siblings` entry must exist.
+Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened, `report.output_dir` must not leave the project root through a symlink nor name or sit below an existing file, no report file written there (`report.json` and each `report.formats` artifact) may be an existing directory, and every `project.workspace_siblings` entry must exist. `run` applies the `report.output_dir` rules before its baseline, so an unusable destination never costs a whole run.
 
 AI command-line overrides are validated after config normalization. Passing `--ai-provider remote` while the normalized config has `remote_allowed = false` fails with `ZNTL_AI_PROVIDER_NOT_ALLOWED`; a persisted config that directly selects `provider = "remote"` with `remote_allowed = false` fails config validation with `ZNTL_CONFIG_INVALID_VALUE`.
