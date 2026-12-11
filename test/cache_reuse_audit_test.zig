@@ -135,6 +135,7 @@ const MemStore = struct {
     map: std.StringHashMap([]const u8),
     gets: usize = 0,
     puts: usize = 0,
+    removes: usize = 0,
 
     fn init(a: std.mem.Allocator) MemStore {
         return .{ .arena = a, .map = std.StringHashMap([]const u8).init(a) };
@@ -152,8 +153,22 @@ const MemStore = struct {
         const v = self.arena.dupe(u8, bytes) catch @panic("oom");
         self.map.put(k, v) catch @panic("oom");
     }
+    fn removeFn(ctx: *anyopaque, key: []const u8) void {
+        const self: *MemStore = @ptrCast(@alignCast(ctx));
+        self.removes += 1;
+        _ = self.map.remove(key);
+    }
     fn store(self: *MemStore) rc.ResultStore {
-        return .{ .ctx = self, .getFn = getFn, .putFn = putFn };
+        return .{ .ctx = self, .getFn = getFn, .putFn = putFn, .removeFn = removeFn };
+    }
+    /// Rewrite every stored entry, replacing `old` with `new` in its bytes
+    /// (each entry must contain `old`), as a hand edit or a corruption would.
+    fn tamper(self: *MemStore, old: []const u8, new: []const u8) !void {
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            try expect(std.mem.indexOf(u8, e.value_ptr.*, old) != null);
+            e.value_ptr.* = try std.mem.replaceOwned(u8, self.arena, e.value_ptr.*, old, new);
+        }
     }
     fn count(self: *const MemStore) usize {
         return self.map.count();
@@ -397,4 +412,87 @@ test "multi-mode runs do not reuse (key encodes only the primary mode)" {
     var env2 = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
     _ = try rc.run(a, loadCfg(a, multi_cfg), &fs, .{ .result_cache = mem.store() }, baselineExecutor(&env2), mutantRunner(&env2), observation());
     try expect(env2.runs.load(.monotonic) > 0);
+}
+
+// --- Stored entries are validated before they are served ----------------------
+
+/// Run once with every mutant surviving, so the store holds one `survived`
+/// entry per mutant, and return how many entries it holds.
+fn storeSurvivors(a: std.mem.Allocator, mem: *MemStore, fs: []const rc.FileSource) !usize {
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const first = try rc.run(a, loadCfg(a, cfg_toml), fs, .{ .result_cache = mem.store() }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expect(first.report.summary.survived > 0);
+    try expectEqual(first.report.summary.survived, mem.count());
+    return mem.count();
+}
+
+/// Run again over the same inputs (every mutant still survives) and check that
+/// no stored entry was served: each mutant ran, each tampered entry was removed,
+/// and the report is valid.
+fn expectNothingServed(a: std.mem.Allocator, mem: *MemStore, fs: []const rc.FileSource, stored: usize) !void {
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const again = try rc.run(a, loadCfg(a, cfg_toml), fs, .{ .result_cache = mem.store() }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expectEqual(stored, env.runs.load(.monotonic));
+    try expectEqual(stored, mem.removes);
+    try expectEqual(@as(u64, 0), cache.toReportDiagnostics(again.cache).hits);
+    try expectEqual(stored, again.report.summary.survived);
+    try expectEqual(report.Violation.ok, report.validate(again.report));
+}
+
+test "regression: a stored verdict its own command evidence contradicts is not served" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+    const stored = try storeSurvivors(a, &mem, &fs);
+
+    // An edited verdict: every command passed, yet the entry says killed.
+    try mem.tamper("\"status\":\"survived\"", "\"status\":\"killed\"");
+    try expectNothingServed(a, &mem, &fs, stored);
+}
+
+test "regression: a stored entry whose command is not a mutant command is not served" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+    const stored = try storeSurvivors(a, &mem, &fs);
+
+    try mem.tamper("\"phase\":\"mutant\"", "\"phase\":\"baseline\"");
+    try expectNothingServed(a, &mem, &fs, stored);
+}
+
+test "regression: a stored entry with an empty argv is not served" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+    const stored = try storeSurvivors(a, &mem, &fs);
+
+    try mem.tamper("\"argv\":[\"zig\",\"build\",\"test\"]", "\"argv\":[]");
+    try expectNothingServed(a, &mem, &fs, stored);
+}
+
+test "a stored entry for another mutant is not served" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+    const stored = try storeSurvivors(a, &mem, &fs);
+
+    // One entry now names a mutant its key does not belong to.
+    var it = mem.map.iterator();
+    const entry = it.next().?.value_ptr;
+    const id_at = std.mem.indexOf(u8, entry.*, "\"mutant_id\":\"").? + "\"mutant_id\":\"".len;
+    const id_end = std.mem.indexOfScalarPos(u8, entry.*, id_at, '"').?;
+    entry.* = try std.mem.replaceOwned(u8, a, entry.*, entry.*[id_at..id_end], "m_00000000000000000000000000000000");
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const again = try rc.run(a, loadCfg(a, cfg_toml), &fs, .{ .result_cache = mem.store() }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expectEqual(@as(usize, 1), env.runs.load(.monotonic));
+    try expectEqual(@as(usize, 1), mem.removes);
+    try expectEqual(@as(u64, stored - 1), cache.toReportDiagnostics(again.cache).hits);
 }

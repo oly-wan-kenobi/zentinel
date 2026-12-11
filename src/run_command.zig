@@ -64,12 +64,19 @@ pub const ResultStore = struct {
     ctx: *anyopaque,
     getFn: *const fn (ctx: *anyopaque, key: []const u8) ?[]const u8,
     putFn: *const fn (ctx: *anyopaque, key: []const u8, bytes: []const u8) void,
+    /// Deletes the entry under a key; called for an entry that is not a valid
+    /// result (`deserializeCachedResult`), so it is not read again by every
+    /// later run whose fresh verdict is not stored over it. Optional.
+    removeFn: ?*const fn (ctx: *anyopaque, key: []const u8) void = null,
 
     pub fn get(self: ResultStore, key: []const u8) ?[]const u8 {
         return self.getFn(self.ctx, key);
     }
     pub fn put(self: ResultStore, key: []const u8, bytes: []const u8) void {
         self.putFn(self.ctx, key, bytes);
+    }
+    pub fn remove(self: ResultStore, key: []const u8) void {
+        if (self.removeFn) |f| f(self.ctx, key);
     }
 };
 
@@ -663,7 +670,8 @@ pub fn run(
     // a hit fills `results[i]` directly and skips both Phase B and Phase B.5 for
     // that mutant. SOUNDNESS: the configured-suite reverify remains the survivor
     // authority -- it is what was stored -- and an unreadable/stale/non-terminal
-    // entry deserializes to null and is treated as a miss, never served.
+    // or otherwise invalid entry deserializes to null, is treated as a miss and is
+    // removed from the store, never served.
     const hits = try arena.alloc(bool, jobs.len);
     @memset(hits, false);
     var hit_count: u64 = 0;
@@ -673,7 +681,10 @@ pub fn run(
         for (job_keys, 0..) |maybe_key, ji| {
             const key = maybe_key orelse continue;
             const bytes = store.get(key) orelse continue;
-            const served = deserializeCachedResult(arena, bytes, mode) orelse continue;
+            const served = deserializeCachedResult(arena, bytes, mode, jobs[ji].candidate.id) orelse {
+                store.remove(key);
+                continue;
+            };
             results[ji] = served;
             hits[ji] = true;
             hit_count += 1;
@@ -894,17 +905,13 @@ fn serializeCachedResult(arena: std.mem.Allocator, result: mutant_runner.Mutatio
     return std.json.Stringify.valueAlloc(arena, entry, .{});
 }
 
-/// Reconstruct a `MutationResult` from a persisted entry, or null when the bytes
-/// are unreadable, carry an unexpected schema, or hold a non-terminal verdict.
-/// Any of those is treated as a miss: a corrupt or stale entry can never be served
-/// as a verdict. `mode` is the run's primary mode; an entry whose recorded mode
-/// disagrees is rejected (the key encodes the primary mode, so this is a
-/// belt-and-braces guard against a hand-edited or stale store).
-fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: report.Mode) ?mutant_runner.MutationResult {
+/// Reconstruct a `MutationResult` from a persisted entry for mutant
+/// `mutant_id` in the run's primary `mode`, or null when the entry is not one
+/// this version could have stored for it (`cachedEntryValid`). Null is a miss:
+/// a corrupt, stale or hand-edited entry can never be served as a verdict.
+fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: report.Mode, mutant_id: []const u8) ?mutant_runner.MutationResult {
     const entry = std.json.parseFromSliceLeaky(CachedResult, arena, bytes, .{}) catch return null;
-    if (!std.mem.eql(u8, entry.schema_version, cached_result_schema)) return null;
-    if (entry.mode != mode) return null;
-    if (!cacheableOutcome(entry.status)) return null;
+    if (!cachedEntryValid(entry, mode, mutant_id)) return null;
     return .{
         .mutant_id = entry.mutant_id,
         .status = entry.status,
@@ -914,6 +921,51 @@ fn deserializeCachedResult(arena: std.mem.Allocator, bytes: []const u8, mode: re
         .evidence = entry.evidence,
         .skip_reason = entry.skip_reason,
     };
+}
+
+/// Whether a parsed entry is one `serializeCachedResult` could have written for
+/// `mutant_id` in `mode`: the current schema, a terminal verdict from command
+/// evidence, well-formed mutant command results, and a status that is exactly
+/// what those commands classify to. The verdict is recomputed, never taken on
+/// trust: a `survived` edited to `killed` would otherwise be served (a killed
+/// mutant whose every command passed), and a malformed command (a `baseline`
+/// phase, an empty argv) would make every report that serves it fail its
+/// schema. The key encodes the mode and the mutant, so a mismatch on either
+/// means a stale or foreign entry.
+fn cachedEntryValid(entry: CachedResult, mode: report.Mode, mutant_id: []const u8) bool {
+    if (!std.mem.eql(u8, entry.schema_version, cached_result_schema)) return false;
+    if (entry.mode != mode) return false;
+    if (!std.mem.eql(u8, entry.mutant_id, mutant_id)) return false;
+    if (!cacheableOutcome(entry.status)) return false;
+    if (entry.classifier_source != .runner_command_evidence) return false;
+    if (entry.skip_reason != null) return false;
+    if (entry.commands.len == 0) return false;
+    for (entry.commands) |c| {
+        if (!cachedCommandValid(c)) return false;
+    }
+    return mutant_runner.classifyFromCommands(mutant_id, mode, entry.commands).status == entry.status;
+}
+
+/// One stored mutant command result: the shape `runner.classifyCommand` and
+/// the fail-fast skip produce, which `report.validate` requires of a mutant.
+fn cachedCommandValid(c: report.CommandResult) bool {
+    if (c.phase != .mutant or c.command.shell) return false;
+    if (c.command.original.len == 0) return false;
+    if (c.command.argv.len == 0 or c.command.argv[0].len == 0) return false;
+    const kind_matches = switch (c.status) {
+        .passed => c.failure_kind == .none and c.exit_code != null and c.exit_code.? == 0,
+        .failed => c.failure_kind == .compile_error or c.failure_kind == .test_failure,
+        .timeout => c.failure_kind == .timeout,
+        .compiler_crash => c.failure_kind == .compiler_crash,
+        .skipped => c.failure_kind == .skipped,
+    };
+    if (!kind_matches) return false;
+    if (c.timed_out != (c.status == .timeout)) return false;
+    if (c.status == .skipped) {
+        const reason = c.skip_reason orelse return false;
+        return reason.len != 0;
+    }
+    return c.skip_reason == null;
 }
 
 fn baseRun(obs: Observation, status: report.RunStatus) report.Run {

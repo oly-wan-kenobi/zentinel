@@ -124,3 +124,23 @@ test "result store: a large entry above the legacy 1 MiB read cap round-trips" {
     try expectEqual(big_size, got.len);
     try expectEqualStrings(payload, got);
 }
+
+test "result store: remove deletes an entry, so a later get misses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    var s = rstore.DiskResultStore{ .io = io, .root_dir = tmp.dir, .dir_path = "results", .gpa = a };
+    const store = s.store();
+    store.put("k1", "{}");
+    store.put("k2", "{}");
+    store.remove("k1");
+    try expect(store.get("k1") == null);
+    try expect(store.get("k2") != null);
+    // Removing an absent entry is not an error.
+    store.remove("k1");
+    try expectEqual(@as(usize, 1), countFiles(io, tmp.dir, "results"));
+}

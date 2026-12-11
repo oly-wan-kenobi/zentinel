@@ -99,6 +99,8 @@ Because per-mutant wall-clock is effectively fixed, the highest-payoff lever is 
 
 Result-cache *reuse* (skipping unchanged mutants across runs) is wired. With `cache.enabled = true` (the default) and without `--no-cache`, a single-mode run serves a mutant from `<cache.directory>/results/` when its whole key matches, including the project hash over every workspace input above, and runs only the rest. Multi-mode runs compute keys but do not reuse results.
 
+Only a `killed`, `survived` or `compile_error` verdict is stored, with every command result behind it. An entry is served only if it is one zentinel could have stored for that mutant: the current entry schema, the run's mode, the mutant's own id, mutant-phase command results with a non-empty argv and consistent status, failure kind, timeout flag and skip reason, and a verdict equal to the one those command results classify to (the verdict is recomputed, never taken from the entry). Any other entry, including an unparseable or truncated one, is a miss: the mutant runs, and the entry is deleted (or replaced by the fresh verdict).
+
 ## Parallel Worker Architecture
 
 ```text

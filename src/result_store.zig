@@ -45,7 +45,7 @@ pub const DiskResultStore = struct {
 
     /// Erase into the core's injected store interface.
     pub fn store(self: *DiskResultStore) run_command.ResultStore {
-        return .{ .ctx = self, .getFn = getTrampoline, .putFn = putTrampoline };
+        return .{ .ctx = self, .getFn = getTrampoline, .putFn = putTrampoline, .removeFn = removeTrampoline };
     }
 
     fn entryPath(self: *DiskResultStore, buf: []u8, key: []const u8) ?[]const u8 {
@@ -78,6 +78,13 @@ pub const DiskResultStore = struct {
             return;
         }
         self.write(key, bytes);
+    }
+
+    /// Delete the entry under `key` (an entry the core found invalid).
+    pub fn remove(self: *DiskResultStore, key: []const u8) void {
+        var buf: [512]u8 = undefined;
+        const path = self.entryPath(&buf, key) orelse return;
+        self.root_dir.deleteFile(self.io, path) catch {};
     }
 
     /// Write every deferred entry (see `defer_writes`).
@@ -125,6 +132,11 @@ pub const DiskResultStore = struct {
     fn putTrampoline(ctx: *anyopaque, key: []const u8, bytes: []const u8) void {
         const self: *DiskResultStore = @ptrCast(@alignCast(ctx));
         self.put(key, bytes);
+    }
+
+    fn removeTrampoline(ctx: *anyopaque, key: []const u8) void {
+        const self: *DiskResultStore = @ptrCast(@alignCast(ctx));
+        self.remove(key);
     }
 };
 

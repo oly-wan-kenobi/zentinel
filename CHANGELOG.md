@@ -361,6 +361,14 @@ change between minor versions; breaking changes are called out here.
   runs in a fresh unmutated workspace copied from the run's snapshot; a
   preflight whose workspace cannot be created is recorded skipped and the
   selection falls back to the configured commands.
+- **A result-cache entry is checked before it is served.** Only the schema
+  tag, the mode and a cacheable status were checked, so a parseable but wrong
+  entry was served run after run: a `survived` entry edited to `killed` showed
+  a killed mutant whose only command passed, and an entry with a `baseline`
+  phase or an empty argv made `report.json` fail its schema. An entry must now
+  belong to the mutant, carry well-formed mutant command results, and hold
+  exactly the verdict those results classify to; anything else is a miss, and
+  the entry is deleted.
 - **The cache key covers everything a test reads through a
   `project.workspace_siblings` link.** Siblings are linked, not copied, but
   were hashed like a workspace copy, skipping their `zig-out` and anything
