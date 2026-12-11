@@ -37,6 +37,7 @@ Tag rules (a fence that breaks one is an `invalid` case, never silently treated 
 | `diagnostic` | `expected` |
 
 - match modes belong to expectation blocks only: `text output` takes `exact`, `contains`, or `regex`; `json expected` takes `exact`, `subset`, or `unordered`
+- `skip:<os>` takes `windows`, `macos`, or `linux`, at most once per fence, and only on a block that runs (see "Skipping on one platform")
 
 ## Common Extraction Rules
 
@@ -58,6 +59,24 @@ Grouping:
 - the implicit group ends at the next producer block, at a Markdown heading (ATX `#` or setext underline), and at any other fenced block
 - an expectation block labeled `case:<label>` attaches to the preceding producer carrying the same label, wherever it is in the file
 - an expectation block that reaches no producer is `invalid`
+
+## Skipping on one platform
+
+An example that cannot run on one platform declares it with `skip:<os>` on its producer block:
+
+```text
+bash cli skip:windows
+```
+
+On that platform the case is reported `skipped` and nothing is materialized or executed: the entry has no `command` or `result` evidence and one diagnostic, `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM`, whose message names the token (`not run on windows (skip:windows)`). A skipped case does not fail the run. On every other platform the token has no effect: the case runs and its expectations are matched as usual.
+
+Rules:
+
+- the value is `windows`, `macos`, or `linux`; any other value is `invalid` (`ZNTL_DOCTEST_UNSUPPORTED_TAG`), so a misspelling never leaves the example running where it was meant to be skipped
+- at most one `skip:` per fence
+- only blocks that run take it: `zig`, `zig test`, `zig compile_fail`, `bash cli`, `toml config`, `toml config_fail`. On an expectation block, a `zig before`/`zig after` pair or a documentation-only fence it is `invalid`
+- the token does not change the case's durable ID (`docs/DOCTEST_SPEC.md`)
+- the prose next to the example says why it cannot run there
 
 ## `zig`
 

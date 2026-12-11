@@ -386,6 +386,7 @@ fn classify(b: *block.Block) ?Problem {
     var kinds: usize = 0;
     var modes: usize = 0;
     var labels: usize = 0;
+    var skips: usize = 0;
     while (it.next()) |tok| {
         if (block.kindFromToken(tok)) |k| {
             kinds += 1;
@@ -404,6 +405,16 @@ fn classify(b: *block.Block) ?Problem {
             } else if (labels == 1) {
                 b.case_label = label;
             }
+        } else if (std.mem.startsWith(u8, tok, "skip:")) {
+            // `skip:<os>` is enforced, so a value that names no platform is an
+            // error: a typo must not leave the case running where it was meant
+            // to be skipped.
+            skips += 1;
+            if (block.skipOsFromValue(tok["skip:".len..])) |os| {
+                if (skips == 1) b.skip_on = os;
+            } else if (problem == null) {
+                problem = unsupported("skip: takes windows, macos or linux");
+            }
         } else if (std.mem.findScalar(u8, tok, ':') != null) {
             // key:value metadata is accepted and preserved via the raw info string.
         } else if (problem == null) {
@@ -417,6 +428,7 @@ fn classify(b: *block.Block) ?Problem {
         .code = error_codes.doctest_invalid_block,
         .message = "a doctest fence takes at most one case label",
     };
+    if (problem == null and skips > 1) problem = unsupported("a doctest fence takes at most one skip: entry");
     if (problem == null and !kindAllowed(b.language, b.kind)) {
         problem = unsupported("doctest kind tag is not supported for this fence language");
     }
@@ -424,6 +436,12 @@ fn classify(b: *block.Block) ?Problem {
         // e.g. `subset` on a text block, or a match mode on a producer block:
         // silently ignoring it would downgrade the documented intent.
         problem = unsupported("match mode is not supported for this doctest block");
+    }
+    if (problem == null and b.skip_on != null and !block.kindRuns(b.language, b.kind)) {
+        // An expectation block, a mutation pair or a documentation-only block
+        // never runs, so there is nothing to skip; a skip there would read as if
+        // it skipped the producer.
+        problem = unsupported("skip: belongs on a block that runs: zig, zig test, zig compile_fail, bash cli, toml config or toml config_fail");
     }
     if (problem) |p| return p;
 

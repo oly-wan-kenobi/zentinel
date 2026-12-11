@@ -384,7 +384,9 @@ Advisory AI fields may grow under `advisory.ai` without changing deterministic r
 
 This contract is executable documentation (`docs/DOCTEST_POLICY.md`). `zentinel doctest` runs the command and validates the documented JSON report fields as a supported subset (`json expected subset`), so the canonical report envelope cannot silently drift from this document. The command mutates the small committed sample project under `test/fixtures/integration/sample`, in the copy of the repository every CLI doctest runs in.
 
-```bash cli
+The example is skipped on Windows (`skip:windows`). There the nested run's workspaces sit inside the doctest's own copy of the repository, which puts the test binary Zig builds for the sample past the 260-character path limit of Windows process creation, so the baseline cannot start.
+
+```bash cli skip:windows
 zentinel --root test/fixtures/integration/sample run --report json
 ```
 

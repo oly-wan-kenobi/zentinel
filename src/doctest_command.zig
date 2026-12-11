@@ -9,6 +9,7 @@
 // pass first (preflight), then the mutation pass over the cases that passed.
 // No cache, no AI.
 const std = @import("std");
+const builtin = @import("builtin");
 const block = @import("doctest/block.zig");
 const parser = @import("doctest/parser.zig");
 const extractor = @import("doctest/extractor.zig");
@@ -121,6 +122,10 @@ pub const Observation = struct {
     /// replaced with `<project>` before matching) and never written to the
     /// report. Empty disables the replacement.
     project_root_abs: []const u8 = "",
+    /// Platform this run executes on: a case whose producer block declares
+    /// `skip:<os>` for it is reported `skipped` instead of run. Tests name a
+    /// platform; the CLI leaves the host's.
+    host_os: std.Target.Os.Tag = builtin.os.tag,
 };
 
 pub const Deps = struct {
@@ -519,7 +524,12 @@ fn runCase(
         .provider = deps.provider,
         .run_id = obs.run_id,
     };
-    const cr = try runner.runCase(ctx, c, producer.content);
+    // A producer that declares `skip:<os>` for this platform is not run at all;
+    // a diagnostic names the token so the report says why.
+    const cr = if (producer.skip_on != null and producer.skip_on.? == obs.host_os)
+        try runner.skippedOnPlatform(ctx, c, obs.host_os)
+    else
+        try runner.runCase(ctx, c, producer.content);
 
     // Output is normalized per case: the absolute path of the case's workspace
     // is replaced before the project root that contains it. A CLI example runs
@@ -603,8 +613,9 @@ fn runCase(
     }
 
     // Snapshot evidence lives in `result`, so a case with an expectation always
-    // has one -- including config cases, which run no process.
-    const result: ?doc_report.Result = if (cr.command != null or producesResult(c.kind) or snapshot != null) .{
+    // has one -- including config cases, which run no process. A skipped case
+    // ran nothing and matched nothing, so it has none.
+    const result: ?doc_report.Result = if (status != .skipped and (cr.command != null or producesResult(c.kind) or snapshot != null)) .{
         .exit_code = cr.exit_code,
         .timed_out = cr.timed_out,
         .duration_ms = 0,

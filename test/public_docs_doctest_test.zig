@@ -95,6 +95,12 @@ fn obs() dc.Observation {
         .zig_version = "0.17.1",
         .project_root = ".",
         .command = "zentinel doctest",
+        // These tests check each documented example against canned executor
+        // output, which does not depend on the platform. Name one the examples
+        // run on, so an example that declares `skip:windows` (docs/REPORT_FORMAT.md)
+        // is still checked when the suite runs on Windows; the real-binary
+        // doctest test covers the skip itself.
+        .host_os = .linux,
     };
 }
 

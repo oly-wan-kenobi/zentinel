@@ -341,6 +341,20 @@ fn skipped(ctx: Context, c: case.Case, reason: []const u8) RunError!CaseResult {
     return base(c, .skipped, null, null, null, false, "", "", reason, &.{});
 }
 
+/// Public diagnostic on a case whose producer block declares `skip:<os>` for the
+/// platform the run is on (docs/DOCTEST_BLOCK_FORMATS.md "Skipping on one
+/// platform"). It carries the reason into the report, which has no other place
+/// for it; the case is `skipped`, not failed.
+pub const skipped_on_platform_code = "ZNTL_DOCTEST_SKIPPED_ON_PLATFORM";
+
+/// A case not run because its producer declares `skip:<os>` for `os`: nothing
+/// is materialized or executed.
+pub fn skippedOnPlatform(ctx: Context, c: case.Case, os: std.Target.Os.Tag) RunError!CaseResult {
+    const reason = try ctx.arena.print("not run on {s} (skip:{s})", .{ @tagName(os), @tagName(os) });
+    const diags = try ctx.arena.dupe(Diagnostic, &.{.{ .code = skipped_on_platform_code, .message = reason }});
+    return base(c, .skipped, null, null, null, false, "", "", reason, diags);
+}
+
 fn base(
     c: case.Case,
     status: Status,

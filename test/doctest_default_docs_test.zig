@@ -183,3 +183,59 @@ test "a case selector resolves in whichever document holds the case and runs onl
     try expectError(error.CaseNotFound, dc.runDocs(a, .{ .format = .json, .case_ref = "docs/a.md:4" }, &docs, obs(), depsOf(&missing_counter)));
     try expectEqual(@as(usize, 0), missing_counter.calls);
 }
+
+const skip_doc =
+    "# S\n" ++
+    "\n" ++
+    "```bash cli skip:windows\n" ++ // 3
+    "zentinel version\n" ++
+    "```\n" ++
+    "\n" ++
+    "```text output\n" ++
+    "zentinel 0.1.0\n" ++
+    "```\n";
+
+fn obsOn(os: std.Target.Os.Tag) dc.Observation {
+    var o = obs();
+    o.host_os = os;
+    return o;
+}
+
+// The Windows CI job ran docs/REPORT_FORMAT.md's nested `zentinel run` example
+// past the Windows path-length limit. The example now carries `skip:windows`:
+// on that platform the case is reported `skipped`, with the reason, and its
+// command is never started; everywhere else it runs and is matched as before.
+test "a case whose producer declares skip:<os> is skipped on that platform only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = [_]dc.Doc{.{ .file = "docs/s.md", .source = skip_doc }};
+
+    var on_windows = Counter{};
+    const skipped = try dc.runDocs(a, .{ .format = .json }, &doc, obsOn(.windows), depsOf(&on_windows));
+    try expectEqual(@as(usize, 0), on_windows.calls);
+    try expectEqual(@as(usize, 1), skipped.report.cases.len);
+    const case = skipped.report.cases[0];
+    try expectEqual(zentinel.doctest.report.Status.skipped, case.status);
+    // Nothing ran, so there is no command or result evidence; the reason is the
+    // case's one diagnostic.
+    try expect(case.command == null);
+    try expect(case.result == null);
+    try expectEqual(@as(usize, 1), case.diagnostics.len);
+    try expectEqualStrings(zentinel.doctest.runner.skipped_on_platform_code, case.diagnostics[0].code);
+    try expectEqualStrings("not run on windows (skip:windows)", case.diagnostics[0].message);
+    try expectEqual(@as(u64, 1), skipped.report.summary.skipped);
+    // A skip is not a failure: the run passes.
+    try expectEqual(@as(u8, 0), skipped.exit_code);
+    try expectEqual(zentinel.doctest.report.Violation.ok, zentinel.doctest.report.validate(skipped.report));
+
+    // Elsewhere the command runs, and its expectation is matched: the mock
+    // prints nothing, so `zentinel 0.1.0` is not found and the case fails.
+    for ([_]std.Target.Os.Tag{ .linux, .macos }) |os| {
+        var counter = Counter{};
+        const ran = try dc.runDocs(a, .{ .format = .json }, &doc, obsOn(os), depsOf(&counter));
+        try expectEqual(@as(usize, 1), counter.calls);
+        try expectEqual(zentinel.doctest.report.Status.failed, ran.report.cases[0].status);
+        try expectEqual(@as(u8, 1), ran.exit_code);
+    }
+}

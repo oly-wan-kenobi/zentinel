@@ -315,6 +315,14 @@ change between minor versions; breaking changes are called out here.
 
 ### Added
 
+- **`skip:<os>` on a doctest fence** (`windows`, `macos` or `linux`): an
+  example that cannot run on one platform is reported `skipped` there, with a
+  `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM` diagnostic naming the token, and runs
+  everywhere else. A misspelled value, a second `skip:`, or the token on a
+  block that never runs makes the fence invalid. The `docs/REPORT_FORMAT.md`
+  example that runs a nested `zentinel run` now carries `skip:windows`: inside
+  a doctest's project copy that run's test binary sits past the Windows
+  path-length limit.
 - **`[project] workspace_siblings`** (`["../core", ...]`): each named sibling
   of the project root is symlinked beside the per-mutant workspace copies,
   so a package whose build reads `../core` (a `build.zig.zon` path

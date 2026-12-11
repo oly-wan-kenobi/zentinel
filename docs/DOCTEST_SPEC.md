@@ -71,6 +71,8 @@ invalid
 
 `expected_compile_error` is a pass status for `zig compile_fail` only.
 
+A case is `skipped` in a normal run when it is a `zig before`/`zig after` mutation example (validated by `--mutate`), or when its producer block declares `skip:<os>` for the platform the run is on (`docs/DOCTEST_BLOCK_FORMATS.md`, "Skipping on one platform").
+
 Any ordinary doctest status other than `passed`, `skipped`, or `expected_compile_error` makes `zentinel doctest` exit `1`. Invalid CLI/config/case selector usage still exits `2`, and internal zentinel failures exit `4`.
 
 ## Doctest Case Kind Enum
@@ -483,7 +485,7 @@ Report field rules:
 | `case.command` | Structured command evidence when the case executes a command, otherwise `null`. `cwd` is `<project>` for a CLI example (its copy of the project) and `<workspace>` for a Zig case, whose `argv` is the stable workspace-relative `zig test src/doctest.zig`. A rejected CLI command was not executed and has `null`. `argv` is never empty. |
 | `case.result` | Bounded deterministic execution, normalization, and mismatch evidence when available. Present whenever a command ran or snapshot evidence exists, including config cases. Excerpts are strings: bytes of captured output that are not valid UTF-8 are replaced with U+FFFD. |
 | `case.result.snapshot` | Required when output matching or snapshot evidence exists; otherwise `null`. Non-null snapshot objects require `expected_excerpt`, `actual_excerpt`, `normalized_expected_excerpt`, `normalized_actual_excerpt`, `match_mode`, `expected_block_ref`, `actual_ref`, and `matched`. |
-| `case.diagnostics` | Array of compiler-like diagnostics with stable error codes for invalid or failing cases. |
+| `case.diagnostics` | Array of compiler-like diagnostics with stable error codes for invalid or failing cases. A case skipped by `skip:<os>` carries one `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM` entry naming the token, and has `null` `command` and `result`. |
 | `case.advisory.ai` | Optional advisory AI payload; never required for deterministic doctest execution. |
 
 `additionalProperties` should be false for the report envelope, run object, summary object, case object, command object, result object, diagnostic object, and advisory object unless a future schema version explicitly opens a field.

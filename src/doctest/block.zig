@@ -33,6 +33,10 @@ pub const Block = struct {
     case_label: ?[]const u8,
     /// True only for a recognized, supported executable doctest block.
     is_doctest: bool,
+    /// Platform this block's case is not run on (`skip:<os>`); null when the
+    /// block runs everywhere. On that platform the case is reported `skipped`
+    /// (docs/DOCTEST_BLOCK_FORMATS.md "Skipping on one platform").
+    skip_on: ?std.Target.Os.Tag = null,
     /// True when a section heading separates this block from the previous
     /// fenced block; a heading ends implicit expectation grouping
     /// (docs/DOCTEST_ARCHITECTURE.md "Grouping rules").
@@ -85,6 +89,29 @@ pub fn kindFromToken(tok: []const u8) ?Kind {
     if (std.mem.eql(u8, tok, "after")) return .after;
     if (std.mem.eql(u8, tok, "cli")) return .cli;
     return null;
+}
+
+/// The platform a `skip:<os>` value names: `windows`, `macos` or `linux`
+/// (`std.Target.Os.Tag` names). Any other value is not a platform zentinel
+/// runs on, so the fence is invalid rather than silently run everywhere.
+pub fn skipOsFromValue(value: []const u8) ?std.Target.Os.Tag {
+    if (std.mem.eql(u8, value, "windows")) return .windows;
+    if (std.mem.eql(u8, value, "macos")) return .macos;
+    if (std.mem.eql(u8, value, "linux")) return .linux;
+    return null;
+}
+
+/// Whether a block of this language and kind runs something in a normal
+/// doctest run, and so may carry `skip:<os>`: a Zig snippet (compile-pass,
+/// `test`, `compile_fail`), a `bash cli` command or a `toml config`/`config_fail`
+/// validation. Expectation blocks and `zig before`/`after` pairs never run.
+pub fn kindRuns(language: Language, kind: Kind) bool {
+    return switch (language) {
+        .zig => kind == .none or kind == .unit_test or kind == .compile_fail,
+        .bash => kind == .cli,
+        .toml => kind == .config or kind == .config_fail,
+        else => false,
+    };
 }
 
 pub fn matchModeFromToken(tok: []const u8) ?MatchMode {
