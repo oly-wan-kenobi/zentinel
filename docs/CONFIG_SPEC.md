@@ -47,7 +47,10 @@ The subset is strict where TOML is strict, so a config zentinel accepts means th
 - every key belongs to a table; a key before the first header is rejected;
 - an unknown table is rejected even when it holds no key;
 - an integer has no leading zeros (`007` is an error);
-- a string holds no raw control bytes (NUL, a raw newline, ESC, ...); write an escape instead.
+- the file is UTF-8 (an optional leading byte-order mark is skipped); an invalid UTF-8 byte sequence anywhere, comments included, is an error at its line;
+- lines end in LF or CRLF; a carriage return that is not followed by a newline is an error;
+- a comment holds no control character other than tab (no NUL, ESC, DEL, ...);
+- a string holds no raw control character other than tab. A newline, tab or carriage return is written with the escape `\n`, `\t` or `\r`; the subset has no escape for any other control character (NUL, ESC, ...), so a string cannot contain one.
 
 Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG_INVALID_VALUE`; agents must not add a TOML dependency only to support syntax outside this subset.
 

@@ -98,6 +98,19 @@ change between minor versions; breaking changes are called out here.
   `exclude = ["src/gen\\x.zig"]` did not exclude the file `src/gen\x.zig` and
   the same pattern in `include` selected nothing. A backslash is now a
   separator only on Windows, as `docs/CONFIG_SPEC.md` says.
+- **`zentinel.toml` must be UTF-8.** A Latin-1 byte in a string was copied
+  into the value (a project name or a test command argument) and one in a
+  comment was skipped; any invalid UTF-8 sequence is now a
+  `ZNTL_CONFIG_PARSE_ERROR` at its line.
+- **A comment may no longer hold control characters.** NUL, ESC (a terminal
+  escape sequence), DEL and the like were accepted in `#` comments; only tab is
+  now allowed, as in TOML.
+- **A lone carriage return is a parse error.** A CR not followed by LF was
+  treated as spacing, so `# note\r[project]` hid the table inside the comment
+  for zentinel while a reader that ends lines at CR saw it. CRLF line endings
+  load as before.
+- `docs/CONFIG_SPEC.md` no longer tells users to write NUL or ESC in a string
+  as an escape: the subset has no escape for them.
 - **On Windows, test commands can start programs by name again.** The minimal
   command environment carried `PATH` but not `PATHEXT`, and Windows resolves a
   bare name (`zig` to `zig.exe`) through `PATHEXT` as the spawning process

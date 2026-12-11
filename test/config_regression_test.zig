@@ -350,3 +350,73 @@ test "regression: every configured and command-line path refuses a drive-relativ
     try expectEqualStrings("--input-report", zentinel.readPathOutsideRootOption(&.{ "--input-report", "C:report.json" }).?);
     try expectEqualStrings("--file", zentinel.readPathOutsideRootOption(&.{ "--file", "D:README.md" }).?);
 }
+
+const LineCase = struct { toml: []const u8, line: usize };
+
+fn expectParseErrorAt(a: std.mem.Allocator, cases: []const LineCase, needle: []const u8) !void {
+    for (cases) |case| {
+        const diag = try loadFails(a, case.toml);
+        try expectEqual(config.Code.parse_error, diag.code);
+        if (case.line != diag.line or std.mem.find(u8, diag.message, needle) == null) {
+            std.debug.print("line {d} \"{s}\" for:\n{s}\n", .{ diag.line, diag.message, case.toml });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "regression: zentinel.toml must be UTF-8, reported at the line of the first bad byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        // a Latin-1 e-acute inside a string
+        .{ .toml = "[project]\nname = \"caf\xe9\"\n", .line = 2 },
+        // junk in a comment
+        .{ .toml = "# \xff\xfe\n[project]\n", .line = 1 },
+        // an overlong encoding of '/'
+        .{ .toml = "[project]\n\n# ok\nname = \"x\" # \xc0\xaf\n", .line = 4 },
+        // a UTF-16 surrogate encoded as UTF-8
+        .{ .toml = "[project]\nname = \"\xed\xa0\x80\"\n", .line = 2 },
+        // a sequence cut short
+        .{ .toml = "[project]\nname = \"\xe2\x82\"\n", .line = 2 },
+        // a lone continuation byte after a BOM
+        .{ .toml = "\xef\xbb\xbf[project]\n\x80\n", .line = 2 },
+    }, "UTF-8");
+    // Well-formed multi-byte UTF-8 still loads, in strings and comments.
+    const cfg = try loadOk(a, "# caf\xc3\xa9 \xe2\x9c\x93\n[project]\nname = \"caf\xc3\xa9\"\n");
+    try expectEqualStrings("caf\xc3\xa9", cfg.project_name);
+}
+
+test "regression: a comment may not hold a control character other than tab" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        .{ .toml = "# a\x00b\n[project]\n", .line = 1 },
+        .{ .toml = "[project]\n# \x1b[31mred\x1b[0m\n", .line = 2 },
+        .{ .toml = "[project]\nname = \"x\" # \x7f\n", .line = 2 },
+        .{ .toml = "[project]\n#\x0c\n", .line = 2 },
+    }, "control character in comment");
+    // A tab in a comment is fine.
+    _ = try loadOk(a, "#\tindented\n[project]\nname = \"x\"\t# trailing\tcomment\n");
+}
+
+test "regression: a carriage return is accepted only as part of CRLF" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        .{ .toml = "[project]\nname\r= \"x\"\n", .line = 2 },
+        .{ .toml = "[project]\rname = \"x\"\n", .line = 1 },
+        .{ .toml = "[project]\nname = \"x\"\r\r\n", .line = 2 },
+        .{ .toml = "[project]\nname = \"x\"\rroot = \".\"\n", .line = 2 },
+        // A lone CR in a comment would hide the header after it.
+        .{ .toml = "# comment\r[project]\n", .line = 1 },
+        .{ .toml = "[project]\ninclude = [\r\"src/**/*.zig\"]\n", .line = 2 },
+        .{ .toml = "[project]\r", .line = 1 },
+    }, "carriage return");
+    // CRLF line endings load as before, comments and arrays included.
+    const cfg = try loadOk(a, "# zentinel\r\n[project]\r\nname = \"crlf\" # c\r\n\r\ninclude = [\r\n  \"src/**/*.zig\", # first\r\n]\r\n");
+    try expectEqualStrings("crlf", cfg.project_name);
+    try expectEqual(@as(usize, 1), cfg.include.len);
+}
