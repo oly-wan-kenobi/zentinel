@@ -113,6 +113,11 @@ change between minor versions; breaking changes are called out here.
   one that names a directory used to fail only when the report was written,
   after every mutant had run. An unknown `run` option is now named in the
   error.
+- **stdout and stderr no longer overwrite each other in one file.** Both were
+  written from offset 0 of their descriptor, so `zentinel run > log 2>&1`
+  lost the progress lines and `(echo header; zentinel version) > log` lost
+  the header. zentinel now appends at the descriptor's offset, as a shell
+  redirect expects.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

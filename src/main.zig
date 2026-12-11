@@ -16,12 +16,16 @@ pub fn main(init: std.process.Init) u8 {
 
     const io = init.io;
 
+    // Streaming, not positional: a positional writer writes from offset 0, so
+    // with both streams redirected to one file (`> f 2>&1`), or to a file that
+    // already holds output (`(echo x; zentinel version) > f`), each overwrote
+    // the other. A streaming writer appends at the descriptor's own offset.
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     var stderr_buffer: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
     const code = runCli(init, stdout, stderr) catch |err| return reportUnhandled(err, &stdout_writer, stderr);

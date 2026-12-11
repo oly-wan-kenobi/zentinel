@@ -874,6 +874,35 @@ test "a stdout write failure ends with one diagnostic line and the internal-erro
     try expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "\n"));
 }
 
+// A shell redirect hands zentinel a file descriptor that may already hold
+// output (`(echo BEFORE; zentinel version) > f`) or that it shares between
+// stdout and stderr (`> f 2>&1`). zentinel must append at the descriptor's
+// offset; writing each stream from offset 0 lost the earlier text.
+test "regression: stdout and stderr redirected to one file keep each other's output" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    const exe = try exePath(a);
+
+    try expectOk(try spawn(a, tmp.dir, &.{ "sh", "-c", "(echo BEFORE; \"$0\" version) > version.txt", exe }));
+    const version = try tmp.dir.readFileAlloc(io, "version.txt", a, read_limit);
+    if (!std.mem.startsWith(u8, version, "BEFORE\nzentinel ")) {
+        std.debug.print("version.txt:\n{s}\n", .{version});
+        return error.TestEarlierOutputLost;
+    }
+
+    try expectOk(try spawn(a, tmp.dir, &.{ "sh", "-c", "\"$0\" run > both.txt 2>&1", exe }));
+    const both = try tmp.dir.readFileAlloc(io, "both.txt", a, read_limit);
+    // The progress line (stderr) and the text report (stdout) are both there.
+    try expectContains(both, "[1/1] survived arithmetic_add_sub src/calc.zig:2\n");
+    try expectContains(both, "1 mutant: 0 killed, 1 survived\n");
+}
+
 test "regression: run names an unknown option and rejects an unusable --output before running" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
