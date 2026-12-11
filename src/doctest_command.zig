@@ -167,7 +167,7 @@ pub fn normalizeDocPath(arena: std.mem.Allocator, path: []const u8) std.mem.Allo
 /// Environment variable the CLI sets for every process a doctest spawns. A
 /// nested `zentinel doctest` run sees it and refuses to start, so a document
 /// that (directly or indirectly) doctests itself cannot recurse without bound.
-pub const active_env_var = "ZENTINEL_DOCTEST_ACTIVE";
+pub const active_env_var = proc.doctest_active_env_var;
 
 /// Whether a doctest invocation must be refused because it is itself running
 /// inside a doctest (`active` is whether `active_env_var` is set). Only the

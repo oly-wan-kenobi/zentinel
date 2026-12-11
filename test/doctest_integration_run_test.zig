@@ -437,6 +437,52 @@ test "zentinel doctest refuses to run from inside a doctest" {
     try expectExit(mutate, 2);
 }
 
+test "regression: the recursion guard holds through a nested zentinel run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The doc runs `zentinel run`, whose test command runs `zentinel doctest`.
+    // The run's minimal environment dropped the doctest marker, so the nested
+    // doctest ran; with a suite that doctests the same doc this recursed
+    // without bound. The nested target here is a case-free doc, so even
+    // without the guard the chain stops after one level.
+    const doc =
+        \\# Chain
+        \\
+        \\```bash cli
+        \\zentinel run --report json
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "chain.md", doc, a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "docs/plain.md", .data = "# Plain\n\nNo examples here.\n" });
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "doctest_chain"
+        \\include = ["calc.zig"]
+        \\
+        \\[test]
+        \\commands = ["zentinel doctest --file docs/plain.md"]
+        \\
+    });
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/chain.md", "--format", "json" });
+    try expectExit(result, 1);
+    const cases = try reportCases(a, result);
+    try expectEqualStrings("failed", status(cases[0]));
+    const res = cases[0].object.get("result").?.object;
+    // The nested run's baseline is refused (exit 3), and its report says why.
+    try expectEqual(@as(i64, 3), res.get("exit_code").?.integer);
+    try expect(std.mem.find(u8, res.get("stdout_excerpt").?.string, "ZNTL_DOCTEST_COMMAND_REJECTED") != null);
+}
+
 test "doctest --mutate validates normally first and fails on an invalid block" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

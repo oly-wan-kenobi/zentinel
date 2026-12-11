@@ -327,6 +327,14 @@ change between minor versions; breaking changes are called out here.
   `bash cli` doctest that is absolute, drive-prefixed or has a `..` segment
   (including `--option=value` values and `--scope-files` entries) is now
   rejected with `ZNTL_DOCTEST_COMMAND_REJECTED` before anything runs.
+- **The doctest recursion guard holds through `zentinel run`.** A CLI doctest
+  that ran `zentinel run` started that run's test commands with the minimal
+  environment, which dropped `ZENTINEL_DOCTEST_ACTIVE`. A suite that runs
+  `zentinel doctest` on the same document then recursed without bound
+  (hundreds of processes, no report). The minimal command environment now
+  keeps the marker whenever zentinel has it, so the nested `zentinel doctest`
+  refuses to start and the run's baseline fails. Outside a doctest nothing
+  changes.
 
 ### Added
 

@@ -28,7 +28,7 @@ A documentation file is read whole and may be at most 64 MiB, like a source file
 
 `zentinel doctest --mutate` first validates examples normally, then uses mutation testing to check whether the examples are behaviorally strong enough to detect documented mutations. The normal pass is the same one `zentinel doctest` runs: its cases are in the report, and a failing or invalid case makes the command exit `1`. Only `zig test` cases that passed it are mutated. `--mutate` works on one document and requires `--file`.
 
-`zentinel doctest` refuses to start from inside a doctest. Every process a doctest spawns carries `ZENTINEL_DOCTEST_ACTIVE` in its environment; when `zentinel doctest` or `zentinel doctest --mutate` sees it, it prints `ZNTL_DOCTEST_COMMAND_REJECTED` and exits `2`. A document therefore cannot doctest itself, directly or through another document. The advisory doctest AI subcommands are not affected.
+`zentinel doctest` refuses to start from inside a doctest. Every process a doctest spawns carries `ZENTINEL_DOCTEST_ACTIVE` in its environment; when `zentinel doctest` or `zentinel doctest --mutate` sees it, it prints `ZNTL_DOCTEST_COMMAND_REJECTED` and exits `2`. A document therefore cannot doctest itself, directly, through another document, or through a `zentinel run` whose test commands run `zentinel doctest`: the minimal command environment a nested `zentinel run` gives its test commands keeps `ZENTINEL_DOCTEST_ACTIVE` (docs/SANDBOX_SECURITY.md). The advisory doctest AI subcommands are not affected.
 
 ## Supported Case Types
 

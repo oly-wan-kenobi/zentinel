@@ -596,3 +596,35 @@ test "minimalEnvironWith copies exactly the configured passthrough keys that the
     defer minimal2.deinit();
     try expectEqualStrings("./.zig-cache", minimal2.get("ZIG_LOCAL_CACHE_DIR").?);
 }
+
+// Regression: a CLI doctest ran `zentinel run`, whose test command ran
+// `zentinel doctest`. The run built its commands' environment from the
+// allowlist alone, so the doctest marker was dropped and the nested doctest
+// did not know it was nested: a doc whose suite documents itself recursed
+// without bound.
+test "the minimal environment carries the doctest recursion marker when zentinel has it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("PATH", "/usr/bin");
+    try parent.put(runner.doctest_active_env_var, "1");
+    for ([_]std.Target.Os.Tag{ .linux, .macos, .windows }) |os_tag| {
+        var nested = try runner.minimalEnvironFor(a, &parent, &.{}, os_tag);
+        defer nested.deinit();
+        try expectEqualStrings("1", nested.get(runner.doctest_active_env_var).?);
+    }
+    try expectEqualStrings("ZENTINEL_DOCTEST_ACTIVE", runner.doctest_active_env_var);
+    try expectEqualStrings(runner.doctest_active_env_var, zentinel.doctest_command.active_env_var);
+
+    // Outside a doctest nothing is synthesized, so an ordinary run's command
+    // environment (and its environment hash) is unchanged.
+    var bare = std.process.Environ.Map.init(a);
+    defer bare.deinit();
+    try bare.put("PATH", "/usr/bin");
+    var plain = try runner.minimalEnviron(a, &bare);
+    defer plain.deinit();
+    try expect(plain.get(runner.doctest_active_env_var) == null);
+}

@@ -221,7 +221,7 @@ Rules:
 - generated workspaces are safe to delete
 - absolute paths are normalized out of snapshots: the workspace path becomes `<workspace>` for a Zig case and `<project>` for a CLI case
 - symlink escape rules from `docs/SANDBOX_SECURITY.md` apply to creation and to cleanup: a workspace path that leaves the project root through a symlink is neither written nor deleted, and the case is `invalid` with `ZNTL_DOCTEST_WORKSPACE_FAILED`
-- every process a doctest spawns runs with the minimal command environment plus `ZENTINEL_DOCTEST_ACTIVE`, which makes a nested `zentinel doctest` refuse to start
+- every process a doctest spawns runs with the minimal command environment plus `ZENTINEL_DOCTEST_ACTIVE`, which makes a nested `zentinel doctest` refuse to start; the minimal environment keeps the marker whenever zentinel has it, so it also reaches the test commands of a `zentinel run` started from a CLI doctest
 
 ## Zig Compiler Integration
 

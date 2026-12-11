@@ -31,6 +31,14 @@ pub const env_allowlist = [_][]const u8{ "PATH", "HOME", "TMPDIR", "ZIG_GLOBAL_C
 /// it is started without `PATHEXT`, even with `PATH` intact.
 pub const windows_env_allowlist = [_][]const u8{"PATHEXT"};
 
+/// The marker every process a doctest starts carries, so a `zentinel doctest`
+/// started inside a doctest refuses to run (docs/DOCTEST_SPEC.md). It is copied
+/// into the minimal command environment whenever zentinel itself has it: a CLI
+/// doctest that runs `zentinel run` hands it on to that run's test commands, so
+/// a suite that runs `zentinel doctest` cannot recurse through the run.
+/// Outside a doctest it is absent and nothing is synthesized.
+pub const doctest_active_env_var = "ZENTINEL_DOCTEST_ACTIVE";
+
 /// The keys `os_tag` adds to `env_allowlist` (docs/SANDBOX_SECURITY.md).
 pub fn platformEnvAllowlist(os_tag: std.Target.Os.Tag) []const []const u8 {
     return if (os_tag == .windows) &windows_env_allowlist else &.{};
@@ -38,7 +46,8 @@ pub fn platformEnvAllowlist(os_tag: std.Target.Os.Tag) []const []const u8 {
 
 /// Build the minimal command environment from a parent environment: copy only the
 /// allowlisted keys that are present (absent keys are omitted, never synthesized;
-/// the host platform's `platformEnvAllowlist` keys count as allowlisted),
+/// the host platform's `platformEnvAllowlist` keys and `doctest_active_env_var`
+/// count as allowlisted),
 /// force `LC_ALL=C`/`LANG=C` for deterministic, locale-independent tool output, and
 /// force a cwd-relative `ZIG_LOCAL_CACHE_DIR` (docs/SANDBOX_SECURITY.md). This makes
 /// the report's `environment_policy = minimal` label truthful -- the real executor
@@ -80,6 +89,7 @@ pub fn minimalEnvironFor(gpa: std.mem.Allocator, parent: *const std.process.Envi
     for (passthrough) |key| {
         if (parent.get(key)) |value| try out.put(key, value);
     }
+    if (parent.get(doctest_active_env_var)) |value| try out.put(doctest_active_env_var, value);
     try out.put("LC_ALL", "C");
     try out.put("LANG", "C");
     // Override any forwarded ZIG_LOCAL_CACHE_DIR with the cwd-relative per-workspace
