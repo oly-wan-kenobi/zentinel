@@ -294,6 +294,11 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
     var entries: std.ArrayList(Entry) = .empty;
     var sections: std.ArrayList(Section) = .empty;
     var section: []const u8 = "";
+    // Duplicate checks are hash lookups: a pairwise scan made a 30,000-key
+    // file take over half a minute. A table is defined once, so its keys are
+    // contiguous and `keys` only has to hold the current table's.
+    var section_names: std.StringHashMapUnmanaged(void) = .empty;
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
 
     while (true) {
         try p.skipTrivia();
@@ -319,11 +324,10 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
             // TOML forbids defining a table twice; a second `[project]` far from
             // the first would silently merge two blocks the author thought were
             // separate.
-            for (sections.items) |seen| {
-                if (std.mem.eql(u8, seen.name, name)) return p.fail("duplicate section");
-            }
+            if ((try section_names.getOrPut(arena, name)).found_existing) return p.fail("duplicate section");
             try sections.append(arena, .{ .name = name, .line = header_line });
             section = name;
+            keys.clearRetainingCapacity();
             continue;
         }
 
@@ -335,11 +339,7 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
         // TOML forbids defining a key twice in the same table, and resolution is
         // first-wins, so a duplicate would silently drop the later value the author
         // wrote. Reject it with a parse error at the redefinition line.
-        for (entries.items) |e| {
-            if (std.mem.eql(u8, e.section, section) and std.mem.eql(u8, e.key, key)) {
-                return p.fail("duplicate key");
-            }
-        }
+        if ((try keys.getOrPut(arena, key)).found_existing) return p.fail("duplicate key");
         p.advance();
         try p.skipInline();
         if (p.atEnd()) return p.fail("missing value");

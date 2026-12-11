@@ -420,3 +420,35 @@ test "regression: a carriage return is accepted only as part of CRLF" {
     try expectEqualStrings("crlf", cfg.project_name);
     try expectEqual(@as(usize, 1), cfg.include.len);
 }
+
+test "regression: duplicate detection is not quadratic: 30,000 keys and 30,000 tables parse quickly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const toml = zentinel.config_toml;
+    const n = 30_000;
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "[project]\n");
+    for (0..n) |i| try src.print(a, "k{d} = \"v\"\n", .{i});
+    for (0..n) |i| try src.print(a, "[t{d}]\nk{d} = 1\n", .{ i, i });
+
+    const io = std.testing.io;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    var diag: toml.Diagnostic = .{};
+    const doc = try toml.parse(a, src.items, &diag);
+    const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+    try expectEqual(@as(usize, 2 * n), doc.entries.len);
+    try expectEqual(@as(usize, n + 1), doc.sections.len);
+    // The pairwise scan took over half a minute here in a Debug build.
+    try expect(elapsed_ns < 5 * std.time.ns_per_s);
+
+    // Duplicates are still found, at the line that repeats them, and the same
+    // key in two tables is not a duplicate.
+    var dup: toml.Diagnostic = .{};
+    try std.testing.expectError(error.ParseError, toml.parse(a, "[a]\nk = 1\n[b]\nk = 1\nj = 2\nk = 3\n", &dup));
+    try expectEqual(@as(usize, 6), dup.line);
+    try expectEqualStrings("duplicate key", dup.message);
+    try std.testing.expectError(error.ParseError, toml.parse(a, "[a]\n[b]\n[ a ]\n", &dup));
+    try expectEqual(@as(usize, 3), dup.line);
+    try expectEqualStrings("duplicate section", dup.message);
+}
