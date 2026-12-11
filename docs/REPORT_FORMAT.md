@@ -15,6 +15,10 @@ zentinel reports are deterministic artifacts. They must support human diagnosis,
 
 JSON is the canonical report format.
 
+## Text Encoding
+
+Every report zentinel writes is valid UTF-8: `report.json`, the JSONL report and the `list-mutants --format json` listing. Strings that come from the project can hold any bytes: a file name, source text in `original`, `replacement` and `diff`, a configured command, captured output. Each byte that is not part of a valid UTF-8 sequence (a stray or truncated byte, an overlong encoding, an encoded surrogate) is written as one U+FFFD REPLACEMENT CHARACTER, and valid text is written unchanged. The replacement is deterministic and applies to every string field, so a JSON string is never written as an array of numbers. It changes only what is written: the durable mutant `id` is still derived from the original bytes.
+
 ## JSON Envelope
 
 ```json

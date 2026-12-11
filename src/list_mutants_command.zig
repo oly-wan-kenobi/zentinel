@@ -18,6 +18,7 @@ const integer_boundary = @import("mutators/integer_boundary.zig");
 const loop_boundary = @import("mutators/loop_boundary.zig");
 const run_command = @import("run_command.zig");
 const astgen_filter = @import("astgen_filter.zig");
+const report = @import("report.zig");
 
 /// One eligible source file and its bytes (shared with the run command).
 pub const FileSource = run_command.FileSource;
@@ -204,7 +205,9 @@ const Listing = struct {
     mutants: []const mutant.Mutant,
 };
 
-/// Deterministic, pretty-printed JSON listing of the candidate set.
+/// Deterministic, pretty-printed JSON listing of the candidate set. Every
+/// string is valid UTF-8, like the report's (docs/REPORT_FORMAT.md, Text
+/// Encoding): a file name or source text that is not is written with U+FFFD.
 pub fn renderJson(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, Listing{ .total = candidates.len, .mutants = candidates }, .{ .whitespace = .indent_2 });
+    return report.jsonAlloc(arena, Listing{ .total = candidates.len, .mutants = candidates }, .{ .whitespace = .indent_2 });
 }

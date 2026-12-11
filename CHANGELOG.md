@@ -122,6 +122,13 @@ change between minor versions; breaking changes are called out here.
   on `\n` only, so every element kept the carriage return of its line ending
   and the text report printed it raw. `original` and `replacement` still carry
   the exact source bytes.
+- **Reports are valid UTF-8 whatever bytes the project holds.** A string that
+  was not valid UTF-8 (a Latin-1 file name, a raw byte in a source comment or
+  string literal, a configured command, captured output) was written to
+  `report.json`, the JSONL report and `list-mutants --format json` as an array
+  of numbers, so the report failed its schema and `explain` rejected it. Every
+  string is now written with each invalid byte replaced by U+FFFD
+  (`docs/REPORT_FORMAT.md`, Text Encoding).
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

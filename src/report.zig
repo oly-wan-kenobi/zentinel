@@ -208,11 +208,76 @@ pub const Report = struct {
 // --- Serialization ---------------------------------------------------------
 
 /// Serialize a report as deterministic, pretty-printed canonical JSON. This is
-/// the single report serializer: the CLI writes the returned buffer with
-/// `writeFile` (atomic, symlink-safe), so there is no streaming variant to drift
-/// out of sync with it.
+/// the single report serializer, so there is no streaming variant to drift out
+/// of sync with it.
 pub fn toJson(arena: std.mem.Allocator, report: Report) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
+    return jsonAlloc(arena, report, .{ .whitespace = .indent_2 });
+}
+
+/// Serialize `value` as JSON with every string valid UTF-8 (`toValidUtf8`).
+/// Every JSON artifact zentinel writes from the report model -- `report.json`,
+/// JSONL, the `list-mutants` listing, the benchmark record -- goes through
+/// here: `std.json.Stringify` writes a `[]const u8` that is not valid UTF-8 as
+/// an array of numbers, which no schema accepts (docs/REPORT_FORMAT.md, Text
+/// Encoding).
+pub fn jsonAlloc(arena: std.mem.Allocator, value: anytype, options: std.json.Stringify.Options) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(arena, try toValidUtf8(arena, value), options);
+}
+
+/// A copy of `value` in which every string, at any depth, is valid UTF-8:
+/// each byte that is not part of a valid UTF-8 sequence becomes U+FFFD
+/// (`sanitizeUtf8`). File names, source text, configured commands and captured
+/// output come from the project and may hold any bytes; replacing them here,
+/// on output, covers every field of the model at once, including fields added
+/// later. Parts that need no change are shared, not copied, so a valid value
+/// (the common case) is returned as is without allocating.
+pub fn toValidUtf8(arena: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!@TypeOf(value) {
+    var changed = false;
+    return validUtf8Value(arena, value, &changed);
+}
+
+fn validUtf8Value(arena: std.mem.Allocator, value: anytype, changed: *bool) std.mem.Allocator.Error!@TypeOf(value) {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void => return value,
+        .optional => {
+            const inner = value orelse return null;
+            return try validUtf8Value(arena, inner, changed);
+        },
+        .@"struct" => |info| {
+            var out = value;
+            inline for (info.field_names, info.field_attrs) |name, attrs| {
+                if (attrs.@"comptime") continue;
+                @field(out, name) = try validUtf8Value(arena, @field(value, name), changed);
+            }
+            return out;
+        },
+        .pointer => |info| {
+            if (info.size != .slice or !info.attrs.@"const" or info.sentinel() != null) {
+                @compileError("toValidUtf8: unsupported type " ++ @typeName(T));
+            }
+            if (info.child == u8) {
+                if (std.unicode.utf8ValidateSlice(value)) return value;
+                changed.* = true;
+                return sanitizeUtf8(arena, value);
+            }
+            var copy: ?[]info.child = null;
+            for (value, 0..) |item, i| {
+                var item_changed = false;
+                const cleaned = try validUtf8Value(arena, item, &item_changed);
+                if (item_changed and copy == null) {
+                    const fresh = try arena.alloc(info.child, value.len);
+                    @memcpy(fresh[0..i], value[0..i]);
+                    copy = fresh;
+                }
+                if (copy) |c| c[i] = cleaned;
+            }
+            const c = copy orelse return value;
+            changed.* = true;
+            return c;
+        },
+        else => @compileError("toValidUtf8: unsupported type " ++ @typeName(T)),
+    }
 }
 
 // --- Summary + ordering ----------------------------------------------------
@@ -614,8 +679,11 @@ pub fn normalizeExcerpt(arena: std.mem.Allocator, text: []const u8) std.mem.Allo
 }
 
 /// Replace every byte that is not part of a valid UTF-8 sequence with U+FFFD,
-/// leaving valid text (the common case) untouched and unallocated.
-fn sanitizeUtf8(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+/// one U+FFFD per such byte, leaving valid text (the common case) untouched
+/// and unallocated. A truncated sequence, a stray continuation byte, an
+/// overlong encoding and an encoded surrogate are all invalid. Deterministic:
+/// the same bytes always give the same text.
+pub fn sanitizeUtf8(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     if (std.unicode.utf8ValidateSlice(text)) return text;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
@@ -800,5 +868,5 @@ pub fn benchmark(workload: []const u8, rep: Report, equivalence: Equivalence) Be
 
 /// Deterministic pretty-printed JSON for a benchmark record.
 pub fn benchmarkToJson(arena: std.mem.Allocator, bench: Benchmark) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, bench, .{ .whitespace = .indent_2 });
+    return jsonAlloc(arena, bench, .{ .whitespace = .indent_2 });
 }

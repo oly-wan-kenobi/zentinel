@@ -11,6 +11,8 @@ const report = @import("report.zig");
 
 const minified = std.json.Stringify.Options{ .whitespace = .minified };
 
+/// Each line goes through `report.jsonAlloc`, so every string is valid UTF-8
+/// exactly as in the canonical report (docs/REPORT_FORMAT.md, Text Encoding).
 pub fn render(arena: std.mem.Allocator, rep: report.Report) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
 
@@ -22,11 +24,11 @@ pub fn render(arena: std.mem.Allocator, rep: report.Report) std.mem.Allocator.Er
         .diagnostics = rep.diagnostics,
         .summary = rep.summary,
     };
-    try out.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, header, minified));
+    try out.appendSlice(arena, try report.jsonAlloc(arena, header, minified));
     try out.append(arena, '\n');
 
     for (rep.mutants) |m| {
-        try out.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, m, minified));
+        try out.appendSlice(arena, try report.jsonAlloc(arena, m, minified));
         try out.append(arena, '\n');
     }
 
