@@ -1399,7 +1399,8 @@ fn buildEntry(
 /// prefixed `- `, followed by the same lines with the replacement applied, each
 /// prefixed `+ `. One array element is exactly one line (never an embedded
 /// newline), so a span or replacement that crosses lines yields several
-/// elements and every renderer can indent and prefix them uniformly.
+/// elements and every renderer can indent and prefix them uniformly. A CRLF
+/// line ending is a line ending too: its `\r` is not part of the element.
 fn computeDiff(arena: std.mem.Allocator, source: []const u8, candidate: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
     const start: usize = candidate.span.byte_start;
     const end: usize = candidate.span.byte_end;
@@ -1420,5 +1421,8 @@ fn computeDiff(arena: std.mem.Allocator, source: []const u8, candidate: mutant.M
 
 fn appendDiffLines(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), prefix: []const u8, text: []const u8) std.mem.Allocator.Error!void {
     var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| try lines.append(arena, try arena.print("{s}{s}", .{ prefix, line }));
+    while (it.next()) |raw| {
+        const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+        try lines.append(arena, try arena.print("{s}{s}", .{ prefix, line }));
+    }
 }

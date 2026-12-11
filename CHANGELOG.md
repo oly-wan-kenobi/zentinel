@@ -118,6 +118,10 @@ change between minor versions; breaking changes are called out here.
   lost the progress lines and `(echo header; zentinel version) > log` lost
   the header. zentinel now appends at the descriptor's offset, as a shell
   redirect expects.
+- **`diff` lines of a CRLF source no longer end in `\r`.** The diff was split
+  on `\n` only, so every element kept the carriage return of its line ending
+  and the text report printed it raw. `original` and `replacement` still carry
+  the exact source bytes.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

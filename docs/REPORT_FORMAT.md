@@ -199,7 +199,7 @@ JSON Schema validation checks report shape, required fields, closed objects, enu
 }
 ```
 
-`diff` is an array of lines: every source line the mutated span touches, each prefixed `- `, followed by the same lines with the replacement applied, each prefixed `+ `. One element is exactly one line and never contains a newline, so a span or replacement that crosses lines (for example a multi-line `errdefer` block) produces several `- ` or `+ ` elements. `original` and `replacement` carry the exact, possibly multi-line, text.
+`diff` is an array of lines: every source line the mutated span touches, each prefixed `- `, followed by the same lines with the replacement applied, each prefixed `+ `. One element is exactly one line and never contains a newline, so a span or replacement that crosses lines (for example a multi-line `errdefer` block) produces several `- ` or `+ ` elements. The line ending is not part of an element: a source with CRLF line endings gives the same elements as one with LF. `original` and `replacement` carry the exact, possibly multi-line, text, line endings included.
 
 ## Result Status
 

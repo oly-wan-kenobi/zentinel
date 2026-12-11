@@ -766,6 +766,29 @@ test "regression: a multi-line mutation produces one prefixed diff element per l
     try expect(std.mem.find(u8, text, "  -     errdefer {\n  -         gpa.free(buf);\n  -     }\n  +     errdefer {}\n") != null);
 }
 
+// A CRLF source split on `\n` alone left the `\r` of every line ending in the
+// diff elements, which the text report then printed as a raw carriage return.
+test "regression: diff lines of a CRLF source carry no carriage return" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const crlf_src = try std.mem.replaceOwned(u8, a, multiline_src, "\n", "\r\n");
+    const files = [_]rc.FileSource{.{ .path = "src/make.zig", .source = crlf_src }};
+    const outcome = try rc.run(a, loadCfg(a, multiline_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 4), diff.len);
+    try expectEqualStrings("-     errdefer {", diff[0]);
+    try expectEqualStrings("-         gpa.free(buf);", diff[1]);
+    try expectEqualStrings("-     }", diff[2]);
+    try expectEqualStrings("+     errdefer {}", diff[3]);
+    // `original` keeps the exact source bytes, line endings included.
+    try expect(std.mem.find(u8, outcome.report.mutants[0].original, "\r\n") != null);
+}
+
 test "a single-line mutation keeps the two-element diff" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
