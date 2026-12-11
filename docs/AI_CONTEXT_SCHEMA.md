@@ -85,19 +85,18 @@ This example is a minimal valid payload shape. Do not use empty placeholder obje
   "source_context": {
     "policy": "minimal",
     "language": "zig",
-    "before_lines": 4,
-    "after_lines": 4,
+    "before_lines": 1,
+    "after_lines": 1,
     "snippet": [
       "pub fn get(items: []const u8, idx: usize) !u8 {",
       "    if (idx >= items.len) return error.OutOfBounds;",
-      "    return items[idx];",
-      "}"
+      "    return items[idx];"
     ],
     "symbols": [
       {
         "kind": "function",
         "name": "get",
-        "line": 10
+        "line": 11
       }
     ]
   },
@@ -237,23 +236,28 @@ The `commands` array mirrors mutant command results from the canonical report sc
 {
   "policy": "minimal",
   "language": "zig",
-  "before_lines": 4,
-  "after_lines": 4,
+  "before_lines": 1,
+  "after_lines": 1,
   "snippet": [
     "pub fn get(items: []const u8, idx: usize) !u8 {",
     "    if (idx >= items.len) return error.OutOfBounds;",
-    "    return items[idx];",
-    "}"
+    "    return items[idx];"
   ],
   "symbols": [
     {
       "kind": "function",
       "name": "get",
-      "line": 10
+      "line": 11
     }
   ]
 }
 ```
+
+`source_context` shows the source around the mutant, read from the project when the AI command runs. The mutated file is read only when its report `file` is a relative `.zig` path with no `..` segment and no root, drive, `~`, backslash or control character, and only as a regular file inside the project root, reached without a symlinked component, within the 64 MiB source read limit. Its bytes at `span.byte_start..byte_end` must still be the mutant's `original`, and the span must still start on `span.line_start`: a file edited since the run shows nothing rather than the wrong lines.
+
+The snippet holds every line the span touches, `before_lines` lines before it and `after_lines` after it (fewer at the start or end of the file), each without its line break and with a trailing `\r` dropped, so its first line is line `max(1, span.line_start - before_lines)`. `before_lines` and `after_lines` are both `ai.source_context_lines`, cut so the snippet stays within 256 lines. The snippet is redacted like a diff, line by line, with a private key that spans lines redacted until its footer, and each line is then cut to 4096 bytes. Its redactions count in `privacy.redactions_applied`.
+
+`policy` and `privacy.source_context_policy` are the same: `minimal` when the snippet shows source, `none` when no source can be shown (the file is not eligible, cannot be read, or no longer holds the span). A `none` context has an empty `snippet` and still declares the window. zentinel v1 does not extract symbols, so it always sends `symbols` empty; the examples show its shape.
 
 ## Test Context
 
@@ -271,6 +275,8 @@ The `commands` array mirrors mutant command results from the canonical report sc
   "same_file_tests_excluded_from_mutation": true
 }
 ```
+
+`selected_tests` are the mutant's `test_selection.selected` from the report, sorted by file, line and name, the first 256 of them. A test's `name` is empty for an anonymous `test { }`, as the report records it. Each name and file is redacted.
 
 Allowed `baseline_status` values are `passed`, `failed`, and `unknown`. `passed` and `failed` copy the report's `baseline.status`; `unknown` stands for a baseline that did not run (`not_run`). Report v1 does not allow skipped baselines, so AI context must not emit `skipped` for baseline status, and a report whose baseline status is anything else is `ZNTL_AI_REPORT_INVALID`.
 
@@ -290,6 +296,44 @@ Allowed `baseline_status` values are `passed`, `failed`, and `unknown`. `passed`
   ]
 }
 ```
+
+`equivalent_risks` are the mutant's `advisory.equivalent_risks` from the report, in report order (the mutator spec's order), the first 256 of them, each redacted. zentinel v1 has no source for `suggested_test_focus`, so it always sends it empty; the examples show its shape.
+
+## Review Object
+
+A `review_tests` context, and only that one, also carries `review`: the report-wide view a review clusters. `mutant` and `result` hold the report's first survivor in full, as before. Every other flow omits the key.
+
+```json
+{
+  "mutant_count": 2,
+  "survivor_count": 1,
+  "killed_count": 1,
+  "survivors": [
+    {
+      "id": "m_01hr7p6h0v2fj3drdzt9k2a0xe",
+      "display_id": 42,
+      "file": "src/range.zig",
+      "line": 12,
+      "operator": "comparison_boundary",
+      "category": "boundary",
+      "original": ">=",
+      "replacement": ">",
+      "selection_reason": "same_file_then_package",
+      "selected_test_count": 1,
+      "equivalent_risks": [
+        "boundary value not reachable"
+      ]
+    }
+  ],
+  "killed_examples": []
+}
+```
+
+The counts cover the whole report. `survivors` lists every survivor in report order, the first 256 of them, so a capped list still shows how many it left out. `killed_examples` holds, for each operator that has a survivor (in the order the survivors first use it), the first killed mutant with that operator, for comparison. Each entry carries the mutant's id, display id, file, first line, operator and its category, `original` and `replacement`, its test-selection strategy and the number of tests it selected, and its equivalent risks, redacted and bounded like the rest of the context. Every survivor and every killed example is checked against the report schema like the anchor mutant.
+
+## Bounds
+
+Every string in a context is at most 4096 UTF-8 bytes, and every array has at most 256 items. A longer free-text value (an excerpt, a diff or snippet line, `original`, `replacement`, a command line, an argv element, `cwd`, a skip reason, a test name, an equivalent risk) is cut at 4096 bytes after it is redacted, so redaction always sees the whole value, and a redaction marker the cut would split is dropped whole. A longer list keeps its first 256 items in its canonical order. An identifier is never cut: a report whose mutant `id`, `file`, `operator`, or selected-test `file` is longer than 4096 bytes is `ZNTL_AI_REPORT_INVALID`. The context gate rejects any string or array over its bound (`ZNTL_AI_CONTEXT_INVALID`), and the schema states the same bounds as `maxLength` and `maxItems`.
 
 ## Privacy Requirements
 
@@ -342,7 +386,7 @@ A shorter fragment after an omission line, or the rest of a value whose configur
 
 The context validation gate re-checks the result and fails closed: a context in which any string still holds an absolute path is rejected (`absolute_path`), the command fails with `ZNTL_AI_CONTEXT_INVALID`, and nothing is sent to a provider. The gate is as strict as the published schemas: `mutant.id` must match `^m_[A-Za-z0-9]+$` (a redaction placeholder is not an ID), doctest `status` values must be in their enum, and line and column numbers must be integers of at least `1`. A report that cannot satisfy these (a non-conforming ID, a status outside the enum, a mistyped number) is rejected up front with `ZNTL_AI_REPORT_INVALID` rather than having the offending value echoed, defaulted, or redacted into a placeholder.
 
-Every report value the context is built from is checked against the report schema before anything is built, so `ZNTL_AI_CONTEXT_INVALID` is left for a problem in the context itself. The report must be the kind the command reads (`schema_version` `zentinel.report.v1` for the mutation commands, `zentinel.doctest.report.v1` for the doctest commands), and `run.zig_version` and `run.zentinel_version` are strings the context copies. For a mutation report, the `baseline.status` must be `passed`, `failed`, or `not_run` (which the context records as `unknown`); and the selected mutant (every survivor for `review-tests`) must carry its `backend`, `backend_stability`, `operator_stability`, `expected_compile`, result `mode` and `phase`, every command's `phase`, `status` and `failure_kind`, and its `test_selection.strategy` from their enums, a `failure_kind` the schema pairs with its command's `status`, a string `original` and `replacement`, `diff` lines that are strings, evidence objects whose excerpts and summary are strings, an integer or `null` `exit_code`, a non-empty `argv[0]`, and a `skip_reason` that is a non-empty string exactly when its status is `skipped` and `null` otherwise. A doctest case is checked the same way (`docs/DOCTEST_AI_INTEGRATION.md`). A missing or foreign value is `ZNTL_AI_REPORT_INVALID`; it is never replaced by a default such as `ast`, `stable`, `compiles`, `Debug`, or the build's own versions.
+Every report value the context is built from is checked against the report schema before anything is built, so `ZNTL_AI_CONTEXT_INVALID` is left for a problem in the context itself. The report must be the kind the command reads (`schema_version` `zentinel.report.v1` for the mutation commands, `zentinel.doctest.report.v1` for the doctest commands), and `run.zig_version` and `run.zentinel_version` are strings the context copies. For a mutation report, the `baseline.status` must be `passed`, `failed`, or `not_run` (which the context records as `unknown`); and the selected mutant (for `review-tests`, every survivor and every killed example) must carry its `backend`, `backend_stability`, `operator_stability`, `expected_compile`, result `mode` and `phase`, every command's `phase`, `status` and `failure_kind`, and its `test_selection.strategy` from their enums, each `test_selection.selected` entry with a non-empty string `file`, a string `name` and a `line` of at least `1`, an `advisory.equivalent_risks` array of strings, a `failure_kind` the schema pairs with its command's `status`, a string `original` and `replacement`, `diff` lines that are strings, evidence objects whose excerpts and summary are strings, an integer or `null` `exit_code`, a non-empty `argv[0]`, and a `skip_reason` that is a non-empty string exactly when its status is `skipped` and `null` otherwise. A doctest case is checked the same way (`docs/DOCTEST_AI_INTEGRATION.md`). A missing or foreign value is `ZNTL_AI_REPORT_INVALID`; it is never replaced by a default such as `ast`, `stable`, `compiles`, `Debug`, or the build's own versions.
 
 The value filter is a targeted credential matcher for the shapes above, not a general-purpose data-loss-prevention engine; configured patterns and the fail-closed contract remain the primary control. A configured pattern is not a way to mask an arbitrary word wherever it appears: it redacts assigned values only.
 
@@ -355,5 +399,7 @@ Arrays must be sorted by stable keys:
 - `result.commands`: canonical report command order
 - `equivalent_risks`: spec order
 - `suggested_test_focus`: spec order
+- `review.survivors`: report order
+- `review.killed_examples`: the order survivors first use each operator
 
 This allows prompt snapshots to be stable.

@@ -316,7 +316,8 @@ test "ai.source_context_lines flows into the context window before_lines/after_l
 
     // The configured source-context window (docs/CONFIG_SPEC: "Lines before/after
     // mutant for prompts") now reaches the built AI context instead of being a
-    // hardcoded 0; the privacy policy stays "none" so no source snippet is sent.
+    // hardcoded 0. These settings have no source reader, so the policy is
+    // "none" and no source snippet is sent.
     var settings = stubSettings();
     settings.source_context_lines = 20;
     const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, report, settings);

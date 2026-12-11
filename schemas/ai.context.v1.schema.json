@@ -15,7 +15,7 @@
       "required": ["redactions_applied", "source_context_policy", "remote_allowed"],
       "additionalProperties": false,
       "properties": {
-        "redactions_applied": { "type": "array", "items": { "type": "string" } },
+        "redactions_applied": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } },
         "source_context_policy": { "enum": ["minimal", "none"] },
         "remote_allowed": { "type": "boolean" }
       }
@@ -25,18 +25,31 @@
       "required": ["name", "root_label", "zig_version", "zentinel_version"],
       "additionalProperties": false,
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "root_label": { "type": "string", "minLength": 1 },
-        "zig_version": { "type": "string", "minLength": 1 },
-        "zentinel_version": { "type": "string", "minLength": 1 }
+        "name": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "root_label": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "zig_version": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "zentinel_version": { "type": "string", "minLength": 1, "maxLength": 4096 }
       }
     },
     "mutant": { "$ref": "#/$defs/mutant" },
     "result": { "$ref": "#/$defs/result" },
     "source_context": { "$ref": "#/$defs/source_context" },
     "test_context": { "$ref": "#/$defs/test_context" },
-    "operator": { "$ref": "#/$defs/operator" }
+    "operator": { "$ref": "#/$defs/operator" },
+    "review": { "$ref": "#/$defs/review" }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "flow": { "const": "review_tests" } }, "required": ["flow"] },
+      "then": { "required": ["review"] },
+      "else": { "not": { "required": ["review"] } }
+    },
+    {
+      "if": { "properties": { "privacy": { "properties": { "source_context_policy": { "const": "none" } } } }, "required": ["privacy"] },
+      "then": { "properties": { "source_context": { "properties": { "policy": { "const": "none" } } } } },
+      "else": { "properties": { "source_context": { "properties": { "policy": { "const": "minimal" } } } } }
+    }
+  ],
   "$defs": {
     "span": {
       "type": "object",
@@ -56,17 +69,17 @@
       "required": ["id", "display_id", "backend", "backend_stability", "operator", "operator_stability", "file", "span", "original", "replacement", "diff", "expected_compile"],
       "additionalProperties": false,
       "properties": {
-        "id": { "type": "string", "pattern": "^m_[A-Za-z0-9]+$" },
+        "id": { "type": "string", "pattern": "^m_[A-Za-z0-9]+$", "maxLength": 4096 },
         "display_id": { "type": "integer", "minimum": 1 },
         "backend": { "enum": ["ast", "zir"] },
         "backend_stability": { "enum": ["stable", "experimental"] },
-        "operator": { "type": "string", "minLength": 1 },
+        "operator": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "operator_stability": { "enum": ["stable", "preview", "experimental"] },
-        "file": { "type": "string", "minLength": 1 },
+        "file": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "span": { "$ref": "#/$defs/span" },
-        "original": { "type": "string" },
-        "replacement": { "type": "string" },
-        "diff": { "type": "array", "items": { "type": "string" } },
+        "original": { "type": "string", "maxLength": 4096 },
+        "replacement": { "type": "string", "maxLength": 4096 },
+        "diff": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } },
         "expected_compile": { "enum": ["compiles", "may_fail", "must_fail"] }
       }
     },
@@ -77,7 +90,7 @@
       "allOf": [
         {
           "if": { "properties": { "status": { "const": "skipped" } }, "required": ["status"] },
-          "then": { "properties": { "skip_reason": { "type": "string", "minLength": 1 } } },
+          "then": { "properties": { "skip_reason": { "type": "string", "minLength": 1, "maxLength": 4096 } } },
           "else": { "properties": { "skip_reason": { "type": "null" } } }
         }
       ],
@@ -86,12 +99,13 @@
         "mode": { "enum": ["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"] },
         "commands": {
           "type": "array",
+          "maxItems": 256,
           "items": { "$ref": "#/$defs/mutant_command_result" }
         },
         "phase": { "const": "mutant" },
         "duration_ms_normalized": { "const": "<duration>" },
         "evidence": { "$ref": "#/$defs/evidence" },
-        "skip_reason": { "type": ["string", "null"] }
+        "skip_reason": { "type": ["string", "null"], "maxLength": 4096 }
       }
     },
     "mutant_command_result": {
@@ -101,7 +115,7 @@
       "allOf": [
         {
           "if": { "properties": { "status": { "const": "skipped" } }, "required": ["status"] },
-          "then": { "properties": { "skip_reason": { "type": "string", "minLength": 1 } } },
+          "then": { "properties": { "skip_reason": { "type": "string", "minLength": 1, "maxLength": 4096 } } },
           "else": { "properties": { "skip_reason": { "type": "null" } } }
         }
       ],
@@ -114,7 +128,7 @@
         "failure_kind": { "enum": ["none", "compile_error", "test_failure", "compiler_crash", "timeout", "skipped"] },
         "duration_ms_normalized": { "const": "<duration>" },
         "evidence": { "$ref": "#/$defs/evidence" },
-        "skip_reason": { "type": ["string", "null"] }
+        "skip_reason": { "type": ["string", "null"], "maxLength": 4096 }
       }
     },
     "command_evidence": {
@@ -122,16 +136,17 @@
       "required": ["original", "argv", "cwd", "environment_policy", "shell"],
       "additionalProperties": false,
       "properties": {
-        "original": { "type": "string" },
+        "original": { "type": "string", "maxLength": 4096 },
         "argv": {
           "type": "array",
+          "maxItems": 256,
           "minItems": 1,
           "prefixItems": [
-            { "type": "string", "minLength": 1 }
+            { "type": "string", "minLength": 1, "maxLength": 4096 }
           ],
-          "items": { "type": "string" }
+          "items": { "type": "string", "maxLength": 4096 }
         },
-        "cwd": { "type": "string" },
+        "cwd": { "type": "string", "maxLength": 4096 },
         "environment_policy": { "enum": ["minimal"] },
         "shell": { "const": false }
       }
@@ -143,7 +158,7 @@
       "properties": {
         "stdout_excerpt": { "type": "string", "maxLength": 4096 },
         "stderr_excerpt": { "type": "string", "maxLength": 4096 },
-        "failure_summary": { "type": "string" }
+        "failure_summary": { "type": "string", "maxLength": 4096 }
       }
     },
     "source_symbol": {
@@ -151,8 +166,8 @@
       "required": ["kind", "name", "line"],
       "additionalProperties": false,
       "properties": {
-        "kind": { "type": "string", "minLength": 1 },
-        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "line": { "type": "integer", "minimum": 1 }
       }
     },
@@ -160,13 +175,19 @@
       "type": "object",
       "required": ["policy", "language", "before_lines", "after_lines", "snippet", "symbols"],
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "policy": { "const": "none" } }, "required": ["policy"] },
+          "then": { "properties": { "snippet": { "maxItems": 0 } } }
+        }
+      ],
       "properties": {
         "policy": { "enum": ["minimal", "none"] },
         "language": { "const": "zig" },
         "before_lines": { "type": "integer", "minimum": 0 },
         "after_lines": { "type": "integer", "minimum": 0 },
-        "snippet": { "type": "array", "items": { "type": "string" } },
-        "symbols": { "type": "array", "items": { "$ref": "#/$defs/source_symbol" } }
+        "snippet": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } },
+        "symbols": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/source_symbol" } }
       }
     },
     "selected_test": {
@@ -174,8 +195,8 @@
       "required": ["name", "file", "line"],
       "additionalProperties": false,
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "file": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "maxLength": 4096 },
+        "file": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "line": { "type": "integer", "minimum": 1 }
       }
     },
@@ -184,8 +205,8 @@
       "required": ["selection_reason", "selected_tests", "baseline_status", "same_file_tests_excluded_from_mutation"],
       "additionalProperties": false,
       "properties": {
-        "selection_reason": { "type": "string", "minLength": 1 },
-        "selected_tests": { "type": "array", "items": { "$ref": "#/$defs/selected_test" } },
+        "selection_reason": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "selected_tests": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/selected_test" } },
         "baseline_status": { "enum": ["passed", "failed", "unknown"] },
         "same_file_tests_excluded_from_mutation": { "type": "boolean" }
       }
@@ -195,10 +216,40 @@
       "required": ["name", "category", "equivalent_risks", "suggested_test_focus"],
       "additionalProperties": false,
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "category": { "type": "string", "minLength": 1 },
-        "equivalent_risks": { "type": "array", "items": { "type": "string" } },
-        "suggested_test_focus": { "type": "array", "items": { "type": "string" } }
+        "name": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "equivalent_risks": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } },
+        "suggested_test_focus": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } }
+      }
+    },
+    "review_mutant": {
+      "type": "object",
+      "required": ["id", "display_id", "file", "line", "operator", "category", "original", "replacement", "selection_reason", "selected_test_count", "equivalent_risks"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^m_[A-Za-z0-9]+$", "maxLength": 4096 },
+        "display_id": { "type": "integer", "minimum": 1 },
+        "file": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "line": { "type": "integer", "minimum": 1 },
+        "operator": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "original": { "type": "string", "maxLength": 4096 },
+        "replacement": { "type": "string", "maxLength": 4096 },
+        "selection_reason": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "selected_test_count": { "type": "integer", "minimum": 0 },
+        "equivalent_risks": { "type": "array", "maxItems": 256, "items": { "type": "string", "maxLength": 4096 } }
+      }
+    },
+    "review": {
+      "type": "object",
+      "required": ["mutant_count", "survivor_count", "killed_count", "survivors", "killed_examples"],
+      "additionalProperties": false,
+      "properties": {
+        "mutant_count": { "type": "integer", "minimum": 0 },
+        "survivor_count": { "type": "integer", "minimum": 0 },
+        "killed_count": { "type": "integer", "minimum": 0 },
+        "survivors": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/review_mutant" } },
+        "killed_examples": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/review_mutant" } }
       }
     }
   }

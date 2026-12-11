@@ -1937,13 +1937,18 @@ fn runAiCommand(
     }
     const report = try loadAiReport(arena, io, root_dir, report_path);
 
+    // The context shows the source around the mutant, read from the project.
+    const source_reader = AiSourceReader{ .io = io, .root_dir = root_dir };
+    var settings = ai_cfg.settings;
+    settings.source_reader = source_reader.reader();
+
     const input = zentinel.ai.command.Input{
         .flow = flow,
         .mutant_ref = mutant_ref,
         .provider_override = provider_override,
         .report_json = report.bytes,
         .report_problem = report.problem,
-        .settings = ai_cfg.settings,
+        .settings = settings,
     };
 
     const out = zentinel.ai.command.run(arena, input, format) catch |err| switch (err) {
@@ -1956,6 +1961,28 @@ fn runAiCommand(
 
     return emitAiOutput(arena, stdout, stderr, out);
 }
+
+/// Reads project source for the mutation AI context's snippet
+/// (`ai.command.SourceReader`): a regular file inside the project root,
+/// reached without a symlinked component, within the source read limit. The
+/// engine asks only for a path `ai.command.sourcePathEligible` accepts.
+const AiSourceReader = struct {
+    io: std.Io,
+    root_dir: std.Io.Dir,
+
+    fn reader(self: *const AiSourceReader) zentinel.ai.command.SourceReader {
+        return .{ .ptr = self, .readFn = read };
+    }
+
+    fn read(ptr: *const anyopaque, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const self: *const AiSourceReader = @ptrCast(@alignCast(ptr));
+        if (zentinel.config.pathEscapesRoot(self.io, self.root_dir, path)) return null;
+        // Look before reading: a FIFO would block the read.
+        const st = self.root_dir.statFile(self.io, path, .{}) catch return null;
+        if (st.kind != .file) return null;
+        return readAiDoc(arena, self.io, self.root_dir, path);
+    }
+};
 
 /// Read a documentation file for a doctest AI command, or null when it cannot
 /// be read (the engine reports it as `ZNTL_DOCTEST_DOC_NOT_FOUND`).

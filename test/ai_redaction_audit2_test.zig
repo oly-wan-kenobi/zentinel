@@ -14,6 +14,7 @@ const redaction = zentinel.ai.redaction;
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
+const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 const mutation_report = @embedFile("fixtures/ai/commands/report.json");
@@ -130,13 +131,21 @@ test "explain stays fast on a report built to make redaction and screening quadr
     // text the response screen scans.
     const original = try std.mem.concat(a, u8, &.{ "\"original\": \"zig test ", try repeat(a, "sk-", 60_000), "\"" });
     const sk_report = try std.mem.replaceOwned(u8, a, mutation_report, "\"original\": \"zig test src/range.zig\"", original);
-    const zw_report = try std.mem.replaceOwned(u8, a, mutation_report, "src/range.zig", try std.mem.concat(a, u8, &.{ "src/range", try repeat(a, "\u{200b}", 20_000), ".zig" }));
+    // A file name may be at most a context string long (4096 bytes): 1300
+    // zero-width spaces fit, and the stub echoes them through the screen.
+    const zw_report = try std.mem.replaceOwned(u8, a, mutation_report, "src/range.zig", try std.mem.concat(a, u8, &.{ "src/range", try repeat(a, "\u{200b}", 1_300), ".zig" }));
     for ([_][]const u8{ sk_report, zw_report }) |report| {
         const start = std.Io.Clock.Timestamp.now(io, .awake);
         const out = try command.run(a, .{ .flow = .explain, .mutant_ref = "1", .provider_override = null, .report_json = report, .settings = settings() }, .json);
         try expectEqual(@as(u8, 0), out.exit_code);
         try expect(seconds(io, start) < 20);
     }
+    // The audit's 20k (60 KB) file name is longer than any path: it is an
+    // invalid report, rejected before anything is built or screened.
+    const zw_long = try std.mem.replaceOwned(u8, a, mutation_report, "src/range.zig", try std.mem.concat(a, u8, &.{ "src/range", try repeat(a, "\u{200b}", 20_000), ".zig" }));
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    try expectError(error.AiReportInvalid, command.run(a, .{ .flow = .explain, .mutant_ref = "1", .provider_override = null, .report_json = zw_long, .settings = settings() }, .json));
+    try expect(seconds(io, start) < 20);
 }
 
 // --- 6.1: a secret cut by the excerpt bound does not leak its head ----------

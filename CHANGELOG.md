@@ -394,6 +394,18 @@ change between minor versions; breaking changes are called out here.
   waiting for a writer that never came. The path is now checked before it is
   opened: anything but a regular file fails at once with
   `ZNTL_AI_REPORT_UNREADABLE`, like a directory.
+- **The mutation AI context carries the report's evidence.** The context
+  sent no `selected_tests` and no `equivalent_risks` although the report
+  records both, never showed source whatever `ai.source_context_lines` said,
+  gave `review-tests` only the first survivor, and left every field but the
+  excerpts unbounded. It now carries the selected tests (sorted, anonymous
+  tests by their empty name) and the mutant's equivalent risks; the
+  redacted lines around the mutant, read from the project when the file
+  still holds the reported span (`policy` `minimal`, else `none`); and, for
+  `review-tests`, a `review` part with every survivor, a killed example of
+  each survivor operator, and the counts. Every string is cut to 4096 bytes
+  after redaction and every list to 256 items; the gate and the schema
+  enforce both, and an over-long identifier is `ZNTL_AI_REPORT_INVALID`.
 
 ### Added
 

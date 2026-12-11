@@ -345,7 +345,7 @@ What `formats` does and does not control:
 | `enabled` | bool | `false` | Enables AI commands or advisory report enrichment. |
 | `provider` | enum | `disabled` | `disabled`, `stub`, `local`, or `remote`. |
 | `remote_allowed` | bool | `false` | Must be `true` before persisted config may select `provider = "remote"`. |
-| `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. |
+| `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. The AI context shows them, read from the mutated file and redacted, when the file still holds the reported span; the window is cut so the snippet stays within 256 lines (`docs/AI_CONTEXT_SCHEMA.md`, Source Context). |
 | `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Key-name patterns whose assigned values are redacted from prompt payloads. |
 
 The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to `["(?i)api[_-]?key", "(?i)token"]`; agents must not silently add broader patterns without an explicit docs and snapshot update because redaction changes prompt payloads.

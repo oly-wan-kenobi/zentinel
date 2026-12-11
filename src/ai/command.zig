@@ -195,7 +195,81 @@ pub const Settings = struct {
     /// Configured source-context window (`ai.source_context_lines`): lines before/
     /// after the mutation declared in the AI context. Default matches config.
     source_context_lines: u32 = 4,
+    /// Reads the mutated file for the context's source snippet. The adapter
+    /// supplies it; without one (or when it cannot read the file) the context
+    /// carries no source and its policy is `none`.
+    source_reader: ?SourceReader = null,
 };
+
+/// Read access to project source, injected by the CLI adapter so the engine
+/// stays free of I/O. `read` returns the file's bytes, or null when the file
+/// cannot be read as project source (outside the root, through a symlink, not
+/// a regular file, over the source read limit, missing).
+pub const SourceReader = struct {
+    ptr: *const anyopaque,
+    readFn: *const fn (ptr: *const anyopaque, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8,
+
+    pub fn read(self: SourceReader, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        return self.readFn(self.ptr, arena, path);
+    }
+};
+
+/// Whether a report's mutant `file` names a file the context may show source
+/// from: a relative `.zig` path with no `..` segment, no root, drive, `~`,
+/// backslash or control character. The report is untrusted, so this is
+/// checked before the adapter is asked; the adapter also keeps the read
+/// inside the project root and off symlinks.
+pub fn sourcePathEligible(path: []const u8) bool {
+    if (!std.mem.endsWith(u8, path, ".zig") or path.len == ".zig".len) return false;
+    if (path[0] == '/' or path[0] == '~') return false;
+    if (std.mem.findScalar(u8, path, '\\') != null or std.mem.findScalar(u8, path, ':') != null) return false;
+    if (hasControlChars(path, false)) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return false;
+    return true;
+}
+
+/// Lines of context on each side of a mutated span: the configured window,
+/// cut so the snippet (the span's lines plus both windows) stays within
+/// `context.list_limit` lines.
+pub fn sourceWindow(configured: u32, span: context.Span) u32 {
+    const span_lines: u64 = if (span.line_end >= span.line_start) span.line_end - span.line_start + 1 else 1;
+    if (span_lines >= context.list_limit) return 0;
+    return @intCast(@min(configured, (context.list_limit - span_lines) / 2));
+}
+
+/// The source lines a context shows for a mutant: every line the span
+/// touches, with `window` lines before and after (fewer at the start or end of
+/// the file), split at `\n` with a trailing `\r` dropped. Null when `source`
+/// does not hold the report's span: the bytes at `byte_start..byte_end` must
+/// be the mutant's `original` and the span must start on `line_start`, so a
+/// file edited since the run shows nothing rather than the wrong lines.
+pub fn sourceSnippet(arena: std.mem.Allocator, source: []const u8, span: context.Span, original: []const u8, window: u32) std.mem.Allocator.Error!?[]const []const u8 {
+    if (span.byte_end < span.byte_start or span.byte_end > source.len) return null;
+    const start: usize = @intCast(span.byte_start);
+    const end: usize = @intCast(span.byte_end);
+    if (!std.mem.eql(u8, source[start..end], original)) return null;
+    if (1 + std.mem.count(u8, source[0..start], "\n") != span.line_start) return null;
+    if (1 + std.mem.count(u8, source[start..end], "\n") > context.list_limit) return null;
+
+    var lo: usize = if (std.mem.findScalarLast(u8, source[0..start], '\n')) |i| i + 1 else 0;
+    var hi: usize = std.mem.findScalarPos(u8, source, end, '\n') orelse source.len;
+    var n: u32 = 0;
+    while (n < window and lo > 0) : (n += 1) {
+        lo = if (std.mem.findScalarLast(u8, source[0 .. lo - 1], '\n')) |i| i + 1 else 0;
+    }
+    n = 0;
+    // A newline that ends the file starts no further line.
+    while (n < window and hi + 1 < source.len) : (n += 1) {
+        hi = std.mem.findScalarPos(u8, source, hi + 1, '\n') orelse source.len;
+    }
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, source[lo..hi], '\n');
+    while (it.next()) |line| {
+        try lines.append(arena, if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line);
+    }
+    return lines.items;
+}
 
 /// Resolve the effective provider mode from normalized config plus an optional
 /// command-local `--ai-provider` override. An override is explicit opt-in for the
@@ -274,6 +348,11 @@ fn requiredObject(v: ?std.json.Value) Failure!std.json.Value {
     const x = v orelse return error.AiReportInvalid;
     if (objOf(x) == null) return error.AiReportInvalid;
     return x;
+}
+
+/// A report array whose every element is a string.
+fn checkStrArray(v: ?std.json.Value) Failure!void {
+    for (arrOf(v) orelse return error.AiReportInvalid) |it| if (it != .string) return error.AiReportInvalid;
 }
 
 /// A required report array of strings (`diff`, `equivalent_risks`). An element
@@ -483,11 +562,13 @@ fn checkCommandResult(item: std.json.Value) Failure!void {
 fn checkMutantShape(mutant: std.json.Value) Failure!void {
     if (objOf(mutant) == null) return error.AiReportInvalid;
     const id = optString(get(mutant, "id")) orelse return error.AiReportInvalid;
-    if (!validMutantId(id)) return error.AiReportInvalid;
+    // An id, file or operator is carried whole, never cut, so one longer than
+    // a context string may be is not a value zentinel wrote.
+    if (!validMutantId(id) or id.len > context.text_limit) return error.AiReportInvalid;
     _ = try reportOrdinal(get(mutant, "display_id"));
     inline for (.{ "file", "operator" }) |key| {
         const text = optString(get(mutant, key)) orelse return error.AiReportInvalid;
-        if (text.len == 0 or hasControlChars(text, false)) return error.AiReportInvalid;
+        if (text.len == 0 or text.len > context.text_limit or hasControlChars(text, false)) return error.AiReportInvalid;
     }
     _ = try requiredEnum(get(mutant, "backend"), &backends);
     _ = try requiredEnum(get(mutant, "backend_stability"), &backend_stabilities);
@@ -510,6 +591,20 @@ fn checkMutantShape(mutant: std.json.Value) Failure!void {
 
     const selection = try requiredObject(get(mutant, "test_selection"));
     _ = try requiredEnum(get(selection, "strategy"), &selection_strategies);
+    for (arrOf(get(selection, "selected")) orelse return error.AiReportInvalid) |t| try checkSelectedTest(t);
+    const advisory = try requiredObject(get(mutant, "advisory"));
+    try checkStrArray(get(advisory, "equivalent_risks"));
+}
+
+/// A `test_selection.selected` entry: a non-empty `file` no longer than a
+/// context string, a string `name` (empty for an anonymous `test { }`), and a
+/// line of at least 1.
+fn checkSelectedTest(t: std.json.Value) Failure!void {
+    _ = try requiredObject(t);
+    const file = try requiredString(get(t, "file"));
+    if (file.len == 0 or file.len > context.text_limit) return error.AiReportInvalid;
+    _ = try requiredString(get(t, "name"));
+    _ = try reportOrdinal(get(t, "line"));
 }
 
 fn firstSurvivor(report: std.json.Value) ?std.json.Value {
@@ -519,13 +614,39 @@ fn firstSurvivor(report: std.json.Value) ?std.json.Value {
 }
 
 /// Check every mutant a review reads: each needs a valid result status, and each
-/// survivor (the only mutants a review echoes) the full `checkMutantShape`.
-fn checkReviewShape(report: std.json.Value) Failure!void {
+/// survivor and each killed example (the mutants a review context carries)
+/// the full `checkMutantShape`.
+fn checkReviewShape(arena: std.mem.Allocator, report: std.json.Value) (Failure || error{OutOfMemory})!void {
     const mutants = arrOf(get(report, "mutants")) orelse return error.AiReportInvalid;
     for (mutants) |m| {
         const status = try mutantStatus(m);
         if (eqStr(status, "survived")) try checkMutantShape(m);
     }
+    for (try killedExamples(arena, report)) |m| try checkMutantShape(m);
+}
+
+/// The killed mutants a review context shows for comparison: for each
+/// operator that has a survivor, in the order survivors first use it, the
+/// first killed mutant with that operator. At most `context.list_limit`.
+fn killedExamples(arena: std.mem.Allocator, report: std.json.Value) error{OutOfMemory}![]const std.json.Value {
+    const mutants = arrOf(get(report, "mutants")) orelse return &.{};
+    var operators: std.ArrayList([]const u8) = .empty;
+    for (mutants) |m| {
+        if (!eqStr(s(getO(get(m, "result"), "status")), "survived")) continue;
+        const op = s(get(m, "operator"));
+        if (!inSet(op, operators.items)) try operators.append(arena, op);
+    }
+    var out: std.ArrayList(std.json.Value) = .empty;
+    for (operators.items) |op| {
+        if (out.items.len == context.list_limit) break;
+        for (mutants) |m| {
+            if (eqStr(s(getO(get(m, "result"), "status")), "killed") and eqStr(s(get(m, "operator")), op)) {
+                try out.append(arena, m);
+                break;
+            }
+        }
+    }
+    return out.items;
 }
 
 // --- Prompt request envelope -----------------------------------------------
@@ -575,7 +696,12 @@ fn redactedArgv(arena: std.mem.Allocator, argv_value: ?std.json.Value, patterns:
     // Each argv element is one value, so an absolute path inside it is
     // normalized whole (`-I/abs/include`, a directory name with a space), and
     // the value of a labeled flag (`--token`, then its value) is redacted.
-    return context.redactArgv(arena, raw, patterns, log);
+    // The context keeps the first `list_limit` elements, each cut to
+    // `text_limit` bytes once redacted.
+    const redacted = try context.redactArgv(arena, raw[0..@min(raw.len, context.list_limit)], patterns, log);
+    const out = try arena.alloc([]const u8, redacted.len);
+    for (redacted, out) |arg, *o| o.* = try context.capText(arena, arg);
+    return out;
 }
 
 fn commandResultFromReport(
@@ -588,9 +714,9 @@ fn commandResultFromReport(
     // failure kind outside its enum is a report error, not a context one.
     try checkCommandResult(value);
     const cmd = get(value, "command").?;
-    const original = try context.redactField(arena, try requiredString(get(cmd, "original")), patterns, log);
+    const original = try context.redactCapField(arena, try requiredString(get(cmd, "original")), patterns, log);
     const argv = try redactedArgv(arena, getO(cmd, "argv"), patterns, log);
-    const cwd = try context.redactTokenField(arena, try requiredString(get(cmd, "cwd")), patterns, log);
+    const cwd = try context.redactCapToken(arena, try requiredString(get(cmd, "cwd")), patterns, log);
     const environment_policy = try requiredString(get(cmd, "environment_policy"));
     if (!eqStr(environment_policy, "minimal")) return error.AiReportInvalid;
     const shell = try requiredBool(get(cmd, "shell"));
@@ -614,7 +740,7 @@ fn commandResultFromReport(
         .failure_kind = failure_kind,
         .duration_ms_normalized = "<duration>",
         .evidence = try redactedEvidence(arena, get(value, "evidence"), patterns, log),
-        .skip_reason = if (try reportSkipReason(eqStr(status, "skipped"), get(value, "skip_reason"))) |sr| try context.redactField(arena, sr, patterns, log) else null,
+        .skip_reason = if (try reportSkipReason(eqStr(status, "skipped"), get(value, "skip_reason"))) |sr| try context.redactCapField(arena, sr, patterns, log) else null,
     };
 }
 
@@ -624,8 +750,11 @@ fn commandsFromResult(
     patterns: []const []const u8,
     log: *context.RedactionLog,
 ) (redaction.Error || Failure)![]const context.CommandResult {
-    const items = arrOf(get(result, "commands")) orelse return error.AiReportInvalid;
-    if (items.len > 0) {
+    const all = arrOf(get(result, "commands")) orelse return error.AiReportInvalid;
+    if (all.len > 0) {
+        // Every command is checked; the context keeps the first `list_limit`.
+        for (all) |item| try checkCommandResult(item);
+        const items = all[0..@min(all.len, context.list_limit)];
         const out = try arena.alloc(context.CommandResult, items.len);
         for (items, 0..) |item, i| {
             out[i] = try commandResultFromReport(arena, item, patterns, log);
@@ -682,11 +811,108 @@ fn buildContext(
     report: std.json.Value,
     settings: Settings,
 ) (Failure || redaction.Error)!BuiltContext {
+    // The mutated file is read once, before either pass, and only for a path
+    // that can name project source.
+    try checkMutantShape(mutant);
+    const file = try requiredString(get(mutant, "file"));
+    const source: ?[]const u8 = if (settings.source_reader) |reader|
+        (if (sourcePathEligible(file)) try reader.read(arena, file) else null)
+    else
+        null;
     var first = context.RedactionLog.init(arena);
-    _ = try buildContextWith(arena, flow, mode, mutant, report, settings, &first);
+    _ = try buildContextWith(arena, flow, mode, mutant, report, settings, source, &first);
     const known = try first.knownSet();
     var log = context.RedactionLog.withKnown(arena, known);
-    return .{ .context = try buildContextWith(arena, flow, mode, mutant, report, settings, &log), .known = known };
+    return .{ .context = try buildContextWith(arena, flow, mode, mutant, report, settings, source, &log), .known = known };
+}
+
+/// The context's `selected_tests`: the report's `test_selection.selected`,
+/// sorted by file, line and name, the first `list_limit` of them, each
+/// redacted and cut to `text_limit`.
+fn selectedTestsFor(arena: std.mem.Allocator, selection: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (Failure || redaction.Error)![]const context.SelectedTest {
+    const items = arrOf(getO(selection, "selected")) orelse return error.AiReportInvalid;
+    const raw = try arena.alloc(context.SelectedTest, items.len);
+    for (items, 0..) |t, i| {
+        try checkSelectedTest(t);
+        raw[i] = .{ .name = s(get(t, "name")), .file = s(get(t, "file")), .line = try reportOrdinal(get(t, "line")) };
+    }
+    std.mem.sort(context.SelectedTest, raw, {}, lessSelectedTest);
+    const kept = raw[0..@min(raw.len, context.list_limit)];
+    for (kept) |*t| t.* = .{
+        .name = try context.redactCapField(arena, t.name, patterns, log),
+        .file = try context.redactCapToken(arena, t.file, patterns, log),
+        .line = t.line,
+    };
+    // Redaction can reorder two entries; the context order is the emitted one.
+    std.mem.sort(context.SelectedTest, kept, {}, lessSelectedTest);
+    return kept;
+}
+
+fn lessSelectedTest(_: void, a: context.SelectedTest, b: context.SelectedTest) bool {
+    switch (std.mem.order(u8, a.file, b.file)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    if (a.line != b.line) return a.line < b.line;
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+/// The mutant's `advisory.equivalent_risks` in report (spec) order: the first
+/// `list_limit`, each redacted and cut to `text_limit`.
+fn equivalentRisksFor(arena: std.mem.Allocator, mutant: std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (Failure || redaction.Error)![]const []const u8 {
+    const all = try requiredStrArray(arena, getO(get(mutant, "advisory"), "equivalent_risks"));
+    const out = try arena.alloc([]const u8, @min(all.len, context.list_limit));
+    for (out, 0..) |*risk, i| risk.* = try context.redactCapField(arena, all[i], patterns, log);
+    return out;
+}
+
+/// One mutant as a review context lists it (`context.ReviewMutant`).
+fn reviewMutantFor(arena: std.mem.Allocator, m: std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (Failure || redaction.Error)!context.ReviewMutant {
+    try checkMutantShape(m);
+    const operator = try context.redactField(arena, try requiredString(get(m, "operator")), patterns, log);
+    const selection = get(m, "test_selection");
+    return .{
+        .id = try context.redactField(arena, try requiredString(get(m, "id")), patterns, log),
+        .display_id = try reportOrdinal(get(m, "display_id")),
+        .file = try context.redactTokenField(arena, try requiredString(get(m, "file")), patterns, log),
+        .line = (try readSpan(get(m, "span"))).line_start,
+        .operator = operator,
+        .category = categoryForOperator(operator),
+        .original = try context.redactCapField(arena, try requiredString(get(m, "original")), patterns, log),
+        .replacement = try context.redactCapField(arena, try requiredString(get(m, "replacement")), patterns, log),
+        .selection_reason = try context.redactField(arena, try requiredEnum(getO(selection, "strategy"), &selection_strategies), patterns, log),
+        .selected_test_count = @intCast(@min(arrOf(getO(selection, "selected")).?.len, std.math.maxInt(u32))),
+        .equivalent_risks = try equivalentRisksFor(arena, m, patterns, log),
+    };
+}
+
+/// The report-wide part of a `review_tests` context (`context.Review`): the
+/// mutant, survivor and killed counts, every survivor in report order (the
+/// first `list_limit`), and the killed examples (`killedExamples`).
+fn reviewFor(arena: std.mem.Allocator, report: std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (Failure || redaction.Error)!context.Review {
+    const mutants = arrOf(get(report, "mutants")) orelse return error.AiReportInvalid;
+    var survivors: std.ArrayList(context.ReviewMutant) = .empty;
+    var survivor_count: usize = 0;
+    var killed_count: usize = 0;
+    for (mutants) |m| {
+        const status = try mutantStatus(m);
+        if (eqStr(status, "killed")) killed_count += 1;
+        if (!eqStr(status, "survived")) continue;
+        survivor_count += 1;
+        if (survivors.items.len < context.list_limit) try survivors.append(arena, try reviewMutantFor(arena, m, patterns, log));
+    }
+    const examples = try killedExamples(arena, report);
+    const killed = try arena.alloc(context.ReviewMutant, examples.len);
+    for (examples, 0..) |m, i| killed[i] = try reviewMutantFor(arena, m, patterns, log);
+    const max = std.math.maxInt(u32);
+    return .{
+        .mutant_count = @intCast(@min(mutants.len, max)),
+        .survivor_count = @intCast(@min(survivor_count, max)),
+        .killed_count = @intCast(@min(killed_count, max)),
+        .survivors = survivors.items,
+        .killed_examples = killed,
+    };
 }
 
 fn buildContextWith(
@@ -696,6 +922,7 @@ fn buildContextWith(
     mutant: std.json.Value,
     report: std.json.Value,
     settings: Settings,
+    source: ?[]const u8,
     log_ptr: *context.RedactionLog,
 ) (Failure || redaction.Error)!context.Context {
     // Every value below is read as the report schema types it; a missing or
@@ -713,16 +940,17 @@ fn buildContextWith(
     // earlier in the struct and must reflect every field's redactions.
     const result_evidence = try redactedEvidence(arena, get(result, "evidence"), patterns, log);
     const m_file = try context.redactTokenField(arena, try requiredString(get(mutant, "file")), patterns, log);
-    const m_original = try context.redactField(arena, try requiredString(get(mutant, "original")), patterns, log);
-    const m_replacement = try context.redactField(arena, try requiredString(get(mutant, "replacement")), patterns, log);
+    const raw_original = try requiredString(get(mutant, "original"));
+    const m_original = try context.redactCapField(arena, raw_original, patterns, log);
+    const m_replacement = try context.redactCapField(arena, try requiredString(get(mutant, "replacement")), patterns, log);
     // The mutant id and operator are free-form report strings under full control
     // of an untrusted `--input-report`, so they pass through the same redaction as
     // every other field rather than reaching the provider verbatim. A
     // legitimate id/operator carries no path or secret, so it is unchanged.
     const m_id = try context.redactField(arena, try requiredString(get(mutant, "id")), patterns, log);
     const m_operator = try context.redactField(arena, try requiredString(get(mutant, "operator")), patterns, log);
-    const m_diff = try context.redactStrArray(arena, try requiredStrArray(arena, get(mutant, "diff")), patterns, log);
-    const project_name = try context.redactField(arena, settings.project_name, patterns, log);
+    const m_diff = try context.redactCapLines(arena, try requiredStrArray(arena, get(mutant, "diff")), patterns, log);
+    const project_name = try context.redactCapField(arena, settings.project_name, patterns, log);
 
     // Per-command status/failure_kind come straight from each command object in
     // the report (commandResultFromReport reads them), so no synthesized default
@@ -732,8 +960,8 @@ fn buildContextWith(
     try checkReportHeader(report);
     const run_info = get(report, "run");
     const selection = get(mutant, "test_selection");
-    const project_zig = try context.redactField(arena, try requiredString(getO(run_info, "zig_version")), patterns, log);
-    const project_zentinel = try context.redactField(arena, try requiredString(getO(run_info, "zentinel_version")), patterns, log);
+    const project_zig = try context.redactCapField(arena, try requiredString(getO(run_info, "zig_version")), patterns, log);
+    const project_zentinel = try context.redactCapField(arena, try requiredString(getO(run_info, "zentinel_version")), patterns, log);
     // The selection strategy is a free-form string on the read side of an untrusted
     // `--input-report` (parsed as a raw JSON string, not the typed Strategy enum),
     // so it passes through the same logged redaction as every other field rather
@@ -745,9 +973,20 @@ fn buildContextWith(
     // in the context, so a redaction made while building a later field would be
     // missing from redactions_applied.
     const result_skip_reason: ?[]const u8 = if (try reportSkipReason(eqStr(rstatus, "skipped"), get(result, "skip_reason"))) |sr|
-        try context.redactField(arena, sr, patterns, log)
+        try context.redactCapField(arena, sr, patterns, log)
     else
         null;
+    const selected_tests = try selectedTestsFor(arena, selection, patterns, log);
+    const equivalent_risks = try equivalentRisksFor(arena, mutant, patterns, log);
+    // The source around the span, when the adapter could read the file and it
+    // still holds the span the report recorded; redacted line by line like a
+    // diff, so a key block spanning lines stays hidden.
+    const span = try readSpan(get(mutant, "span"));
+    const window = sourceWindow(settings.source_context_lines, span);
+    const raw_snippet: ?[]const []const u8 = if (source) |src| try sourceSnippet(arena, src, span, raw_original, window) else null;
+    const snippet: []const []const u8 = if (raw_snippet) |lines| try context.redactCapLines(arena, lines, patterns, log) else &.{};
+    const source_policy: []const u8 = if (raw_snippet != null) "minimal" else "none";
+    const review: ?context.Review = if (flow == .review_tests) try reviewFor(arena, report, patterns, log) else null;
 
     return context.Context{
         .schema_version = "zentinel.ai.context.v1",
@@ -756,7 +995,7 @@ fn buildContextWith(
         .provider_mode = provider.modeName(mode),
         .privacy = .{
             .redactions_applied = log.applied(),
-            .source_context_policy = "none",
+            .source_context_policy = source_policy,
             .remote_allowed = settings.remote_allowed,
         },
         .project = .{
@@ -773,7 +1012,7 @@ fn buildContextWith(
             .operator = m_operator,
             .operator_stability = try requiredEnum(get(mutant, "operator_stability"), &operator_stabilities),
             .file = m_file,
-            .span = try readSpan(get(mutant, "span")),
+            .span = span,
             .original = m_original,
             .replacement = m_replacement,
             .diff = m_diff,
@@ -789,28 +1028,28 @@ fn buildContextWith(
             .skip_reason = result_skip_reason,
         },
         .source_context = .{
-            // The configured window (ai.source_context_lines) is declared so the
-            // provider knows the requested before/after budget; the policy stays
-            // "none" so the source snippet itself is still withheld.
-            .policy = "none",
+            // The window (ai.source_context_lines, cut to fit `list_limit`
+            // lines) is declared whether or not the source could be shown.
+            .policy = source_policy,
             .language = "zig",
-            .before_lines = settings.source_context_lines,
-            .after_lines = settings.source_context_lines,
-            .snippet = &.{},
+            .before_lines = window,
+            .after_lines = window,
+            .snippet = snippet,
             .symbols = &.{},
         },
         .test_context = .{
             .selection_reason = selection_reason,
-            .selected_tests = &.{},
+            .selected_tests = selected_tests,
             .baseline_status = try baselineStatusFor(report),
             .same_file_tests_excluded_from_mutation = true,
         },
         .operator = .{
             .name = m_operator,
             .category = categoryForOperator(m_operator),
-            .equivalent_risks = &.{},
+            .equivalent_risks = equivalent_risks,
             .suggested_test_focus = &.{},
         },
+        .review = review,
     };
 }
 
@@ -1747,7 +1986,7 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
             break :blk mutant;
         },
         .review_tests => blk: {
-            try checkReviewShape(report);
+            try checkReviewShape(arena, report);
             break :blk firstSurvivor(report);
         },
     };

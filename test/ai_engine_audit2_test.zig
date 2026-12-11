@@ -748,3 +748,325 @@ test "only a regular file is a readable AI report" {
         try expectEqual(@as(?command.ReportProblem, .unreadable), command.reportProblemFromKind(kind));
     }
 }
+
+// --- 6.7d: the context carries the report's evidence, bounded ---------------
+
+fn expectMutationContextSchema(a: std.mem.Allocator, ctx: std.json.Value) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "schemas/ai.context.v1.schema.json", a, std.Io.Limit.limited(1 << 20));
+    const schema = try parse(a, bytes);
+    try expect(json_schema.validate(schema, ctx, schema));
+}
+
+/// The context of `flow` for mutant `ref` of `report`, after the gate passed it.
+fn mutationContext(a: std.mem.Allocator, flow: command.Flow, report_bytes: []const u8, ref: []const u8, s: command.Settings) !std.json.ObjectMap {
+    const report = try parse(a, report_bytes);
+    const mutant = command.resolveMutant(report, ref) orelse return error.TestUnexpectedResult;
+    const prompt = try command.buildPromptValue(a, flow, .stub, mutant, report, s);
+    try expectEqual(command.PromptViolation.ok, command.validatePrompt(prompt));
+    const ctx = prompt.object.get("context").?;
+    try expectMutationContextSchema(a, ctx);
+    return ctx.object;
+}
+
+fn obj(v: ?std.json.Value) std.json.ObjectMap {
+    return v.?.object;
+}
+
+fn itemsOf(v: ?std.json.Value) []std.json.Value {
+    return v.?.array.items;
+}
+
+test "the context carries the selected tests and equivalent risks the report records" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const report = try edited(a, mutation_report, &[_]Edit{
+        .{ .path = "mutants.0.test_selection.selected", .json =
+        \\[{ "file": "src/range.zig", "name": "z last", "line": 30 },
+        \\ { "file": "src/range.zig", "name": "", "line": 20 },
+        \\ { "file": "src/a.zig", "name": "a works", "line": 5 }]
+        },
+        .{ .path = "mutants.0.advisory.equivalent_risks", .json =
+        \\["boundary value not reachable", "API_KEY=abc123secretvalue"]
+        },
+    });
+    const ctx = try mutationContext(a, .explain, report, "1", settings());
+
+    // Sorted by file, line, name; an anonymous test keeps its empty name.
+    const tests = itemsOf(obj(ctx.get("test_context")).get("selected_tests"));
+    try expectEqual(@as(usize, 3), tests.len);
+    const want = [_]struct { []const u8, []const u8, i64 }{ .{ "src/a.zig", "a works", 5 }, .{ "src/range.zig", "", 20 }, .{ "src/range.zig", "z last", 30 } };
+    for (tests, want) |t, w| {
+        try expectEqualStrings(w[0], t.object.get("file").?.string);
+        try expectEqualStrings(w[1], t.object.get("name").?.string);
+        try expectEqual(w[2], t.object.get("line").?.integer);
+    }
+
+    // The risks in report order, redacted like every other field.
+    const risks = itemsOf(obj(ctx.get("operator")).get("equivalent_risks"));
+    try expectEqual(@as(usize, 2), risks.len);
+    try expectEqualStrings("boundary value not reachable", risks[0].string);
+    try expectEqualStrings("API_KEY=[REDACTED]", risks[1].string);
+    var labelled = false;
+    for (itemsOf(obj(ctx.get("privacy")).get("redactions_applied"))) |l| labelled = labelled or std.mem.eql(u8, l.string, "(?i)api[_-]?key");
+    try expect(labelled);
+}
+
+test "a selected test or equivalent risk outside the report schema is an invalid report" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_]Edit{
+        .{ .path = "mutants.0.test_selection.selected", .json = "[{ \"file\": \"src/a.zig\", \"name\": \"a\" }]" },
+        .{ .path = "mutants.0.test_selection.selected", .json = "[{ \"file\": \"src/a.zig\", \"name\": \"a\", \"line\": 0 }]" },
+        .{ .path = "mutants.0.test_selection.selected", .json = "[{ \"file\": \"\", \"name\": \"a\", \"line\": 3 }]" },
+        .{ .path = "mutants.0.test_selection.selected", .json = "[{ \"file\": \"src/a.zig\", \"name\": 7, \"line\": 3 }]" },
+        .{ .path = "mutants.0.test_selection.selected", .json = "\"all\"" },
+        .{ .path = "mutants.0.test_selection.selected", .json = null },
+        .{ .path = "mutants.0.advisory.equivalent_risks", .json = "[1]" },
+        .{ .path = "mutants.0.advisory.equivalent_risks", .json = null },
+        .{ .path = "mutants.0.advisory", .json = null },
+    };
+    for (cases) |e| {
+        const report = try edited(a, mutation_report, &[_]Edit{e});
+        for ([_]command.Flow{ .explain, .suggest, .review_tests }) |flow| {
+            try expectError(error.AiReportInvalid, command.run(a, mutationInput(flow, report), .json));
+        }
+    }
+}
+
+/// A source reader over one in-memory file, counting how often it is asked.
+const FakeSource = struct {
+    path: []const u8,
+    bytes: []const u8,
+    calls: usize = 0,
+
+    fn reader(self: *FakeSource) command.SourceReader {
+        return .{ .ptr = self, .readFn = read };
+    }
+
+    fn read(ptr: *const anyopaque, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const self: *FakeSource = @ptrCast(@alignCast(@constCast(ptr)));
+        self.calls += 1;
+        if (!std.mem.eql(u8, path, self.path)) return null;
+        return try arena.dupe(u8, self.bytes);
+    }
+};
+
+/// Twenty lines of `src/range.zig`: line 12 holds the mutated `>=`, line 10 a
+/// secret the snippet must not carry.
+fn rangeSource(a: std.mem.Allocator) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (1..21) |n| switch (n) {
+        10 => try out.appendSlice(a, "const api_key = \"abc123secretvalue\";\n"),
+        12 => try out.appendSlice(a, "    if (idx >= items.len) return error.OutOfBounds;\n"),
+        else => try out.print(a, "// line {d}\n", .{n}),
+    };
+    return out.items;
+}
+
+/// `mutation_report` with mutant 1's span moved onto the `>=` of `source`.
+fn reportOnSource(a: std.mem.Allocator, source: []const u8, file: []const u8) ![]const u8 {
+    const at = std.mem.find(u8, source, ">=").?;
+    const line_at = std.mem.findScalarLast(u8, source[0..at], '\n').? + 1;
+    const span = try std.fmt.allocPrint(a, "{{ \"byte_start\": {d}, \"byte_end\": {d}, \"line_start\": 12, \"column_start\": {d}, \"line_end\": 12, \"column_end\": {d} }}", .{ at, at + 2, at - line_at + 1, at - line_at + 3 });
+    return edited(a, mutation_report, &[_]Edit{
+        .{ .path = "mutants.0.span", .json = span },
+        .{ .path = "mutants.0.file", .json = try std.fmt.allocPrint(a, "\"{s}\"", .{file}) },
+    });
+}
+
+test "the context shows the redacted source around the mutant when it can be read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = try rangeSource(a);
+    const report = try reportOnSource(a, source, "src/range.zig");
+    var fake = FakeSource{ .path = "src/range.zig", .bytes = source };
+    var s = settings();
+    s.source_reader = fake.reader();
+    s.source_context_lines = 2;
+
+    const ctx = try mutationContext(a, .explain, report, "1", s);
+    try expectEqual(@as(usize, 1), fake.calls);
+    const sc = obj(ctx.get("source_context"));
+    try expectEqualStrings("minimal", sc.get("policy").?.string);
+    try expectEqualStrings("minimal", obj(ctx.get("privacy")).get("source_context_policy").?.string);
+    try expectEqual(@as(i64, 2), sc.get("before_lines").?.integer);
+    try expectEqual(@as(i64, 2), sc.get("after_lines").?.integer);
+    const snippet = itemsOf(sc.get("snippet"));
+    try expectEqual(@as(usize, 5), snippet.len); // lines 10..14
+    try expectEqualStrings("const api_key = \"[REDACTED]\";", snippet[0].string);
+    try expectEqualStrings("// line 11", snippet[1].string);
+    try expectEqualStrings("    if (idx >= items.len) return error.OutOfBounds;", snippet[2].string);
+    try expectEqualStrings("// line 14", snippet[4].string);
+    var labelled = false;
+    for (itemsOf(obj(ctx.get("privacy")).get("redactions_applied"))) |l| labelled = labelled or std.mem.eql(u8, l.string, "(?i)api[_-]?key");
+    try expect(labelled);
+
+    // A window wider than the file stops at its first and last line.
+    s.source_context_lines = 40;
+    const wide = itemsOf(obj((try mutationContext(a, .suggest, report, "1", s)).get("source_context")).get("snippet"));
+    try expectEqual(@as(usize, 20), wide.len);
+    try expectEqualStrings("// line 1", wide[0].string);
+    try expectEqualStrings("// line 20", wide[19].string);
+
+    // A window of 0 still shows the mutated line itself.
+    s.source_context_lines = 0;
+    const narrow = itemsOf(obj((try mutationContext(a, .explain, report, "1", s)).get("source_context")).get("snippet"));
+    try expectEqual(@as(usize, 1), narrow.len);
+}
+
+test "the context shows no source when the file no longer holds the span or is not project source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = try rangeSource(a);
+    const report = try reportOnSource(a, source, "src/range.zig");
+    var s = settings();
+
+    // Edited since the run: the bytes at the span are no longer `>=`.
+    const edited_source = try std.mem.replaceOwned(u8, a, source, "idx >= items", "idx <= items");
+    var stale = FakeSource{ .path = "src/range.zig", .bytes = edited_source };
+    s.source_reader = stale.reader();
+    var ctx = try mutationContext(a, .explain, report, "1", s);
+    try expectEqualStrings("none", obj(ctx.get("source_context")).get("policy").?.string);
+    try expectEqualStrings("none", obj(ctx.get("privacy")).get("source_context_policy").?.string);
+    try expectEqual(@as(usize, 0), itemsOf(obj(ctx.get("source_context")).get("snippet")).len);
+
+    // Lines moved: the span no longer starts on its recorded line.
+    var moved = FakeSource{ .path = "src/range.zig", .bytes = try std.mem.concat(a, u8, &.{ "\n", source[0 .. source.len - 1] }) };
+    s.source_reader = moved.reader();
+    ctx = try mutationContext(a, .explain, report, "1", s);
+    try expectEqualStrings("none", obj(ctx.get("source_context")).get("policy").?.string);
+
+    // A report path that cannot name project source is never read.
+    for ([_][]const u8{ "../range.zig", "src/../../range.zig", "notes.txt", "C:/range.zig", "~/range.zig" }) |file| {
+        const r = try reportOnSource(a, source, file);
+        var fake = FakeSource{ .path = file, .bytes = source };
+        s.source_reader = fake.reader();
+        ctx = try mutationContext(a, .explain, r, "1", s);
+        try expectEqual(@as(usize, 0), fake.calls);
+        try expectEqualStrings("none", obj(ctx.get("source_context")).get("policy").?.string);
+    }
+}
+
+test "the review-tests context lists every survivor and a killed example of each survivor operator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A third mutant: a survivor of the operator mutant 2 was killed under.
+    var root = try parse(a, mutation_report);
+    const mutants = &root.object.getPtr("mutants").?.array;
+    var third = try parse(a, try render(a, mutants.items[0]));
+    try third.object.put(a, "id", .{ .string = "m_01hr7p6h0v2fj3drdzt9k2a0zg" });
+    try third.object.put(a, "display_id", .{ .integer = 3 });
+    try third.object.put(a, "operator", .{ .string = "arithmetic_add_sub" });
+    try mutants.append(third);
+    const report = try render(a, root);
+
+    const ctx = try mutationContext(a, .review_tests, report, "1", settings());
+    const review = obj(ctx.get("review"));
+    try expectEqual(@as(i64, 3), review.get("mutant_count").?.integer);
+    try expectEqual(@as(i64, 2), review.get("survivor_count").?.integer);
+    try expectEqual(@as(i64, 1), review.get("killed_count").?.integer);
+    const survivors = itemsOf(review.get("survivors"));
+    try expectEqual(@as(usize, 2), survivors.len);
+    try expectEqualStrings("m_01hr7p6h0v2fj3drdzt9k2a0xe", survivors[0].object.get("id").?.string);
+    try expectEqualStrings("m_01hr7p6h0v2fj3drdzt9k2a0zg", survivors[1].object.get("id").?.string);
+    try expectEqualStrings("boundary", survivors[0].object.get("category").?.string);
+    try expectEqual(@as(i64, 12), survivors[0].object.get("line").?.integer);
+    const killed = itemsOf(review.get("killed_examples"));
+    try expectEqual(@as(usize, 1), killed.len);
+    try expectEqualStrings("m_01hr7p6h0v2fj3drdzt9k2a0yf", killed[0].object.get("id").?.string);
+
+    // Only a review context carries the report-wide part.
+    try expect((try mutationContext(a, .explain, report, "1", settings())).get("review") == null);
+
+    // And the gate holds each flow to it.
+    const parsed = try parse(a, report);
+    const prompt = try command.buildPromptValue(a, .explain, .stub, command.resolveMutant(parsed, "1").?, parsed, settings());
+    var explain_ctx = prompt.object.get("context").?;
+    try explain_ctx.object.put(a, "review", ctx.get("review").?);
+    try expectEqual(zentinel.ai.context.Violation.review_rule, zentinel.ai.context.validate(explain_ctx));
+    var review_ctx = try parse(a, try render(a, .{ .object = ctx }));
+    _ = review_ctx.object.orderedRemove("review");
+    try expectEqual(zentinel.ai.context.Violation.review_rule, zentinel.ai.context.validate(review_ctx));
+}
+
+test "every string and list in a context is bounded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctxmod = zentinel.ai.context;
+
+    const long = try a.alloc(u8, 10_000);
+    @memset(long, 'x');
+    var many: std.ArrayList(u8) = .empty;
+    try many.append(a, '[');
+    for (0..300) |i| try many.print(a, "{s}\"a{d}\"", .{ if (i == 0) "" else ",", i });
+    try many.append(a, ']');
+    var tests: std.ArrayList(u8) = .empty;
+    try tests.append(a, '[');
+    for (0..300) |i| try tests.print(a, "{s}{{ \"file\": \"src/t.zig\", \"name\": \"t\", \"line\": {d} }}", .{ if (i == 0) "" else ",", i + 1 });
+    try tests.append(a, ']');
+    const quoted_long = try std.fmt.allocPrint(a, "\"{s}\"", .{long});
+
+    const report = try edited(a, mutation_report, &[_]Edit{
+        .{ .path = "mutants.0.original", .json = quoted_long },
+        .{ .path = "mutants.0.replacement", .json = quoted_long },
+        .{ .path = "mutants.0.diff", .json = many.items },
+        .{ .path = "mutants.0.result.commands.0.command.original", .json = quoted_long },
+        .{ .path = "mutants.0.result.commands.0.command.argv", .json = many.items },
+        .{ .path = "mutants.0.result.commands.0.command.cwd", .json = quoted_long },
+        .{ .path = "mutants.0.test_selection.selected", .json = tests.items },
+        .{ .path = "mutants.0.advisory.equivalent_risks", .json = many.items },
+    });
+    for ([_]command.Flow{ .explain, .suggest, .review_tests }) |flow| {
+        const ctx = try mutationContext(a, flow, report, "1", settings());
+        try expectEqual(ctxmod.Violation.ok, ctxmod.boundViolation(.{ .object = ctx }));
+        try expectEqual(ctxmod.text_limit, obj(ctx.get("mutant")).get("original").?.string.len);
+        try expectEqual(ctxmod.list_limit, itemsOf(obj(ctx.get("mutant")).get("diff")).len);
+        const cmd = obj(itemsOf(obj(ctx.get("result")).get("commands"))[0].object.get("command"));
+        try expectEqual(ctxmod.text_limit, cmd.get("original").?.string.len);
+        try expectEqual(ctxmod.list_limit, itemsOf(cmd.get("argv")).len);
+        try expectEqual(ctxmod.list_limit, itemsOf(obj(ctx.get("test_context")).get("selected_tests")).len);
+        try expectEqual(ctxmod.list_limit, itemsOf(obj(ctx.get("operator")).get("equivalent_risks")).len);
+        // The stub still answers.
+        _ = try command.run(a, mutationInput(flow, report), .json);
+    }
+
+    // The gate rejects a string or a list over its bound wherever it is.
+    const base = try mutationContext(a, .explain, mutation_report, "1", settings());
+    var too_long = try parse(a, try render(a, .{ .object = base }));
+    try too_long.object.getPtr("mutant").?.object.put(a, "original", .{ .string = long });
+    try expectEqual(ctxmod.Violation.text_too_long, ctxmod.validate(too_long));
+    var too_many = try parse(a, try render(a, .{ .object = base }));
+    try too_many.object.getPtr("mutant").?.object.put(a, "diff", try parse(a, many.items));
+    try expectEqual(ctxmod.Violation.list_too_long, ctxmod.validate(too_many));
+
+    // An identifier is never cut: one longer than a context string is an
+    // invalid report.
+    const long_file = try std.fmt.allocPrint(a, "\"src/{s}.zig\"", .{long});
+    try expectError(error.AiReportInvalid, command.run(a, mutationInput(.explain, try edited(a, mutation_report, &[_]Edit{.{ .path = "mutants.0.file", .json = long_file }})), .json));
+}
+
+test "the source policy is the same in both places and none carries no source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctxmod = zentinel.ai.context;
+
+    const base = try mutationContext(a, .explain, mutation_report, "1", settings());
+    var split = try parse(a, try render(a, .{ .object = base }));
+    try split.object.getPtr("privacy").?.object.put(a, "source_context_policy", .{ .string = "minimal" });
+    try expectEqual(ctxmod.Violation.bad_constraint, ctxmod.validate(split));
+    var leaked = try parse(a, try render(a, .{ .object = base }));
+    try leaked.object.getPtr("source_context").?.object.put(a, "snippet", try parse(a, "[\"const x = 1;\"]"));
+    try expectEqual(ctxmod.Violation.bad_constraint, ctxmod.validate(leaked));
+}
