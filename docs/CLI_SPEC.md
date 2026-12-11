@@ -391,6 +391,12 @@ AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit prov
 
 The message is printed on stderr as one diagnostic line with its code, `error[ZNTL_AI_DISABLED]: AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit provider.` Every AI command failure has this shape: `error[<CODE>]: <message>`, exit code `2`, and nothing on stdout.
 
+When `[ai] enabled = true` but no provider is selected (`ai.provider` omitted or `disabled`) and no `--ai-provider` is given, AI is on but nothing can answer. The command fails with the same code and a message that names the missing provider instead:
+
+```text
+error[ZNTL_AI_DISABLED]: AI assistance is enabled but no provider is selected. Set ai.provider in zentinel.toml or pass --ai-provider.
+```
+
 AI command failures must not alter deterministic report files.
 
 ## `doctest`

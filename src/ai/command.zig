@@ -79,6 +79,10 @@ fn parseFlow(name: []const u8) ?Flow {
 ///   * `AiResponseInvalid` -- the PROVIDER's response failed validation.
 pub const Failure = error{
     AiDisabled,
+    /// `[ai] enabled = true` with no provider selected (`ai.provider` omitted
+    /// or `disabled`) and no `--ai-provider`: still `ZNTL_AI_DISABLED`, but its
+    /// message names the missing provider instead of asking to enable AI.
+    AiProviderNotSelected,
     AiProviderNotAllowed,
     AiProviderUnavailable,
     AiReportNotFound,
@@ -94,7 +98,7 @@ pub const RunError = Failure || error{OutOfMemory};
 
 pub fn failureToken(err: Failure) []const u8 {
     return switch (err) {
-        error.AiDisabled => "ZNTL_AI_DISABLED",
+        error.AiDisabled, error.AiProviderNotSelected => "ZNTL_AI_DISABLED",
         error.AiProviderNotAllowed => "ZNTL_AI_PROVIDER_NOT_ALLOWED",
         error.AiProviderUnavailable => "ZNTL_AI_PROVIDER_UNAVAILABLE",
         error.AiReportNotFound => "ZNTL_AI_REPORT_NOT_FOUND",
@@ -113,6 +117,7 @@ pub fn failureToken(err: Failure) []const u8 {
 pub fn failureMessage(err: Failure) []const u8 {
     return switch (err) {
         error.AiDisabled => "AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit provider.",
+        error.AiProviderNotSelected => "AI assistance is enabled but no provider is selected. Set ai.provider in zentinel.toml or pass --ai-provider.",
         error.AiProviderNotAllowed => "the remote AI provider requires ai.remote_allowed = true in zentinel.toml",
         error.AiProviderUnavailable => "the selected AI provider mode has no adapter in this version; only the deterministic stub provider is available",
         error.AiReportNotFound => "the selected report does not exist; produce it first or pass --input-report <path>",
@@ -286,10 +291,15 @@ pub fn projectNameWithoutConfig(root_basename: ?[]const u8) []const u8 {
 /// Resolve the effective provider mode from normalized config plus an optional
 /// command-local `--ai-provider` override. An override is explicit opt-in for the
 /// invocation; with no override the mode comes from config when AI is enabled and
-/// is `disabled` otherwise. `disabled` is a deterministic AI-disabled failure;
-/// `remote` requires `remote_allowed`.
+/// is `disabled` otherwise. `disabled` is a deterministic AI-disabled failure:
+/// `AiProviderNotSelected` when config enables AI but selects no provider,
+/// `AiDisabled` otherwise. `remote` requires `remote_allowed`.
 pub fn resolveMode(settings: Settings, override: ?Mode) Failure!Mode {
-    const effective: Mode = override orelse (if (settings.ai_enabled) settings.config_mode else .disabled);
+    const effective: Mode = override orelse blk: {
+        if (!settings.ai_enabled) return error.AiDisabled;
+        if (settings.config_mode == .disabled) return error.AiProviderNotSelected;
+        break :blk settings.config_mode;
+    };
     switch (effective) {
         .disabled => return error.AiDisabled,
         .remote => {

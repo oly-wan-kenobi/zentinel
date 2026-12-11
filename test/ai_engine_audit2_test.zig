@@ -1092,3 +1092,26 @@ test "without a config the context names the project's root directory, never zen
     try expectEqualStrings(zentinel.config.default_project_name, name);
     try expect(!std.mem.eql(u8, name, "zentinel"));
 }
+
+// --- 6.7f: AI enabled without a provider names the missing provider ---------
+
+test "AI enabled without a provider is a distinct disabled failure" {
+    var s = settings();
+    s.config_mode = .disabled;
+    try expectError(error.AiProviderNotSelected, command.resolveMode(s, null));
+    try expectEqualStrings("ZNTL_AI_DISABLED", command.failureToken(error.AiProviderNotSelected));
+    try expectEqualStrings("ZNTL_AI_DISABLED", dc.failureToken(error.AiProviderNotSelected));
+    const message = command.failureMessage(error.AiProviderNotSelected);
+    try expect(std.mem.find(u8, message, "no provider is selected") != null);
+    try expect(std.mem.find(u8, message, "Enable [ai]") == null);
+    try expectEqual(@as(u8, 2), command.failureExit(error.AiProviderNotSelected));
+
+    // An explicit provider still opts in; AI that config leaves off, or an
+    // explicit `--ai-provider disabled`, is still plain disabled.
+    try expectEqual(command.Mode.stub, try command.resolveMode(s, .stub));
+    s.ai_enabled = false;
+    try expectError(error.AiDisabled, command.resolveMode(s, null));
+    s.ai_enabled = true;
+    s.config_mode = .stub;
+    try expectError(error.AiDisabled, command.resolveMode(s, .disabled));
+}

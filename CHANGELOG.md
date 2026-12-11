@@ -410,6 +410,12 @@ change between minor versions; breaking changes are called out here.
   AI command in a project with no `zentinel.toml` sent `project.name`
   `zentinel`. It is now the project root directory's name (`example` only
   when none is available), as for a config that omits `project.name`.
+- **AI enabled without a provider says what is missing.** With
+  `[ai] enabled = true` and no `ai.provider`, an AI command answered
+  "AI assistance is disabled. Enable [ai] in zentinel.toml", although
+  `[ai]` was enabled. It still fails with `ZNTL_AI_DISABLED`, now with
+  "AI assistance is enabled but no provider is selected. Set ai.provider in
+  zentinel.toml or pass --ai-provider."
 
 ### Added
 

@@ -63,7 +63,7 @@ INTERNAL
 | `ZNTL_RUNNER_COMMAND_FAILED` | Runner | Process failed in a non-mutant baseline context. |
 | `ZNTL_REPORT_SCHEMA_ERROR` | Report | _(reserved — not yet emitted)_ Report object cannot satisfy schema. |
 | `ZNTL_CACHE_KEY_MISMATCH` | Cache | _(reserved — not yet emitted)_ Cache entry does not match current deterministic inputs. |
-| `ZNTL_AI_DISABLED` | AI | AI command requested while AI is disabled. |
+| `ZNTL_AI_DISABLED` | AI | AI command requested while AI is disabled, or while `[ai] enabled = true` selects no provider and no `--ai-provider` is given (the message says which). |
 | `ZNTL_AI_PROVIDER_NOT_ALLOWED` | AI | Requested AI provider is not allowed by config, policy, or command options. |
 | `ZNTL_AI_PROVIDER_UNAVAILABLE` | AI | The selected provider mode is allowed but has no adapter in this zentinel version (`local`, `remote`); the command fails instead of answering with stub output. |
 | `ZNTL_AI_REPORT_NOT_FOUND` | AI | AI command requires a deterministic report path that does not exist. |

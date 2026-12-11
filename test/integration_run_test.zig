@@ -785,6 +785,29 @@ test "without any zentinel.toml AI stays disabled and says how to enable it" {
     );
 }
 
+test "AI enabled with no provider says a provider is missing, not that AI is off" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    const want = "error[ZNTL_AI_DISABLED]: AI assistance is enabled but no provider is selected. Set ai.provider in zentinel.toml or pass --ai-provider.\n";
+
+    // `ai.provider` omitted, and set to `disabled`: AI is on, nothing answers.
+    for ([_][]const u8{ "[ai]\nenabled = true\n", "[ai]\nenabled = true\nprovider = \"disabled\"\n" }) |config| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = config });
+        for ([_][]const []const u8{ &.{ "explain", "1" }, &.{"review-tests"}, &.{ "doctest", "explain", ai_failed_case_id } }) |args| {
+            const run = try runInProject(a, tmp, args);
+            try expectAiFailure(run, "error[ZNTL_AI_DISABLED]");
+            try expectEqualStrings(want, run.stderr);
+        }
+    }
+}
+
 test "check rejects a redact pattern the AI commands cannot apply" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
