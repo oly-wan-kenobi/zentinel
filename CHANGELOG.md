@@ -86,6 +86,12 @@ change between minor versions; breaking changes are called out here.
   dropped by the AstGen filter. These mutants now read
   `(x)orelse(unreachable)` and `(x)catch(unreachable)`, with a new
   replacement and id.
+- **`boolean_literal` no longer swaps a prong of a bool `switch` or an asm
+  clobber flag.** In a `switch` listing both `true` and `false`, the swap
+  repeated the other prong and always failed with "duplicate switch value";
+  a clobber flag (`::: .{ .memory = true }`) is a compiler hint no test can
+  observe. Neither is generated any more; the ids of the remaining mutants do
+  not change.
 
 ### Fixed
 
@@ -109,6 +115,10 @@ change between minor versions; breaking changes are called out here.
   `errdefer { // nothing }` and `orelse unreachable // why` were compared to
   the replacement with whitespace stripped but comments kept, so they yielded
   a mutant that changed nothing. Sites are now compared token by token.
+- **Arithmetic mutants carry their equivalent risks.** `arithmetic_add_sub`
+  and `arithmetic_mul_div` left `equivalent_risks` empty although
+  docs/MUTATOR_SPEC.md lists them (`a + 0`, `a * 1`, ...); both backends now
+  fill them.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended
@@ -350,6 +360,12 @@ change between minor versions; breaking changes are called out here.
 
 ### Added
 
+- An `integer_literal_boundary` mutant that, for integer operands, is the
+  `comparison_boundary` swap of the same comparison (`j < 10 -> j < 11`
+  versus `j < 10 -> j <= 10`) carries the `equivalent_risks` entry
+  `same as the comparison_boundary swap of this comparison for integer
+  operands`. Both mutants stay: the AST backend cannot tell an integer
+  operand from a float, where they differ.
 - **`skip:<os>` on a doctest fence** (`windows`, `macos` or `linux`): an
   example that cannot run on one platform is reported `skipped` there, with a
   `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM` diagnostic naming the token, and runs
@@ -379,6 +395,12 @@ change between minor versions; breaking changes are called out here.
 
 ### Changed
 
+- docs/MUTATOR_SPEC.md now describes `integer_literal_boundary` as it
+  behaves: it mutates plain decimal literals that are operands of a
+  comparison. The spec also listed slice bounds, ranges and lengths, which
+  were never mutated; changing those by one mostly fails in semantic
+  analysis, where the AstGen filter cannot see it, and `for` range ends are
+  covered by `loop_boundary`.
 - The pinned Zig version is declared once (`zig_version.supported_version`),
   and the numeric version check, config default and validation, `init`
   template, and backend identity strings are derived from it at compile time.

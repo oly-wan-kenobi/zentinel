@@ -30,6 +30,8 @@ const run_command = @import("run_command.zig");
 const zig_version = @import("zig_version.zig");
 const optional = @import("mutators/optional.zig");
 const logical = @import("mutators/logical.zig");
+const comparison = @import("mutators/comparison.zig");
+const arithmetic = @import("mutators/arithmetic.zig");
 
 /// Internal deterministic backend contract string for the experimental ZIR
 /// prototype under the pinned Zig. It participates in durable identity (so a ZIR
@@ -392,28 +394,11 @@ fn comptimeAwareCompile(e: mutant.ExpectedCompile) mutant.ExpectedCompile {
     };
 }
 
-// Operator metadata mirrored from src/mutators/comparison.zig and logical.zig (files
-// this task may not modify). The parity test guarantees these stay equivalent to the
-// AST recognizers; a drift surfaces as a parity failure, not a silent divergence.
-const equality_risks = [_][]const u8{
-    "values known to differ in all tests",
-    "dead branches",
-    "comparisons guarded by identical previous checks",
-};
-const boundary_risks = [_][]const u8{
-    "missing exact-boundary inputs",
-    "floating-point NaN behavior",
-    "values constrained away from boundary",
-};
-const logical_risks = [_][]const u8{
-    "one operand constant",
-    "guards where later code makes branches equivalent",
-    "tests not covering short-circuit side effects",
-};
-// Arithmetic carries no equivalent_risks and `expected_compile = .may_fail` (an
-// unsigned/comptime swap can fail to compile without type info) -- mirrored from
-// src/mutators/arithmetic.zig, unlike comparison/logical which `.compiles`.
-const no_risks = [_][]const u8{};
+// Operator metadata comes from the AST recognizers themselves
+// (src/mutators/{comparison,logical,arithmetic}.zig), so the two backends cannot
+// drift; the parity tests check the sites. Arithmetic is `expected_compile =
+// .may_fail` (an unsigned/comptime swap can fail to compile without type info),
+// unlike comparison/logical which `.compiles`.
 const Mutation = struct {
     operator: []const u8,
     replacement: []const u8,
@@ -423,18 +408,18 @@ const Mutation = struct {
 
 fn mutationFor(tag: std.zig.Ast.Node.Tag) ?Mutation {
     return switch (tag) {
-        .equal_equal => .{ .operator = "equality_swap", .replacement = "!=", .risks = &equality_risks, .expected_compile = .compiles },
-        .bang_equal => .{ .operator = "equality_swap", .replacement = "==", .risks = &equality_risks, .expected_compile = .compiles },
-        .less_than => .{ .operator = "comparison_boundary", .replacement = "<=", .risks = &boundary_risks, .expected_compile = .compiles },
-        .less_or_equal => .{ .operator = "comparison_boundary", .replacement = "<", .risks = &boundary_risks, .expected_compile = .compiles },
-        .greater_than => .{ .operator = "comparison_boundary", .replacement = ">=", .risks = &boundary_risks, .expected_compile = .compiles },
-        .greater_or_equal => .{ .operator = "comparison_boundary", .replacement = ">", .risks = &boundary_risks, .expected_compile = .compiles },
-        .bool_and => .{ .operator = "logical_and_or", .replacement = "or", .risks = &logical_risks, .expected_compile = .compiles },
-        .bool_or => .{ .operator = "logical_and_or", .replacement = "and", .risks = &logical_risks, .expected_compile = .compiles },
-        .add => .{ .operator = "arithmetic_add_sub", .replacement = "-", .risks = &no_risks, .expected_compile = .may_fail },
-        .sub => .{ .operator = "arithmetic_add_sub", .replacement = "+", .risks = &no_risks, .expected_compile = .may_fail },
-        .mul => .{ .operator = "arithmetic_mul_div", .replacement = "/", .risks = &no_risks, .expected_compile = .may_fail },
-        .div => .{ .operator = "arithmetic_mul_div", .replacement = "*", .risks = &no_risks, .expected_compile = .may_fail },
+        .equal_equal => .{ .operator = "equality_swap", .replacement = "!=", .risks = &comparison.equality_risks, .expected_compile = .compiles },
+        .bang_equal => .{ .operator = "equality_swap", .replacement = "==", .risks = &comparison.equality_risks, .expected_compile = .compiles },
+        .less_than => .{ .operator = "comparison_boundary", .replacement = "<=", .risks = &comparison.boundary_risks, .expected_compile = .compiles },
+        .less_or_equal => .{ .operator = "comparison_boundary", .replacement = "<", .risks = &comparison.boundary_risks, .expected_compile = .compiles },
+        .greater_than => .{ .operator = "comparison_boundary", .replacement = ">=", .risks = &comparison.boundary_risks, .expected_compile = .compiles },
+        .greater_or_equal => .{ .operator = "comparison_boundary", .replacement = ">", .risks = &comparison.boundary_risks, .expected_compile = .compiles },
+        .bool_and => .{ .operator = "logical_and_or", .replacement = "or", .risks = &logical.risks, .expected_compile = .compiles },
+        .bool_or => .{ .operator = "logical_and_or", .replacement = "and", .risks = &logical.risks, .expected_compile = .compiles },
+        .add, .sub, .mul, .div => {
+            const swap = arithmetic.swapFor(tag).?;
+            return .{ .operator = swap.operator, .replacement = swap.replacement, .risks = swap.risks, .expected_compile = .may_fail };
+        },
         else => null,
     };
 }

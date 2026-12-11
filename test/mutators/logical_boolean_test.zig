@@ -239,3 +239,48 @@ test "regression: logical_and_or parenthesizes instead of re-associating a chain
 
     for (c) |m| try expectSwapsOnlyItsNode(a, chains_src, m);
 }
+
+test "regression: boolean_literal skips a bool switch prong whose swap duplicates the other, and asm clobbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `false => ..., true => ...`: swapping either prong always fails semantic
+    // analysis with "duplicate switch value". A lone `true =>` beside `else`
+    // swaps cleanly and stays. An inline-assembly clobber flag is a compiler
+    // hint, not a value the program computes (docs/MUTATOR_SPEC.md
+    // `boolean_literal` forbidden contexts).
+    var parsed = try ast_backend.parse(std.testing.allocator, "s.zig",
+        \\pub fn f(b: bool) u8 {
+        \\    return switch (b) {
+        \\        false => 0,
+        \\        true => 1,
+        \\    };
+        \\}
+        \\pub fn both(b: bool) u8 {
+        \\    return switch (b) {
+        \\        true, false => 1,
+        \\    };
+        \\}
+        \\pub fn g(b: bool) u8 {
+        \\    return switch (b) {
+        \\        true => 1,
+        \\        else => 0,
+        \\    };
+        \\}
+        \\pub fn h() void {
+        \\    asm volatile ("" ::: .{ .memory = true });
+        \\}
+        \\pub fn k() bool {
+        \\    return true;
+        \\}
+        \\
+    );
+    defer parsed.deinit();
+    var collector = ast_backend.Collector.init(a);
+    try boolean.collect(&collector, parsed, "s.zig", &.{});
+    const c = try collector.finish();
+    try expectEqual(@as(usize, 2), c.len);
+    try expectEqual(@as(u32, 14), c[0].span.line_start); // g's `true =>`
+    try expectEqual(@as(u32, 22), c[1].span.line_start); // k's `return true`
+}

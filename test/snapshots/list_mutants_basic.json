@@ -20,7 +20,12 @@
       "original": "+",
       "replacement": "-",
       "expected_compile": "may_fail",
-      "equivalent_risks": []
+      "equivalent_risks": [
+        "a + 0",
+        "a - 0",
+        "symmetric test data where b == 0",
+        "unsigned underflow causing compile/runtime failure in some modes"
+      ]
     },
     {
       "id": "m_6fks34adwn9tnaep40ymvhygmf",
@@ -41,7 +46,11 @@
       "original": "*",
       "replacement": "/",
       "expected_compile": "may_fail",
-      "equivalent_risks": []
+      "equivalent_risks": [
+        "a * 1",
+        "a / 1",
+        "fixtures where operands are 0 or 1"
+      ]
     }
   ]
 }
