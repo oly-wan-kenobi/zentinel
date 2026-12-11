@@ -136,7 +136,7 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         const snippet = producer.content;
         summary.cases += 1;
 
-        if (!try hasBehavioralAssertion(arena, snippet)) {
+        if (!try hasBehavioralAssertion(arena, snippet, c.block_refs.len > 1)) {
             summary.skipped_cases += 1;
             try cases.append(arena, skippedCase(c, "no_behavioral_assertion"));
             continue;
@@ -243,27 +243,39 @@ fn runMutant(
     return cr;
 }
 
-/// A doctest has a behavioral assertion when it declares a `test` and uses a
-/// `try`-based check or an `expect`-prefixed call (the canonical std.testing
-/// idioms); otherwise it cannot kill any mutant. Tokenized rather than
-/// substring-matched, so the words `test`/`expect` appearing in a comment or a
-/// string literal never count as an assertion (and vice versa).
-fn hasBehavioralAssertion(arena: std.mem.Allocator, snippet: []const u8) std.mem.Allocator.Error!bool {
+/// A doctest has a behavioral assertion when it declares a `test` and checks
+/// something a wrong result would trip (docs/DOCTEST_MUTATION_STRATEGY.md
+/// "Behavioral Assertions"): a `try`, an `expect`-prefixed call (the
+/// std.testing idioms), an `assert` call (`std.debug.assert`), `return error`,
+/// `@panic` or `unreachable`; or when the case carries an expectation block,
+/// whose output check kills a mutant on its own. Tokenized rather than
+/// substring-matched, so the words appearing in a comment or a string literal
+/// never count (and vice versa).
+fn hasBehavioralAssertion(arena: std.mem.Allocator, snippet: []const u8, has_expectation: bool) std.mem.Allocator.Error!bool {
     const buf = try arena.dupeSentinel(u8, snippet, 0);
     var tok = std.zig.Tokenizer.init(buf);
     var saw_test = false;
-    var saw_assertion = false;
+    var saw_assertion = has_expectation;
+    var prev: std.zig.Token.Tag = .eof;
     while (true) {
         const t = tok.next();
+        const text = buf[t.loc.start..t.loc.end];
         switch (t.tag) {
             .eof => break,
             .keyword_test => saw_test = true,
-            .keyword_try => saw_assertion = true,
+            .keyword_try, .keyword_unreachable => saw_assertion = true,
+            .keyword_error => if (prev == .keyword_return) {
+                saw_assertion = true;
+            },
+            .builtin => if (std.mem.eql(u8, text, "@panic")) {
+                saw_assertion = true;
+            },
             .identifier => {
-                if (std.mem.startsWith(u8, buf[t.loc.start..t.loc.end], "expect")) saw_assertion = true;
+                if (std.mem.startsWith(u8, text, "expect") or std.mem.eql(u8, text, "assert")) saw_assertion = true;
             },
             else => {},
         }
+        prev = t.tag;
     }
     return saw_test and saw_assertion;
 }
@@ -650,7 +662,7 @@ pub fn stableMutationCases(
             mutation_summary.skipped += 1;
             continue;
         }
-        if (!try hasBehavioralAssertion(arena, snippet)) {
+        if (!try hasBehavioralAssertion(arena, snippet, c.block_refs.len > 1)) {
             try cases.append(arena, try skippedMutationCase(arena, c, "no_behavioral_assertion"));
             mutation_summary.total += 1;
             mutation_summary.skipped += 1;

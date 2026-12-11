@@ -477,3 +477,89 @@ test "regression: --mutate does not generate a mutant AstGen rejects, as run doe
     };
     try expect(pair_seen);
 }
+
+test "regression: std.debug.assert, return error and an expectation block are behavioral assertions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each of these examples fails when the code it documents is wrong, but
+    // only `try` and `expect*` were counted, so they were skipped as
+    // `no_behavioral_assertion` and never mutated.
+    const examples = [_][]const u8{
+        \\```zig test
+        \\const std = @import("std");
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    std.debug.assert(inc(3) == 4);
+        \\}
+        \\```
+        \\
+        ,
+        \\```zig test
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    if (inc(3) != 4) return error.WrongResult;
+        \\}
+        \\```
+        \\
+        ,
+        \\```zig test
+        \\const std = @import("std");
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    std.debug.print("{d}\n", .{inc(3)});
+        \\}
+        \\```
+        \\
+        \\```text output contains
+        \\4
+        \\```
+        \\
+    };
+    for (examples, 0..) |src, n| {
+        var normal = Normal{ .zig_stderr = "4\nAll 1 tests passed.\n" };
+        var snippets = Snippets{};
+        const printing = struct {
+            fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+                _ = ctx;
+                _ = mutated;
+                return outcome(0, "", "4\nAll 1 tests passed.\n");
+            }
+        };
+        const out = try dc.runMutate(a, "docs/m.md", src, observation(), .{
+            .executor = .{ .ctx = &normal, .runFn = Normal.run },
+            .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+        }, .{ .ctx = &snippets, .runFn = printing.run });
+        for (try mutationCases(a, out.report.cases)) |m| {
+            if (m.mutation.runner_evidence.skip_reason) |reason| {
+                std.debug.print("example {d} skipped: {s}\n", .{ n, reason });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try expect(out.report.summary.mutation.total >= 1);
+    }
+
+    // A test that asserts nothing is still skipped.
+    const weak =
+        \\```zig test
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    _ = inc(3);
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, weak);
+    const m = (try mutationCases(a, out.report.cases))[0];
+    try expectEqualStrings("no_behavioral_assertion", m.mutation.runner_evidence.skip_reason.?);
+}

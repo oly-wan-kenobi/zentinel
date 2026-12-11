@@ -376,6 +376,11 @@ change between minor versions; breaking changes are called out here.
   Only valid cases were compared, so a label shared with an invalid producer
   (an unsupported tag, a `zig` block given an expectation) went unnoticed
   and the valid holder ran. It is now reported as a duplicate label too.
+- **`doctest --mutate` mutates examples that check with `std.debug.assert`
+  or `return error.X`.** Only `try` and `expect*` calls counted as
+  behavioral assertions, so such examples were skipped as
+  `no_behavioral_assertion`. An `assert` call, `return error`, `@panic`,
+  `unreachable`, and an expectation block on the case now count too.
 
 ### Added
 

@@ -578,7 +578,7 @@ Which cases are mutated:
 
 - only `zig test` cases, and only those whose ordinary entry is `passed` (expectation blocks included)
 - a `zig test` case that did not pass yields one `skipped` mutation entry with `skip_reason = "normal_doctest_did_not_pass"`; no mutant is executed for it
-- a case with no behavioral assertion yields one `skipped` entry with `skip_reason = "no_behavioral_assertion"`
+- a case with no behavioral assertion yields one `skipped` entry with `skip_reason = "no_behavioral_assertion"`. A snippet has one when it declares a `test` and uses `try`, an `expect`-prefixed call, an `assert` call (`std.debug.assert`), `return error.X`, `@panic` or `unreachable`, or when the case has an expectation block (`docs/DOCTEST_MUTATION_STRATEGY.md`, "Behavioral Assertions")
 
 Each mutated snippet runs as `zig test src/doctest.zig` in its own generated workspace (`cwd` `<workspace>`), which is removed when the command returns. Snippet mutants are generated as `run` generates them, including its AstGen filter: a candidate that would leave a name unused is not generated (`docs/MUTATOR_SPEC.md`, "Uncompilable candidates"). The same candidates are what a `zig before`/`zig after` pair is validated against, so a pair documenting such a mutation is `failed`.
 
