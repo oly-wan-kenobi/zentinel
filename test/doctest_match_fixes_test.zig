@@ -218,3 +218,25 @@ test "normalizer masks a panic's thread id, the test runner's seed and frame add
     const once = try norm(a, "thread 7 panic: x\nf.zig:1:1: 0xabc in f (f.zig)\n--seed=0x1");
     try expectEqualStrings(once, try norm(a, once));
 }
+
+test "regression: the normalizer rewrites only durations the spec lists and never a year, version or time of day" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Not durations: a decade, a whole-second count, a version ending in s,
+    // a number glued to a word, and an ISO date-time (the spec lists no
+    // timestamp rule, so a time a program prints is part of its output).
+    for ([_][]const u8{
+        "the 1990s were loud",
+        "wait 5s",
+        "zig 0.17.1s",
+        "version 1.2.3ms",
+        "v2ms x12ms 3ms_total 12.ms",
+        "at 2026-12-11T07:45:00Z and 2026-12-11T07:45:00.5+01:00",
+    }) |text| try expectEqualStrings(text, try norm(a, text));
+    // Durations: an integer or decimal count of ns, us or ms, and a decimal
+    // count of seconds, standing as their own word.
+    try expectEqualStrings("test 1 pass <duration> MaxRSS:1M", try norm(a, "test 1 pass 12ms MaxRSS:1M"));
+    try expectEqualStrings("<duration>, <duration>, <duration>, <duration>.", try norm(a, "500ns, 3us, 1.25ms, 0.5s."));
+    try expectEqualStrings("(<duration>)", try norm(a, "(1.5s)"));
+}

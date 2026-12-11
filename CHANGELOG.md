@@ -381,6 +381,13 @@ change between minor versions; breaking changes are called out here.
   behavioral assertions, so such examples were skipped as
   `no_behavioral_assertion`. An `assert` call, `return error`, `@panic`,
   `unreachable`, and an expectation block on the case now count too.
+- **The doctest normalizer rewrote values the spec does not list.** It
+  replaced any number followed by `s` with `<duration>`, so `1990s` and the
+  tail of `0.17.1s` changed, and it replaced ISO timestamps with
+  `<timestamp>`, a rule DOCTEST_BLOCK_FORMATS.md never listed. It now
+  rewrites exactly the listed duration forms (an integer or decimal count of
+  `ns`, `us` or `ms`, or a decimal count of seconds, as a whole word) and
+  leaves timestamps, whole seconds and versions alone.
 
 ### Added
 

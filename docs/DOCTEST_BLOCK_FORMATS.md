@@ -409,10 +409,12 @@ All doctest matching applies:
 - forward slash `/` is the canonical path separator in normalized output; backslash path separators are NOT converted (content such as regex escapes may legitimately contain backslashes, and the temp-directory matchers are Unix-only)
 - project root replaced with `<project>`
 - temporary directories replaced with `<tmp>`: an absolute path that starts with `/tmp/`, `/var/folders/` or `/private/var/folders/`. A relative or project path that merely contains a `tmp` component (`src/tmp/a.zig`, `<project>/tmp/a.zig`) is left alone.
-- duration values replaced with `<duration>`
+- duration values replaced with `<duration>`: an integer or decimal count of `ns`, `us` or `ms` (`12ms`, `1.25ms`), or a decimal count of seconds (`1.5s`), standing as its own word (not after a letter, digit, `_` or `.`, and not followed by a letter, digit or `_`). A whole number followed by `s` (`5s`, `1990s`) is kept, because it is as likely a count or a decade as a time, and so is a version such as `0.17.1s`; match a whole-second timing with a `regex` expectation.
 - run IDs replaced with `<run-id>`: a whole `doctest_run_...` id, and a mutation run id of the form `run_<hex>_<16 hex>`
 - a panic header's thread id replaced with `<tid>`: `thread 9249 panic:` becomes `thread <tid> panic:`
 - the Zig test runner's random seed replaced with `<seed>`: `--seed=0x5e469035` becomes `--seed=<seed>`
 - a stack-trace frame address replaced with `0x<addr>`: `: 0x124eee7 in idx` becomes `: 0x<addr> in idx`. Other hex values are kept.
 - generated doctest workspace paths replaced with `.zig-cache/zentinel/doctest/<workspace>`
 - ANSI color escape sequences are always stripped
+
+Nothing else is rewritten. A date, an ISO timestamp, or any other number a program prints is part of its output; match a value that changes between runs with a `regex` or `contains` expectation.
