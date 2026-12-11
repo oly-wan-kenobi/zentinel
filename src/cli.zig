@@ -1214,7 +1214,8 @@ fn resolveScopeFiles(
 /// diagnostic and return null (the caller exits 2) when a directory that may
 /// hold eligible files cannot be read. Directories the config excludes, or that
 /// no include pattern reaches, are never opened, so an unreadable tree outside
-/// the source set does not fail the command.
+/// the source set does not fail the command. Each symlink and non-UTF-8 path
+/// discovery leaves out is named in a note.
 fn discoverSources(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1223,14 +1224,23 @@ fn discoverSources(
     stderr: *std.Io.Writer,
 ) !?[][]const u8 {
     var failure: zentinel.project_model.WalkFailure = .{};
-    return zentinel.project_model.discoverDetailed(gpa, io, root_dir, cfg.include, cfg.exclude, &failure) catch |err| switch (err) {
+    const found = zentinel.project_model.discoverReporting(gpa, io, root_dir, cfg.include, cfg.exclude, &failure) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WalkFailed => {
-            const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else failure.path;
+            const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else try zentinel.project_model.displayPath(gpa, failure.path);
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read directory {s}: {s}\n", .{ where, @errorName(failure.cause) });
             return null;
         },
     };
+    for (found.skipped) |skip| {
+        const shown = try zentinel.project_model.displayPath(gpa, skip.path);
+        switch (skip.reason) {
+            .symlink => try stderr.print("note: skipped symlink {s}: source discovery does not follow symbolic links\n", .{shown}),
+            .not_utf8 => try stderr.print("note: skipped {s}: the path is not valid UTF-8\n", .{shown}),
+        }
+    }
+    if (found.skipped.len > 0) try stderr.flush();
+    return found.files;
 }
 
 /// `zentinel run`: load config, validate Zig, discover eligible source files

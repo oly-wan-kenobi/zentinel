@@ -121,6 +121,14 @@ change between minor versions; breaking changes are called out here.
   and `arithmetic_mul_div` left `equivalent_risks` empty although
   docs/MUTATOR_SPEC.md lists them (`a + 0`, `a * 1`, ...); both backends now
   fill them.
+- **Discovery names what it skips.** A symlinked `.zig` file or directory was
+  skipped without a word; each one that would otherwise be eligible is now
+  named in a stderr note (links are still not followed). A file or directory
+  whose path is not valid UTF-8 broke every report naming it; it is now
+  skipped with a note showing the path escaped. A directory entry whose type
+  the file system does not report (XFS without `ftype`, some FUSE mounts) was
+  dropped, so such a mount had no sources at all; it is now classified with
+  `lstat`.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended

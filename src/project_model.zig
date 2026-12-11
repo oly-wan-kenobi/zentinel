@@ -205,6 +205,61 @@ pub const WalkFailure = struct {
 
 pub const DiscoverError = error{WalkFailed} || std.mem.Allocator.Error;
 
+/// A path that discovery leaves out on purpose and that the CLI names in a
+/// note, so code is never left unmutated without a word.
+pub const Skipped = struct {
+    /// Project-relative, forward-slashed, raw bytes (see `displayPath`).
+    path: []const u8,
+    reason: Reason,
+
+    pub const Reason = enum {
+        /// A symbolic link to a `.zig` file or to a directory that may hold
+        /// eligible sources. Discovery does not follow links.
+        symlink,
+        /// A file or directory whose path is not valid UTF-8. Mutant ids,
+        /// reports and cache keys carry paths as UTF-8 text.
+        not_utf8,
+    };
+
+    fn lessThan(_: void, a: Skipped, b: Skipped) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+};
+
+/// Result of `discoverReporting`.
+pub const Discovery = struct {
+    /// Eligible source files, sorted.
+    files: [][]const u8,
+    /// Paths left out on purpose, sorted by path.
+    skipped: []Skipped,
+};
+
+/// `path` as printable text: unchanged when it is valid UTF-8, otherwise every
+/// byte outside printable ASCII written as `\xNN`.
+pub fn displayPath(arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(path)) return path;
+    return std.fmt.allocPrint(arena, "{f}", .{std.ascii.hexEscape(path, .lower)});
+}
+
+/// The kind of a walked entry. Some file systems (XFS without `ftype`, some
+/// FUSE mounts) report every directory entry as `.unknown`; such an entry is
+/// classified with `lstat`, so a source file or directory is not dropped. Null
+/// when the entry disappeared between listing and `lstat`.
+pub fn entryKind(io: std.Io, entry: std.Io.Dir.Walker.Entry) std.Io.Dir.StatFileError!?std.Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    const stat = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |e| return e,
+    };
+    return stat.kind;
+}
+
+/// Whether the symbolic link `entry` points at a directory.
+fn linksToDirectory(io: std.Io, entry: std.Io.Dir.Walker.Entry) bool {
+    const stat = entry.dir.statFile(io, entry.basename, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
 /// Discover eligible `.zig` source files under `dir`, returned as forward-slashed
 /// project-relative paths sorted lexicographically (deterministic).
 ///
@@ -217,15 +272,22 @@ pub const DiscoverError = error{WalkFailed} || std.mem.Allocator.Error;
 /// must not fail the walk. A directory that MAY hold eligible files and cannot
 /// be read is an error (`error.WalkFailed`, details in `failure`), never a
 /// silent skip: skipping it would leave code unmutated without saying so.
-pub fn discoverDetailed(
+///
+/// For the same reason, the two kinds of path discovery leaves out on purpose
+/// are returned in `skipped` when they would otherwise be eligible: symbolic
+/// links (to a `.zig` file, or to a directory that may hold eligible files),
+/// which are never followed, and paths that are not valid UTF-8. An entry
+/// whose type the file system does not report is classified with `lstat`.
+pub fn discoverReporting(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     include: []const []const u8,
     exclude: []const []const u8,
     failure: *WalkFailure,
-) DiscoverError![][]const u8 {
+) DiscoverError!Discovery {
     var list: std.ArrayList([]const u8) = .empty;
+    var skipped: std.ArrayList(Skipped) = .empty;
     var walker = dir.walkSelectively(arena) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         failure.* = .{ .path = ".", .cause = err };
@@ -238,26 +300,61 @@ pub fn discoverDetailed(
             failure.* = .{ .path = "", .cause = err };
             return error.WalkFailed;
         };
-        const entry = maybe_entry orelse break;
-        if (entry.kind == .directory) {
-            if (isExcludedDescentDir(entry.basename)) continue;
-            const dir_path = try normalizeSlashes(arena, entry.path);
-            if (!mayHoldEligible(dir_path, include, exclude)) continue;
-            walker.enter(io, entry) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                failure.* = .{ .path = dir_path, .cause = err };
-                return error.WalkFailed;
-            };
-            continue;
+        var entry = maybe_entry orelse break;
+        entry.kind = (entryKind(io, entry) catch |err| {
+            failure.* = .{ .path = try normalizeSlashes(arena, entry.path), .cause = err };
+            return error.WalkFailed;
+        }) orelse continue;
+        switch (entry.kind) {
+            .directory => {
+                if (isExcludedDescentDir(entry.basename)) continue;
+                const dir_path = try normalizeSlashes(arena, entry.path);
+                if (!mayHoldEligible(dir_path, include, exclude)) continue;
+                if (!std.unicode.utf8ValidateSlice(dir_path)) {
+                    try skipped.append(arena, .{ .path = dir_path, .reason = .not_utf8 });
+                    continue;
+                }
+                walker.enter(io, entry) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    failure.* = .{ .path = dir_path, .cause = err };
+                    return error.WalkFailed;
+                };
+            },
+            .sym_link => {
+                const path = try normalizeSlashes(arena, entry.path);
+                const names_source = std.mem.endsWith(u8, path, ".zig") and isEligible(path, include, exclude);
+                const names_tree = !names_source and !isExcludedDescentDir(entry.basename) and
+                    mayHoldEligible(path, include, exclude) and linksToDirectory(io, entry);
+                if (names_source or names_tree) try skipped.append(arena, .{ .path = path, .reason = .symlink });
+            },
+            .file => {
+                if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+                const path = try normalizeSlashes(arena, entry.path);
+                if (!isEligible(path, include, exclude)) continue;
+                if (!std.unicode.utf8ValidateSlice(path)) {
+                    try skipped.append(arena, .{ .path = path, .reason = .not_utf8 });
+                    continue;
+                }
+                try list.append(arena, path);
+            },
+            else => {},
         }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        const path = try normalizeSlashes(arena, entry.path);
-        if (!isEligible(path, include, exclude)) continue;
-        try list.append(arena, path);
     }
     std.mem.sort([]const u8, list.items, {}, lessThanPath);
-    return list.toOwnedSlice(arena);
+    std.mem.sort(Skipped, skipped.items, {}, Skipped.lessThan);
+    return .{ .files = try list.toOwnedSlice(arena), .skipped = try skipped.toOwnedSlice(arena) };
+}
+
+/// `discoverReporting` for callers that do not report skipped paths.
+pub fn discoverDetailed(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    include: []const []const u8,
+    exclude: []const []const u8,
+    failure: *WalkFailure,
+) DiscoverError![][]const u8 {
+    return (try discoverReporting(arena, io, dir, include, exclude, failure)).files;
 }
 
 /// `discoverDetailed` for callers that only need the underlying error.
