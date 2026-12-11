@@ -60,7 +60,7 @@ An option that takes a value never takes an argument that looks like an option (
 | Option | Applies to | Notes |
 | --- | --- | --- |
 | `--no-color` | every command | zentinel output carries no ANSI color, so the flag changes nothing; it is accepted before the command and after it (`init`, `version`, `check`, `run`, `list-mutants`, `doctest`) so scripts can pass it uniformly. |
-| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path, a leading `\`, a drive prefix such as `C:` — drive-relative `C:ci.toml` included — and a symlink leading outside are refused; `docs/CONFIG_SPEC.md`, Validation Rules). |
+| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path, a leading `\`, a drive prefix such as `C:` — drive-relative `C:ci.toml` included — and a symlink leading outside are refused; `docs/CONFIG_SPEC.md`, Validation Rules). A symlink that resolves inside the selected root is followed, for `--config` and for the default `zentinel.toml` alike; when the default `zentinel.toml` is a symlink leading outside, the error is `ZNTL_CONFIG_IO_FAILED` naming that file, not `--config`. |
 | `--root <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | The selected root: the directory the config path and `project.root` are resolved against. Default: the current directory. Any spelling that names an existing directory is accepted (relative, absolute, with `..`, or a symlink). |
 
 Placement and repetition:
@@ -200,7 +200,7 @@ A candidate name is usable when it is non-empty and holds no `"` and no control 
 
 - the name and the command are written as TOML basic strings with `\` and `"` escaped, so a name such as `my\proj` or a command such as `zig test 'src/a\ b.zig'` reads back as exactly the given value;
 - the rendered file is validated with the config loader and the command grammar before it is written; a rendering that does not validate is an internal error (exit code `4`, `ZNTL_INTERNAL_INVARIANT`) and nothing is written;
-- `created zentinel.toml` is printed only after the file was written. A write that fails (`zentinel.toml` is a directory, the project root is not writable) exits `2` with `ZNTL_CONFIG_IO_FAILED`, and a `zentinel.toml` that is a symlink leaving the project root is refused, in both cases without the success line.
+- `created zentinel.toml` is printed only after the file was written. A write that fails (`zentinel.toml` is a directory, the project root is not writable) exits `2` with `ZNTL_CONFIG_IO_FAILED`, and a `zentinel.toml` that is a symlink is refused (`init` never writes through a symlink, even one that stays inside the project root, although the other commands read a config through one), in both cases without the success line.
 
 `init` must not enable AI or experimental backends by default.
 

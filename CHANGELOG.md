@@ -98,6 +98,14 @@ change between minor versions; breaking changes are called out here.
   `exclude = ["src/gen\\x.zig"]` did not exclude the file `src/gen\x.zig` and
   the same pattern in `include` selected nothing. A backslash is now a
   separator only on Windows, as `docs/CONFIG_SPEC.md` says.
+- **A config or `project.root` reached through an in-root symlink is read.**
+  A `zentinel.toml` linking to `ci/zentinel.toml`, a `--config` through a
+  symlinked directory and a `project.root` naming an in-root link were all
+  refused, the first with `--config must stay within the project root` although
+  `--config` was not given. Only a link that resolves outside the selected root
+  (or cannot be resolved) is refused now; for the default `zentinel.toml` the
+  error is `ZNTL_CONFIG_IO_FAILED` naming that file. `init` still never writes
+  through a symlink, and now says so.
 - **`zentinel.toml` must be UTF-8.** A Latin-1 byte in a string was copied
   into the value (a project name or a test command argument) and one in a
   comment was skipped; any invalid UTF-8 sequence is now a

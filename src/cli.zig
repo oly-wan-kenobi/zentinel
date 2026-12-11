@@ -228,8 +228,9 @@ fn writeInitConfig(
     outcome: zentinel.Outcome,
     stderr: *std.Io.Writer,
 ) !?u8 {
+    // Reads follow an in-root symlink; this write never follows any symlink.
     if (zentinel.config.pathEscapesRoot(io, dir, config_path)) {
-        try stderr.writeAll("error: zentinel.toml must stay within the project root\n");
+        try stderr.writeAll("error: zentinel.toml is a symlink; init does not write through a symlink\n");
         return 2;
     }
     const name = inferProjectName(gpa, io, dir, outcome.init_name);
@@ -303,8 +304,15 @@ fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globa
     };
     var root_dir = (try openSelectedRoot(io, dir, globals.root, stderr)) orelse return null;
     defer root_dir.close(io);
-    if (zentinel.config.pathEscapesRoot(io, root_dir, globals.config_path)) {
-        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root\n");
+    // A config reached through a symlink inside the root is read (a
+    // `zentinel.toml` that links to `ci/zentinel.toml`); one that leads out of
+    // the root is refused, under the name that reached it.
+    if (zentinel.config.readPathEscapesRoot(io, root_dir, globals.config_path)) {
+        if (globals.config_explicit) {
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root: a symlink in {s} leads outside it\n", .{globals.config_path});
+        } else {
+            try printConfigUnreadable(stderr, resolved, "it is a symlink that leads outside the project root");
+        }
         return null;
     }
     return resolved;
@@ -485,7 +493,7 @@ fn discoverZigInProject(
 ) zentinel.zig_version.Discovery {
     var selected = dir.openDir(io, selected_root, .{}) catch return discoverZig(gpa, io, dir, parent_env);
     defer selected.close(io);
-    if (std.mem.eql(u8, project_root, ".") or zentinel.config.pathEscapesRoot(io, selected, project_root)) {
+    if (std.mem.eql(u8, project_root, ".") or zentinel.config.readPathEscapesRoot(io, selected, project_root)) {
         return discoverZig(gpa, io, selected, parent_env);
     }
     var nested = selected.openDir(io, project_root, .{}) catch return discoverZig(gpa, io, selected, parent_env);
@@ -961,7 +969,8 @@ fn openEffectiveProjectRoot(
     var selected = (try openSelectedRoot(io, dir, selected_root, stderr)) orelse return null;
     errdefer selected.close(io);
     if (std.mem.eql(u8, project_root, ".")) return .{ .selected = selected };
-    if (zentinel.config.pathEscapesRoot(io, selected, project_root)) {
+    // Like the config file, `project.root` may be an in-root symlink.
+    if (zentinel.config.readPathEscapesRoot(io, selected, project_root)) {
         try stderr.writeAll("error[ZNTL_CONFIG_INVALID_VALUE]: project.root must stay within the selected root\n");
         selected.close(io);
         return null;

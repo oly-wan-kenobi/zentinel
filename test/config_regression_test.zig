@@ -2,6 +2,7 @@
 //! strict TOML subset, and config validation and diagnostics. Each test pins
 //! one behaviour that was wrong before its fix.
 const std = @import("std");
+const builtin = @import("builtin");
 const zentinel = @import("zentinel");
 
 const config = zentinel.config;
@@ -451,4 +452,42 @@ test "regression: duplicate detection is not quadratic: 30,000 keys and 30,000 t
     try std.testing.expectError(error.ParseError, toml.parse(a, "[a]\n[b]\n[ a ]\n", &dup));
     try expectEqual(@as(usize, 3), dup.line);
     try expectEqualStrings("duplicate section", dup.message);
+}
+
+test "regression: a read path may pass an in-root symlink, never one that leaves the root" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privileges there
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/ci");
+    try tmp.dir.createDirPath(io, "proj/pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/ci/zentinel.toml", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "out.toml", .data = "" });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.symLink(io, "ci/zentinel.toml", "zentinel.toml", .{});
+    try proj.symLink(io, "ci", "cilink", .{ .is_directory = true });
+    try proj.symLink(io, "pkg", "pkglink", .{ .is_directory = true });
+    try proj.symLink(io, "../out.toml", "escape.toml", .{});
+    try proj.symLink(io, "..", "up", .{ .is_directory = true });
+    try proj.symLink(io, "nothere", "dangling", .{});
+    // A link whose name shares the root's prefix but lies beside it.
+    try tmp.dir.createDirPath(io, "projx");
+    try proj.symLink(io, "../projx", "beside", .{ .is_directory = true });
+
+    for ([_][]const u8{ "zentinel.toml", "cilink/zentinel.toml", "pkglink", "ci/zentinel.toml", "ci/missing.toml", "cilink/missing.toml" }) |inside| {
+        if (config.readPathEscapesRoot(io, proj, inside)) {
+            std.debug.print("refused in-root path {s}\n", .{inside});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "escape.toml", "up", "up/out.toml", "dangling", "beside", "../out.toml", "/etc/hosts" }) |outside| {
+        if (!config.readPathEscapesRoot(io, proj, outside)) {
+            std.debug.print("accepted escaping path {s}\n", .{outside});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Writes stay strict: any symlinked component is refused.
+    try expect(config.pathEscapesRoot(io, proj, "zentinel.toml"));
+    try expect(config.pathEscapesRoot(io, proj, "pkglink"));
 }

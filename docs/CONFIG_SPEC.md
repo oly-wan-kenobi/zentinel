@@ -175,7 +175,7 @@ ZNTL_CONFIG_UNKNOWN_KEY
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). |
-| `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty. |
+| `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty, and must stay inside the selected root: a symlink that resolves inside it is followed, one that leads outside is refused with `ZNTL_CONFIG_INVALID_VALUE`. |
 | `include` | list(string) | `["src/**/*.zig"]` | Source files eligible for mutation. |
 | `exclude` | list(string) | `[".zig-cache/**", "zig-out/**", "test/**"]` | Paths excluded from mutation. |
 | `workspace_siblings` | list(string) | `[]` | Entries of the exact form `../<name>`: one directory or file beside the project root that the package's build reads through `..` (a `build.zig.zon` path dependency, a `b.path("../x")`). Each per-mutant workspace is a copy of the project root alone, so without this such a build fails in every workspace. zentinel links each entry beside the run's workspaces (a relative symlink, never a copy) so `../<name>` resolves from inside every copy; `zentinel check` and `zentinel run` refuse with `ZNTL_CONFIG_INVALID_VALUE` when an entry is not present beside the project root, and a link that cannot be made classifies the mutant `invalid`, never `killed`. Any other shape (`core`, `../../x`, `../x/y`, `..`, an absolute path) is rejected. |
@@ -402,6 +402,6 @@ error[<CODE>]: <config path>[:<line>]: <message>[ [<section>.<key>]]
 
 for example `error[ZNTL_CONFIG_UNKNOWN_KEY]: ci/zentinel.toml:3: unknown config section or key [project.bogus]`. The line is the line of the offending key, table header or token.
 
-Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened, `report.output_dir` must not leave the project root through a symlink, and every `project.workspace_siblings` entry must exist.
+Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened and must not leave the selected root through a symlink, `report.output_dir` must not leave the project root through a symlink, and every `project.workspace_siblings` entry must exist.
 
 AI command-line overrides are validated after config normalization. Passing `--ai-provider remote` while the normalized config has `remote_allowed = false` fails with `ZNTL_AI_PROVIDER_NOT_ALLOWED`; a persisted config that directly selects `provider = "remote"` with `remote_allowed = false` fails config validation with `ZNTL_CONFIG_INVALID_VALUE`.

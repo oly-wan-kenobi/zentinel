@@ -38,7 +38,7 @@ INTERNAL
 | `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | _(reserved — not yet emitted)_ Command is recognized from the roadmap but not implemented in the current phase. Every command zentinel recognizes is implemented, so no command returns it. |
 | `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value (including one followed by another option, as in `run --config --quiet`), or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`), and a leading `--config`/`--root` with no command after it. |
 | `ZNTL_CONFIG_NOT_FOUND` | Config | Config path does not exist. |
-| `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, or it is larger than the 1 MiB config limit), or `init` could not write `zentinel.toml`. |
+| `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, it is larger than the 1 MiB config limit, or the default `zentinel.toml` is a symlink that leads outside the project root), or `init` could not write `zentinel.toml`. |
 | `ZNTL_CONFIG_PARSE_ERROR` | Config | Config syntax is invalid. |
 | `ZNTL_CONFIG_UNKNOWN_KEY` | Config | Config contains an unsupported section or key. |
 | `ZNTL_CONFIG_INVALID_VALUE` | Config | Config value has wrong type or unsupported enum value. |

@@ -1171,3 +1171,81 @@ test "regression: option errors name the option, and an option is never taken as
     try expectEqualStrings("", init.stdout);
     try expect(!exists(empty.dir, "zentinel.toml"));
 }
+
+// --- Read paths through in-root symlinks -------------------------------------------
+
+test "regression: a config or project.root reached through an in-root symlink is read" {
+    if (!is_posix) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    try tmp.dir.createDirPath(io, "ci");
+    try tmp.dir.rename("zentinel.toml", tmp.dir, "ci/zentinel.toml", io);
+    try tmp.dir.symLink(io, "ci/zentinel.toml", "zentinel.toml", .{});
+    try tmp.dir.symLink(io, "ci", "cilink", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, "pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/calc.zig", .data = calc_src });
+    try tmp.dir.symLink(io, "pkg", "pkglink", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/pkg.toml", .data = "[project]\nroot = \"pkglink\"\n\n[test]\ncommands = [\"true\"]\n" });
+
+    // The default zentinel.toml is a link to ci/zentinel.toml.
+    try expectOk(try zentinel(a, tmp.dir, &.{"check"}));
+    try expectOk(try zentinel(a, tmp.dir, &.{ "list-mutants", "--format", "json" }));
+    // --config through a symlinked directory inside the root.
+    try expectOk(try zentinel(a, tmp.dir, &.{ "--config", "cilink/zentinel.toml", "check" }));
+    // project.root names an in-root link to pkg/.
+    try expectOk(try zentinel(a, tmp.dir, &.{ "--config", "ci/pkg.toml", "check" }));
+    const listed = try zentinel(a, tmp.dir, &.{ "--config", "ci/pkg.toml", "list-mutants", "--format", "json" });
+    try expectOk(listed);
+    try expectEqualStrings("src/calc.zig", (try mutantFiles(a, listed.stdout))[0]);
+
+    // Writing is stricter than reading: init never writes through the link.
+    const init = try zentinel(a, tmp.dir, &.{ "init", "--force" });
+    try expectEqual(@as(u8, 2), init.code);
+    try expectContains(init.stderr, "init does not write through a symlink");
+    try expectEqualStrings(true_config, try tmp.dir.readFileAlloc(io, "ci/zentinel.toml", a, read_limit));
+}
+
+test "regression: a symlink that leads out of the root is refused under the name that reached it" {
+    if (!is_posix) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, "proj", a, "[project]\nroot = \"up\"\n\n[test]\ncommands = [\"true\"]\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.toml", .data = true_config });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.symLink(io, "../outside.toml", "escape.toml", .{});
+    try proj.symLink(io, "..", "up", .{ .is_directory = true });
+
+    // --config was given: the option is named.
+    const explicit = try zentinel(a, proj, &.{ "--config", "escape.toml", "check" });
+    try expectCoded(explicit, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(explicit.stderr, "--config");
+    try expectContains(explicit.stderr, "escape.toml");
+
+    // The default zentinel.toml is the link: --config is not mentioned.
+    try proj.deleteFile(io, "zentinel.toml");
+    try proj.symLink(io, "../outside.toml", "zentinel.toml", .{});
+    const default = try zentinel(a, proj, &.{"check"});
+    try expectCoded(default, 2, "ZNTL_CONFIG_IO_FAILED");
+    try expectContains(default.stderr, "zentinel.toml");
+    try expectContains(default.stderr, "symlink");
+    try expectAbsent(default.stderr, "--config");
+
+    // project.root through a link to the parent directory.
+    try proj.deleteFile(io, "zentinel.toml");
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data = "[project]\nroot = \"up\"\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{ &.{"check"}, &.{"list-mutants"} }) |argv| {
+        const rooted = try zentinel(a, proj, argv);
+        try expectCoded(rooted, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(rooted.stderr, "project.root must stay within the selected root");
+    }
+}

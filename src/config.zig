@@ -398,6 +398,50 @@ pub fn pathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool 
     return isOutsideRoot(path) or outputPathHasSymlink(io, root_dir, path);
 }
 
+/// Read-side containment for the config file and `project.root`. The path must
+/// be inside the root lexically (`isOutsideRoot`), and each symlinked component
+/// must resolve inside the root's real path: an in-root link such as
+/// `zentinel.toml -> ci/zentinel.toml` or `pkg -> packages/core` is followed,
+/// while one that leads outside the root, or that cannot be resolved (dangling,
+/// a loop), is refused. Writes keep the stricter `pathEscapesRoot`, which
+/// refuses every symlinked component (docs/SANDBOX_SECURITY.md).
+pub fn readPathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool {
+    if (isOutsideRoot(path)) return true;
+    if (!outputPathHasSymlink(io, root_dir, path)) return false;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // "." relative to the handle: the process-cwd handle has no path of its own.
+    const root_len = root_dir.realPathFile(io, ".", &root_buf) catch return true;
+    const root_real = root_buf[0..root_len];
+    var start: usize = 0;
+    while (start < path.len) {
+        // The same components `outputPathHasSymlink` checks.
+        const slash = std.mem.findAnyPos(u8, path, start, "/\\") orelse path.len;
+        if (slash > start) {
+            const prefix = path[0..slash];
+            const is_link = if (root_dir.statFile(io, prefix, .{ .follow_symlinks = false })) |st| st.kind == .sym_link else |_| false;
+            if (is_link) {
+                var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const target_len = root_dir.realPathFile(io, prefix, &target_buf) catch return true;
+                if (!isWithinRealPath(root_real, target_buf[0..target_len])) return true;
+            }
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
+/// Whether resolved path `target` is `root` or lies below it.
+fn isWithinRealPath(root: []const u8, target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, root)) return false;
+    if (target.len == root.len) return true;
+    if (root.len > 0 and isSeparator(root[root.len - 1])) return true;
+    return isSeparator(target[root.len]);
+}
+
+fn isSeparator(c: u8) bool {
+    return c == '/' or c == std.Io.Dir.path.sep;
+}
+
 /// Whether `\` separates path components on the platform zentinel runs on.
 const native_backslash_separator = std.Io.Dir.path.sep == '\\';
 
