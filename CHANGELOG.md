@@ -361,6 +361,12 @@ change between minor versions; breaking changes are called out here.
   runs in a fresh unmutated workspace copied from the run's snapshot; a
   preflight whose workspace cannot be created is recorded skipped and the
   selection falls back to the configured commands.
+- **A project with more than 4096 mutants is no longer partly cold forever.**
+  The result store deleted its oldest entries by modification time beyond
+  4096, but serving an entry did not update it, so every run evicted entries
+  it had just served (4500 mutants: 404 misses on every unchanged run). A hit
+  now marks its entry used, and pruning keeps every entry the run read or
+  wrote. The bound is documented.
 - **A result-cache entry is checked before it is served.** Only the schema
   tag, the mode and a cacheable status were checked, so a parseable but wrong
   entry was served run after run: a `survived` entry edited to `killed` showed

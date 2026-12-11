@@ -22,9 +22,11 @@ const run_command = @import("run_command.zig");
 /// (>~60 commands), making the cache look permanently cold for big runs.
 const max_entry_bytes: usize = 16 << 20;
 
-/// Maximum number of entries retained before `prune` deletes the oldest. Each
-/// entry is a small JSON verdict, so a few thousand bounds the namespace to a few
-/// MB while comfortably covering a large project's mutant set across recent runs.
+/// Number of entries `prune` keeps besides those the current run read or wrote:
+/// it deletes the least recently used of the others beyond this count. Each
+/// entry is a small JSON verdict, so a few thousand bounds the namespace to a
+/// few MB, and a project with more mutants than this keeps all of its own
+/// (docs/PERFORMANCE_STRATEGY.md).
 pub const max_entries: usize = 4096;
 
 pub const DiskResultStore = struct {
@@ -40,6 +42,9 @@ pub const DiskResultStore = struct {
     /// its end (`project.workspace_siblings`, which workspaces read live).
     defer_writes: bool = false,
     pending: std.ArrayList(Pending) = .empty,
+    /// Every key this run read an entry for or stored one under: `prune`
+    /// never deletes these, whatever the entry count.
+    used: std.StringHashMapUnmanaged(void) = .empty,
 
     const Pending = struct { key: []const u8, bytes: []const u8 };
 
@@ -63,7 +68,24 @@ pub const DiskResultStore = struct {
         const st = self.root_dir.statFile(self.io, path, .{}) catch return null;
         if (st.size == 0 or st.size > max_entry_bytes) return null;
         const limit = std.Io.Limit.limited(@intCast(st.size + 1));
-        return self.root_dir.readFileAlloc(self.io, path, self.gpa, limit) catch null;
+        const bytes = self.root_dir.readFileAlloc(self.io, path, self.gpa, limit) catch return null;
+        // A read is a use: `prune` evicts by modification time, so an entry
+        // served on every run must look recent, or it is evicted while unused
+        // ones stay. Best effort.
+        self.root_dir.setTimestamps(self.io, path, .{ .modify_timestamp = .now }) catch {};
+        self.markUsed(key);
+        return bytes;
+    }
+
+    fn markUsed(self: *DiskResultStore, key: []const u8) void {
+        if (self.used.contains(key)) return;
+        const owned = self.gpa.dupe(u8, key) catch return;
+        self.used.put(self.gpa, owned, {}) catch {};
+    }
+
+    /// `prune` this store's directory, keeping every entry this run used.
+    pub fn prune(self: *DiskResultStore, scratch: std.mem.Allocator, max: usize) void {
+        pruneKeeping(self.io, self.root_dir, self.dir_path, scratch, max, &self.used);
     }
 
     pub fn put(self: *DiskResultStore, key: []const u8, bytes: []const u8) void {
@@ -101,6 +123,7 @@ pub const DiskResultStore = struct {
     }
 
     fn write(self: *DiskResultStore, key: []const u8, bytes: []const u8) void {
+        self.markUsed(key);
         // Create the results dir lazily on first write so an all-hit run (or one
         // that produces no cacheable verdict) touches no filesystem state.
         if (!self.made_dir) {
@@ -142,10 +165,18 @@ pub const DiskResultStore = struct {
 
 /// Best-effort LRU bound on the disk store: when entries exceed `max`, delete the
 /// oldest (by mtime) back down to `max`. Run once per invocation, AFTER the run
-/// has persisted this run's entries, so a hot entry written this run is retained.
-/// Fully catch-ignored: a prune failure must never affect the run. `gpa` is a
-/// scratch allocator for the listing (caller owns its lifetime / reset).
+/// has persisted this run's entries. Fully catch-ignored: a prune failure must
+/// never affect the run. `gpa` is a scratch allocator for the listing (caller
+/// owns its lifetime / reset).
 pub fn prune(io: std.Io, root_dir: std.Io.Dir, dir_path: []const u8, gpa: std.mem.Allocator, max: usize) void {
+    pruneKeeping(io, root_dir, dir_path, gpa, max, null);
+}
+
+/// `prune`, never deleting the entry of a key in `keep` (the keys the current
+/// run read or wrote) and not counting those toward `max`. Without this a
+/// project with more than `max` mutants evicted, on every run, entries that
+/// run had just served, and stayed partly cold forever.
+pub fn pruneKeeping(io: std.Io, root_dir: std.Io.Dir, dir_path: []const u8, gpa: std.mem.Allocator, max: usize, keep: ?*const std.StringHashMapUnmanaged(void)) void {
     var d = root_dir.openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer d.close(io);
     const Entry = struct { name: []const u8, mtime: i96 };
@@ -153,6 +184,9 @@ pub fn prune(io: std.Io, root_dir: std.Io.Dir, dir_path: []const u8, gpa: std.me
     var it = d.iterate();
     while (it.next(io) catch null) |e| {
         if (e.kind != .file) continue;
+        if (keep) |kept| {
+            if (std.mem.endsWith(u8, e.name, ".json") and kept.contains(e.name[0 .. e.name.len - ".json".len])) continue;
+        }
         // `e.name` slices the iterator buffer; dupe it before the next `next`.
         const name = gpa.dupe(u8, e.name) catch return;
         const st = d.statFile(io, name, .{}) catch continue;

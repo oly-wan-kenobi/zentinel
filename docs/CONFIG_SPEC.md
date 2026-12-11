@@ -321,7 +321,7 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `enabled` | bool | `true` | Enables deterministic cache. |
+| `enabled` | bool | `true` | Enables deterministic cache. The result store keeps every entry the latest run used plus at most 4096 others (docs/PERFORMANCE_STRATEGY.md). |
 | `directory` | string | `.zig-cache/zentinel` | Cache storage path, relative to the project root, stored in canonical form (`./x/` is `x`). Must stay within the project root and must not be the project root itself: an absolute path, a `..` segment, an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`, because the result store writes and prunes (deletes) entries under `<directory>/results`. If a component of an in-tree path is a symlink leading outside the project, `run` uses no result cache for that run (a stderr note, `diagnostics.cache.mode = "disabled"`) rather than following the link. |
 
 ## Report Section

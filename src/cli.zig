@@ -1665,10 +1665,10 @@ fn runRun(
         root_dir.writeFile(io, .{ .sub_path = cache_path, .data = cache_json }) catch {};
     }
 
-    // Bound the disk result store (best-effort LRU): keep the newest entries,
-    // delete the oldest beyond the cap. Runs once, after this run persisted its
-    // own entries, so a hot entry written this run is retained.
-    if (cache_active) zentinel.result_store.prune(io, root_dir, results_dir_path, gpa, zentinel.result_store.max_entries);
+    // Bound the disk result store (best-effort LRU): every entry this run read
+    // or wrote is kept, and of the others the most recently used up to the cap.
+    // Runs once, after this run persisted its own entries.
+    if (cache_active) result_store.prune(gpa, zentinel.result_store.max_entries);
 
     // The canonical JSON report is always written to the output path; --report
     // selects only the stdout rendering, so the canonical report data is the same
