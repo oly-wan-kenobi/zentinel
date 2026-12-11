@@ -441,6 +441,33 @@ test "the run snapshot keeps a file's executable bit, and the key covers it" {
     try expect(!std.mem.eql(u8, &plain.digest, &executable.digest));
 }
 
+test "a patched file keeps its permissions in the mutant workspace, the read-only and executable bits included" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.setFilePermissions(io, "src/main.zig", std.Io.File.Permissions.fromMode(0o555), .{});
+
+    var cleanup_failures = std.atomic.Value(u32).init(0);
+    const run_id = "run_p1000000000000000000";
+    const snapshot = try wp.createSnapshot(io, a, tmp.dir, run_id, &.{}, .{ .digest = false });
+    defer snapshot.dir.close(io);
+    const ws = try wp.createWorkspaceFromSnapshot(io, a, tmp.dir, snapshot.dir, run_id, "m_p1aaaaaaaaaaaaaaaaaaaaaa", .{ .file = "src/main.zig", .bytes = "pub const x = 2;\n" }, &cleanup_failures, &.{});
+    defer ws.dir.close(io);
+
+    try expectEqualStrings("pub const x = 2;\n", try ws.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+    const st = try ws.dir.statFile(io, "src/main.zig", .{});
+    try expectEqual(@as(std.posix.mode_t, 0o555), st.permissions.toMode() & 0o777);
+    // The snapshot every other workspace is copied from is untouched.
+    try expectEqualStrings("pub const x = 1;\n", try snapshot.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
+}
+
 // --- Workspace siblings: the key covers what a test reads through the link -----
 
 fn siblingDigest(io: std.Io, a: std.mem.Allocator, root: std.Io.Dir) ![32]u8 {

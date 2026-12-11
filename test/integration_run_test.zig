@@ -1569,9 +1569,18 @@ fn writeScriptProject(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, script:
 
 /// Run the built binary (`run --report json`) with `dir` as its project root.
 fn runProjectIn(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !ScriptRun {
+    return runProjectAs(a, io, dir, &.{});
+}
+
+/// `runProjectIn`, with the binary started through `prefix` (see
+/// `permissionsEnforcedPrefix`).
+fn runProjectAs(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const []const u8) !ScriptRun {
     const start = std.Io.Clock.Timestamp.now(io, .awake);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, prefix);
+    try argv.appendSlice(a, &.{ try exePath(a), "run", "--report", "json" });
     const result = try std.process.run(a, io, .{
-        .argv = &.{ try exePath(a), "run", "--report", "json" },
+        .argv = argv.items,
         .cwd = .{ .dir = dir },
         .stdout_limit = read_limit,
         .stderr_limit = read_limit,
@@ -1589,6 +1598,24 @@ fn runProjectIn(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !ScriptRun {
         return err;
     };
     return .{ .exit_code = exit_code, .took_ms = @intCast(@divTrunc(took_ns, std.time.ns_per_ms)), .report = report, .stderr = result.stderr };
+}
+
+/// The argv prefix that starts the built binary as a process for which file
+/// permissions hold, so that a read-only or unreadable file behaves as it does
+/// for any ordinary user: none when they already hold for this process, and
+/// `capsh` dropping the capabilities that let root ignore them otherwise (tests
+/// running as root in a container). Null when neither is possible.
+fn permissionsEnforcedPrefix(io: std.Io, dir: std.Io.Dir) !?[]const []const u8 {
+    try dir.writeFile(io, .{ .sub_path = "perm_probe", .data = "" });
+    defer dir.deleteFile(io, "perm_probe") catch {};
+    try dir.setFilePermissions(io, "perm_probe", std.Io.File.Permissions.fromMode(0), .{});
+    if (dir.openFile(io, "perm_probe", .{})) |f| {
+        f.close(io);
+    } else |_| return &.{};
+    const capsh = "/usr/sbin/capsh";
+    if (@import("builtin").os.tag != .linux) return null;
+    std.Io.Dir.accessAbsolute(io, capsh, .{}) catch return null;
+    return &.{ capsh, "--drop=cap_dac_override,cap_dac_read_search", "--", "-c", "exec \"$0\" \"$@\"" };
 }
 
 fn runScriptProject(a: std.mem.Allocator, io: std.Io, script: []const u8, timeout_ms: u32) !ScriptRun {
@@ -2252,4 +2279,31 @@ test "regression: the same-file selection preflight runs in a fresh workspace, n
     }
     try expectEqual(@as(usize, 1), killed);
     try expectEqual(@as(usize, 1), survived);
+}
+
+// The workspace copy keeps a source's permissions, and the patched bytes were
+// written by opening that copy for writing: a read-only source made every one
+// of its mutants `invalid` and the run exit 4.
+test "regression: a read-only source is mutated in its workspace copy, not reported invalid" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    // The check fails once the source no longer says `a + b`: the mutant is
+    // killed only if its patched bytes reached the workspace.
+    try writeScriptProject(a, io, tmp.dir,
+        \\grep -q 'a + b' src/calc.zig || exit 1
+        \\exit 0
+        \\
+    , 30000);
+    try tmp.dir.setFilePermissions(io, "src/calc.zig", std.Io.File.Permissions.fromMode(0o444), .{});
+
+    const run = try runProjectAs(a, io, tmp.dir, prefix);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("killed", try onlyMutantStatus(run.report));
 }

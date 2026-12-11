@@ -333,6 +333,11 @@ change between minor versions; breaking changes are called out here.
   (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
   now neither copied nor hashed, and the key is computed in the same walk as
   the copy. It also covers each file's executable bit, which the copy keeps.
+- **A read-only source file is mutated like any other.** Workspace copies
+  keep each file's permissions, and the patched bytes were written by opening
+  the copy for writing, so every mutant of a read-only (`0444`) source was
+  `invalid` and the run exited `4`. The patched file is now written beside the
+  copy with its permissions, executable bit included, and renamed over it.
 - **Same-file test selection no longer reports untested code killed when the
   configured command leaves files behind.** The narrowed `zig test <file>`
   command's preflight ran in the baseline workspace, after the configured

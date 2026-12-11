@@ -1428,11 +1428,26 @@ fn createWorkspace(
         // Refuses any symlinked component, so a link recreated by the copy can
         // never redirect the patched write.
         if (config.pathEscapesRoot(io, dir, p.file)) return error.WorkspaceCreateFailed;
-        // Ensure the mutated file's parent dir exists before the patched write:
-        // `writeFile` does not create parents, so a missing parent would otherwise
-        // fail the write and misclassify a real mutant as `invalid`.
-        if (std.Io.Dir.path.dirname(p.file)) |parent| try dir.createDirPath(io, parent);
-        try dir.writeFile(io, .{ .sub_path = p.file, .data = p.bytes });
+        try writePatched(io, dir, p);
     }
     return .{ .rel = rel, .dir = dir };
+}
+
+/// Put the patched bytes at `p.file` in a workspace. The copy keeps the
+/// source's permissions, so a read-only source is read-only in the workspace
+/// too and could not be opened for writing: that made every mutant of it
+/// `invalid`. The bytes go to a new file beside it, created with the copy's
+/// permissions (the executable bit included), and that file is renamed over
+/// the copy. A missing parent directory is created.
+fn writePatched(io: std.Io, dir: std.Io.Dir, p: Patch) !void {
+    const permissions: std.Io.File.Permissions = if (dir.statFile(io, p.file, .{ .follow_symlinks = false })) |st|
+        st.permissions
+    else |err| switch (err) {
+        error.FileNotFound => .default_file,
+        else => return err,
+    };
+    var atomic = try dir.createFileAtomic(io, p.file, .{ .permissions = permissions, .make_path = true, .replace = true });
+    defer atomic.deinit(io);
+    try atomic.file.writePositionalAll(io, p.bytes, 0);
+    try atomic.replace(io);
 }
