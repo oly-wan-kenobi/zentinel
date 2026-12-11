@@ -178,6 +178,19 @@ fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
     if (argv.len == 0 or !std.mem.eql(u8, argv[0], "zentinel")) {
         return rejected(ctx, c, "doctest CLI command must invoke zentinel");
     }
+    // The copy is the only tree the command may touch, and zentinel resolves
+    // its paths against `--root` (or the working directory). A path argument
+    // that leaves the copy -- `--root ../../..`, `--output /abs` -- would
+    // read or overwrite the real repository, so it is refused before anything
+    // runs (docs/DOCTEST_SPEC.md "CLI Example Tests").
+    for (argv[1..]) |arg| {
+        if (escapingPathIn(arg)) |path| {
+            return rejected(ctx, c, try ctx.arena.print(
+                "doctest CLI argument `{s}` leaves the project copy: a path in a CLI doctest must be relative and stay inside the copy (no absolute path, drive prefix or `..` segment)",
+                .{path},
+            ));
+        }
+    }
 
     // The command runs in a generated copy of the project, never in the
     // repository itself (docs/DOCTEST_SPEC.md "CLI Example Tests").
@@ -205,6 +218,33 @@ fn runCli(ctx: Context, c: case.Case, content: []const u8) RunError!CaseResult {
     r.stderr = raw.stderr;
     r.workspace_dir = plan.dir;
     return r;
+}
+
+/// The part of one CLI doctest argument that names a path outside the
+/// project copy, or null. Every argument is treated as a possible path, so a
+/// path option added later is covered without a list to keep in sync: the
+/// whole argument, the value of an `--option=value` spelling, and each entry
+/// of a comma-separated list (`--scope-files a,b`). A path leaves the copy
+/// when it is absolute (`/x`, `\\x`, `C:\x`), carries a drive prefix
+/// (`C:x`), or has a `..` segment anywhere; the copy's own symlinks never
+/// point out of it (worker_pool.copyProjectTree), so no other spelling can.
+pub fn escapingPathIn(arg: []const u8) ?[]const u8 {
+    var parts = std.mem.splitAny(u8, arg, "=,");
+    while (parts.next()) |part| {
+        if (leavesCopy(part)) return part;
+    }
+    return null;
+}
+
+fn leavesCopy(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return true;
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return true;
+    var segments = std.mem.tokenizeAny(u8, path, "/\\");
+    while (segments.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
 }
 
 const ZigMode = enum { compile_pass, zig_test, compile_fail };

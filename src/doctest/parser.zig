@@ -11,6 +11,12 @@
 // Fence rules (docs/DOCTEST_BLOCK_FORMATS.md "Common Extraction Rules"):
 // - indentation before a fence is ignored, and that indentation is removed from
 //   every content line of the block
+// - an opening fence may follow list-item markers (`- `, `* `, `+ `, `1. `,
+//   `1) `); the markers count as indentation (CommonMark's content
+//   indentation). A closing fence is never on a list-item line.
+// - an info-less backtick fence whose content holds a doctest fence at least
+//   as long is a stray closer: it is reported invalid and scanning resumes on
+//   the next line, so it cannot silently swallow the doctests below it
 // - an opening backtick fence whose info string contains a backtick is an
 //   inline code span, not a fence
 // - `~~~` fences are real fences (their content is never scanned for nested
@@ -63,8 +69,47 @@ const Fence = struct {
 /// Classify a line as a fence: leading indentation, the fence character run,
 /// and the trimmed info string.
 fn fenceOf(line: []const u8) Fence {
-    var indent: usize = 0;
-    while (indent < line.len and (line[indent] == ' ' or line[indent] == '\t')) indent += 1;
+    return fenceAt(line, skipIndent(line, 0));
+}
+
+/// Classify a line as a fence that may also start a list item: the list
+/// markers before the fence (`- `, `* `, `+ `, `1. `, `1) `, nested ones too)
+/// count as indentation, so the fence's `indent` is the item's content column
+/// and that much leading whitespace is removed from each content line, the
+/// CommonMark content-indentation rule. Only an opening fence is read this way:
+/// a line that starts a list item never closes a fence.
+fn openingFenceOf(line: []const u8) Fence {
+    var at = skipIndent(line, 0);
+    while (listMarkerEnd(line, at)) |end| at = skipIndent(line, end);
+    return fenceAt(line, at);
+}
+
+fn skipIndent(line: []const u8, from: usize) usize {
+    var i = from;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+    return i;
+}
+
+/// The index just past a list marker at `line[at..]` (`-`, `*`, `+`, or one to
+/// nine digits followed by `.` or `)`), or null when there is none. A marker
+/// must be followed by a space or a tab.
+fn listMarkerEnd(line: []const u8, at: usize) ?usize {
+    if (at >= line.len) return null;
+    var end = at;
+    switch (line[at]) {
+        '-', '*', '+' => end = at + 1,
+        '0'...'9' => {
+            while (end < line.len and end - at < 9 and line[end] >= '0' and line[end] <= '9') end += 1;
+            if (end >= line.len or (line[end] != '.' and line[end] != ')')) return null;
+            end += 1;
+        },
+        else => return null,
+    }
+    if (end >= line.len or (line[end] != ' ' and line[end] != '\t')) return null;
+    return end;
+}
+
+fn fenceAt(line: []const u8, indent: usize) Fence {
     const s = line[indent..];
     if (s.len == 0 or (s[0] != '`' and s[0] != '~')) return .{};
     var n: usize = 0;
@@ -141,13 +186,13 @@ pub fn parse(arena: std.mem.Allocator, file: []const u8, source: []const u8) std
             continue;
         }
 
-        const open = fenceOf(line);
+        const open = openingFenceOf(line);
         if (!open.opens()) {
             if (isAtxHeading(trimmed) or (prev_text_line and isSetextUnderline(trimmed))) {
                 heading_pending = true;
             }
             if (blockquoteBody(line)) |body| {
-                const quoted = fenceOf(body);
+                const quoted = openingFenceOf(body);
                 if (quoted.char == '`' and quoted.opens() and quoted.len <= 4 and looksExecutable(quoted.info)) {
                     try appendInvalid(arena, &blocks, &diags, .{
                         .file = file,
@@ -195,6 +240,34 @@ pub fn parse(arena: std.mem.Allocator, file: []const u8, source: []const u8) std
                 break;
             }
             j = cnext;
+        }
+
+        // A fence with no info string is either documentation or a stray
+        // closing fence whose opener was not recognized. When it encloses a line
+        // that opens a doctest fence at least as long as itself, it is the
+        // latter: that doctest's own closer is what closes it (or nothing does),
+        // so taking it as documentation would hide every doctest up to there.
+        // Report the stray line and keep parsing right after it. A longer
+        // info-less fence showing a shorter doctest example is documentation.
+        if (open.char == '`' and open.info.len == 0 and hidesDoctestFence(source[content_start..content_end], open.len)) {
+            try appendInvalid(arena, &blocks, &diags, .{
+                .file = file,
+                .line_start = open_line,
+                .line_end = open_line,
+                .fence_len = open.len,
+                .info = "",
+                .content = "",
+                .language = .other,
+                .kind = .none,
+                .match_mode = .none,
+                .case_label = null,
+                .is_doctest = false,
+                .heading_before = heading_pending,
+            }, error_codes.doctest_invalid_block, stray_fence_message);
+            heading_pending = false;
+            prev_text_line = false;
+            i = next;
+            continue;
         }
 
         const content = try deindent(arena, source[content_start..content_end], open.indent);
@@ -253,6 +326,22 @@ pub fn parse(arena: std.mem.Allocator, file: []const u8, source: []const u8) std
         .blocks = try blocks.toOwnedSlice(arena),
         .diagnostics = try diags.toOwnedSlice(arena),
     };
+}
+
+/// Diagnostic for an info-less fence that would hide a doctest fence.
+pub const stray_fence_message = "a fence with no info string here would hide the doctest fence after it (a stray closing fence?)";
+
+/// True when `content` (the lines an info-less fence of `len` backticks would
+/// enclose) holds a line that opens an executable doctest fence of at least
+/// `len` backticks.
+fn hidesDoctestFence(content: []const u8, len: u8) bool {
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw| {
+        const f = openingFenceOf(std.mem.trimEnd(u8, raw, "\r"));
+        if (f.char != '`' or !f.opens() or f.len < len or f.len > 4) continue;
+        if (looksExecutable(f.info)) return true;
+    }
+    return false;
 }
 
 fn appendInvalid(

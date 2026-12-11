@@ -298,3 +298,268 @@ test "the mutation-aware JSON keeps ordinary and mutation entries in their own s
         }
     }
 }
+
+fn mutationCases(a: std.mem.Allocator, cases: []const dc.MutateCase) ![]const me.StableMutationCase {
+    var out: std.ArrayList(me.StableMutationCase) = .empty;
+    for (cases) |c| switch (c) {
+        .mutation => |m| try out.append(a, m),
+        .ordinary => {},
+    };
+    return out.items;
+}
+
+test "regression: mutated_diff shows whole source lines, so two mutants on one line differ" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Both `>` of this line used to be reported as the same `["- >", "+ >="]`,
+    // with the same doc_line, so the reader could not tell which one survived.
+    const src =
+        \\```zig test
+        \\const std = @import("std");
+        \\
+        \\fn inRange(x: u32, lo: u32, hi: u32) bool {
+        \\    return x > lo and hi > x;
+        \\}
+        \\
+        \\test "in range" {
+        \\    try std.testing.expect(inRange(5, 1, 9));
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    var seen_first = false;
+    var seen_second = false;
+    for (try mutationCases(a, out.report.cases)) |m| {
+        const diff = m.mutation.mutated_diff;
+        if (!std.mem.eql(u8, m.mutation.operator, "comparison_boundary")) continue;
+        try expectEqual(@as(usize, 2), diff.len);
+        // The whole line, without the snippet's indentation.
+        try expectEqualStrings("- return x > lo and hi > x;", diff[0]);
+        if (std.mem.eql(u8, diff[1], "+ return x >= lo and hi > x;")) seen_first = true;
+        if (std.mem.eql(u8, diff[1], "+ return x > lo and hi >= x;")) seen_second = true;
+    }
+    try expect(seen_first);
+    try expect(seen_second);
+}
+
+/// Snippet runner that "runs" the label example: it evaluates
+/// `label(<arg>)` against the snippet's `if (n <op> <k>)` and prints the
+/// result the way `std.debug.print` would (on stderr), then passes.
+const LabelPrinter = struct {
+    calls: usize = 0,
+    buf: [64]u8 = undefined,
+
+    fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+        const self: *LabelPrinter = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        const cond = std.mem.find(u8, mutated, "return if (n ").? + "return if (n ".len;
+        const op_end = std.mem.findScalarPos(u8, mutated, cond, ' ').?;
+        const op = mutated[cond..op_end];
+        const k_end = std.mem.findScalarPos(u8, mutated, op_end + 1, ')').?;
+        const k = std.fmt.parseInt(u32, mutated[op_end + 1 .. k_end], 10) catch unreachable;
+        const call = std.mem.find(u8, mutated, ".{label(").? + ".{label(".len;
+        const arg_end = std.mem.findScalarPos(u8, mutated, call, ')').?;
+        const n = std.fmt.parseInt(u32, mutated[call..arg_end], 10) catch unreachable;
+        const big = if (std.mem.eql(u8, op, ">")) n > k else if (std.mem.eql(u8, op, ">=")) n >= k else if (std.mem.eql(u8, op, "<")) n < k else n <= k;
+        const out = std.fmt.bufPrint(&self.buf, "label={s}\nAll 1 tests passed.\n", .{if (big) "big" else "small"}) catch unreachable;
+        return outcome(0, "", out);
+    }
+};
+
+test "regression: --mutate kills a mutant whose output no longer matches the example's expectation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The snippet's own test asserts nothing about `label`; the documented
+    // output does. `n > 3` -> `n >= 3` prints `label=big`, which the
+    // expectation rejects, yet the mutant was reported as survived because
+    // the mutation pass never looked at expectation blocks.
+    const src =
+        \\```zig test case:printer
+        \\const std = @import("std");
+        \\
+        \\fn label(n: u32) []const u8 {
+        \\    return if (n > 3) "big" else "small";
+        \\}
+        \\
+        \\test "prints" {
+        \\    std.debug.print("label={s}\n", .{label(3)});
+        \\    try std.testing.expect(true);
+        \\}
+        \\```
+        \\
+        \\```text output contains case:printer
+        \\label=small
+        \\```
+        \\
+    ;
+    var normal = Normal{ .zig_stderr = "label=small\nAll 1 tests passed.\n" };
+    var printer = LabelPrinter{};
+    const out = try dc.runMutate(a, "docs/m.md", src, observation(), .{
+        .executor = .{ .ctx = &normal, .runFn = Normal.run },
+        .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+    }, .{ .ctx = &printer, .runFn = LabelPrinter.run });
+    try expectEqual(@as(u8, 0), out.exit_code);
+    try expectEqual(@as(u64, 1), out.report.summary.passed);
+
+    var boundary_killed = false;
+    for (try mutationCases(a, out.report.cases)) |m| {
+        const diff = m.mutation.mutated_diff;
+        if (diff.len == 2 and std.mem.eql(u8, diff[1], "+ return if (n >= 3) \"big\" else \"small\";")) {
+            try expectEqualStrings("killed", m.status);
+            const ev = m.mutation.runner_evidence;
+            try expectEqualStrings("test_failure", ev.failure_kind);
+            // The evidence names the expectation that rejected the output.
+            try expect(std.mem.find(u8, ev.failure_summary, "ZNTL_DOCTEST_SNAPSHOT_MISMATCH") != null);
+            try expect(std.mem.find(u8, ev.failure_summary, "docs/m.md:14:printer") != null);
+            boundary_killed = true;
+        }
+        // A mutant whose output still matches survives.
+        if (diff.len == 2 and std.mem.eql(u8, diff[1], "+ return if (n > 4) \"big\" else \"small\";")) {
+            try expectEqualStrings("survived", m.status);
+        }
+    }
+    try expect(boundary_killed);
+}
+
+test "regression: --mutate does not generate a mutant AstGen rejects, as run does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `x orelse d` -> `x orelse unreachable` leaves the parameter `d` unused,
+    // which Zig rejects before semantic analysis. `run` and `list-mutants`
+    // drop that candidate (docs/MUTATOR_SPEC.md "Uncompilable candidates");
+    // `--mutate` generated it and reported a guaranteed compile_error.
+    const src =
+        \\```zig test
+        \\const std = @import("std");
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse d;
+        \\}
+        \\test "pick" {
+        \\    try std.testing.expectEqual(@as(u8, 7), pick(null, 7));
+        \\}
+        \\```
+        \\
+        \\The same mutation, documented as a before/after pair, is not one
+        \\zentinel makes either.
+        \\
+        \\```zig before
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse d;
+        \\}
+        \\```
+        \\
+        \\```zig after
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse unreachable;
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    for (try mutationCases(a, out.report.cases)) |m| {
+        try expect(!std.mem.eql(u8, m.mutation.operator, "optional_orelse_unreachable"));
+    }
+    var pair_seen = false;
+    for (out.report.cases) |c| switch (c) {
+        .ordinary => |o| if (o.kind == .mutation) {
+            try expectEqual(dreport.Status.failed, o.status);
+            pair_seen = true;
+        },
+        .mutation => {},
+    };
+    try expect(pair_seen);
+}
+
+test "regression: std.debug.assert, return error and an expectation block are behavioral assertions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each of these examples fails when the code it documents is wrong, but
+    // only `try` and `expect*` were counted, so they were skipped as
+    // `no_behavioral_assertion` and never mutated.
+    const examples = [_][]const u8{
+        \\```zig test
+        \\const std = @import("std");
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    std.debug.assert(inc(3) == 4);
+        \\}
+        \\```
+        \\
+        ,
+        \\```zig test
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    if (inc(3) != 4) return error.WrongResult;
+        \\}
+        \\```
+        \\
+        ,
+        \\```zig test
+        \\const std = @import("std");
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    std.debug.print("{d}\n", .{inc(3)});
+        \\}
+        \\```
+        \\
+        \\```text output contains
+        \\4
+        \\```
+        \\
+    };
+    for (examples, 0..) |src, n| {
+        var normal = Normal{ .zig_stderr = "4\nAll 1 tests passed.\n" };
+        var snippets = Snippets{};
+        const printing = struct {
+            fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+                _ = ctx;
+                _ = mutated;
+                return outcome(0, "", "4\nAll 1 tests passed.\n");
+            }
+        };
+        const out = try dc.runMutate(a, "docs/m.md", src, observation(), .{
+            .executor = .{ .ctx = &normal, .runFn = Normal.run },
+            .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+        }, .{ .ctx = &snippets, .runFn = printing.run });
+        for (try mutationCases(a, out.report.cases)) |m| {
+            if (m.mutation.runner_evidence.skip_reason) |reason| {
+                std.debug.print("example {d} skipped: {s}\n", .{ n, reason });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try expect(out.report.summary.mutation.total >= 1);
+    }
+
+    // A test that asserts nothing is still skipped.
+    const weak =
+        \\```zig test
+        \\fn inc(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\test "inc" {
+        \\    _ = inc(3);
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, weak);
+    const m = (try mutationCases(a, out.report.cases))[0];
+    try expectEqualStrings("no_behavioral_assertion", m.mutation.runner_evidence.skip_reason.?);
+}

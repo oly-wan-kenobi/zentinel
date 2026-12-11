@@ -3,9 +3,12 @@
 // Pure, idempotent normalization of volatile doctest output before snapshot
 // matching (docs/DOCTEST_ARCHITECTURE.md "Snapshot Strategy"). It rewrites
 // absolute project paths, OS temp directories, generated workspace paths,
-// run ids (`<run-id>`), ISO timestamps, durations, ANSI color, and line endings
-// to stable placeholders, and strips trailing whitespace per line while preserving line
-// order. Re-normalizing already-normalized text is a no-op.
+// run ids (`<run-id>`), panic thread ids, the test runner's seed, stack-frame
+// addresses, durations, ANSI color, and line endings to stable placeholders,
+// and strips trailing whitespace per line while preserving line order. It
+// rewrites exactly what DOCTEST_BLOCK_FORMATS.md "Normalization Rules" lists
+// and nothing else (no timestamps, no whole seconds). Re-normalizing
+// already-normalized text is a no-op.
 const std = @import("std");
 
 pub const Options = struct {
@@ -46,7 +49,9 @@ pub fn normalize(arena: std.mem.Allocator, input: []const u8, opts: Options) std
     s = try transform(arena, s, matchTempDir);
     s = try transform(arena, s, matchWorkspace);
     s = try transform(arena, s, matchRunId);
-    s = try transform(arena, s, matchTimestamp);
+    s = try transform(arena, s, matchPanicThread);
+    s = try transform(arena, s, matchSeed);
+    s = try transform(arena, s, matchFrameAddress);
     s = try transform(arena, s, matchDuration);
     s = try stripTrailingWhitespace(arena, s);
     return s;
@@ -196,49 +201,74 @@ fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
 
-fn matchTimestamp(s: []const u8, i: usize) ?Match {
-    // YYYY-MM-DDTHH:MM:SS with optional fractional seconds and zone.
-    if (i + 19 > s.len) return null;
-    const t = s[i..];
-    if (!(isDigit(t[0]) and isDigit(t[1]) and isDigit(t[2]) and isDigit(t[3]) and
-        t[4] == '-' and isDigit(t[5]) and isDigit(t[6]) and t[7] == '-' and
-        isDigit(t[8]) and isDigit(t[9]) and t[10] == 'T' and
-        isDigit(t[11]) and isDigit(t[12]) and t[13] == ':' and
-        isDigit(t[14]) and isDigit(t[15]) and t[16] == ':' and
-        isDigit(t[17]) and isDigit(t[18]))) return null;
-    var j: usize = 19;
-    if (j < t.len and t[j] == '.') {
-        j += 1;
-        while (j < t.len and isDigit(t[j])) j += 1;
-    }
-    if (j < t.len and t[j] == 'Z') {
-        j += 1;
-    } else if (j < t.len and (t[j] == '+' or t[j] == '-')) {
-        var k = j + 1;
-        while (k < t.len and (isDigit(t[k]) or t[k] == ':')) k += 1;
-        j = k;
-    }
-    return .{ .len = j, .repl = "<timestamp>" };
+fn isHex(c: u8) bool {
+    return isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
 }
 
-fn matchDuration(s: []const u8, i: usize) ?Match {
-    // A number (optionally fractional) immediately followed by a time unit, at a
-    // non-alphanumeric left boundary and a non-letter right boundary.
+/// The panic header `thread <id> panic:`: the id is an OS thread id, a
+/// different number on every run. Matches the form mutation evidence masks
+/// (report.normalizeExcerpt).
+fn matchPanicThread(s: []const u8, i: usize) ?Match {
+    const lead = "thread ";
     if (i > 0 and isIdentChar(s[i - 1])) return null;
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isDigit(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (!std.mem.startsWith(u8, s[j..], " panic:")) return null;
+    return .{ .len = j - i, .repl = "thread <tid>" };
+}
+
+/// The Zig test runner's `--seed=0x<hex>`, which it picks at random on every
+/// run and prints when a test fails or crashes.
+fn matchSeed(s: []const u8, i: usize) ?Match {
+    const lead = "--seed=0x";
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isHex(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (j < s.len and isIdentChar(s[j])) return null;
+    return .{ .len = j - i, .repl = "--seed=<seed>" };
+}
+
+/// A stack-trace frame address, `: 0x<hex> in <function>`: it depends on how
+/// the binary was linked and loaded. Only this frame shape is rewritten, so a
+/// hex value a program prints is left alone.
+fn matchFrameAddress(s: []const u8, i: usize) ?Match {
+    const lead = ": 0x";
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isHex(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (!std.mem.startsWith(u8, s[j..], " in ")) return null;
+    return .{ .len = j - i, .repl = ": 0x<addr>" };
+}
+
+/// A duration, exactly as DOCTEST_BLOCK_FORMATS.md "Normalization Rules"
+/// lists it: an integer or decimal count of `ns`, `us` or `ms` (`12ms`,
+/// `1.25ms`), or a decimal count of seconds (`1.5s`), standing as its own
+/// word. A whole number of seconds (`5s`, `1990s`) is as likely a count or a
+/// decade as a time and is kept, and so is a version such as `0.17.1s`: the
+/// number may not follow a letter, digit, `_` or `.`, and the unit may not be
+/// followed by a letter, digit or `_`.
+fn matchDuration(s: []const u8, i: usize) ?Match {
+    if (i > 0 and (isIdentChar(s[i - 1]) or s[i - 1] == '.')) return null;
     if (!isDigit(s[i])) return null;
     var j = i;
     while (j < s.len and isDigit(s[j])) j += 1;
-    if (j < s.len and s[j] == '.') {
+    var fractional = false;
+    if (j + 1 < s.len and s[j] == '.' and isDigit(s[j + 1])) {
+        fractional = true;
         j += 1;
         while (j < s.len and isDigit(s[j])) j += 1;
     }
     const units = [_][]const u8{ "ms", "us", "ns", "s" };
     for (units) |u| {
-        if (std.mem.startsWith(u8, s[j..], u)) {
-            const after = j + u.len;
-            if (after < s.len and ((s[after] >= 'a' and s[after] <= 'z') or (s[after] >= 'A' and s[after] <= 'Z'))) continue;
-            return .{ .len = after - i, .repl = "<duration>" };
-        }
+        if (!std.mem.startsWith(u8, s[j..], u)) continue;
+        if (u.len == 1 and !fractional) return null;
+        const after = j + u.len;
+        if (after < s.len and isIdentChar(s[after])) return null;
+        return .{ .len = after - i, .repl = "<duration>" };
     }
     return null;
 }

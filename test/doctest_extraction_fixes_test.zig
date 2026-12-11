@@ -89,6 +89,136 @@ test "an indented fence is recognized and its indentation is removed from the co
     try expectEqualStrings("test \"tab\" {}\n", pd.blocks[1].content);
 }
 
+test "a fence on a list-item line is a fence and its closer does not open a phantom fence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `- ```zig test` was not recognised: its body was prose, its closer opened
+    // a documentation fence that swallowed the next doctest, and the run said
+    // "1 cases, passed=1" without running the failing example.
+    const src =
+        "# Lists\n" ++ // 1
+        "\n" ++ // 2
+        "- ```zig test\n" ++ // 3
+        "  const std = @import(\"std\");\n" ++ // 4
+        "  test \"same line list\" { try std.testing.expect(false); }\n" ++ // 5
+        "  ```\n" ++ // 6
+        "\n" ++ // 7
+        "After list text.\n" ++ // 8
+        "\n" ++ // 9
+        "```zig test\n" ++ // 10
+        "const std = @import(\"std\");\n" ++ // 11
+        "test \"after\" { try std.testing.expect(true); }\n" ++ // 12
+        "```\n"; // 13
+    const p = try parser.parse(a, "doc.md", src);
+    try expectEqual(@as(usize, 0), p.diagnostics.len);
+    try expectEqual(@as(usize, 2), doctestCount(p));
+    try expectEqual(@as(u32, 3), p.blocks[0].line_start);
+    try expectEqual(@as(u32, 6), p.blocks[0].line_end);
+    // The list item's content indentation (the marker and its space) is
+    // removed from every content line, as CommonMark does.
+    try expectEqualStrings("const std = @import(\"std\");\ntest \"same line list\" { try std.testing.expect(false); }\n", p.blocks[0].content);
+    try expectEqual(@as(u32, 10), p.blocks[1].line_start);
+
+    // Every list marker CommonMark knows: `-`, `*`, `+`, `1.` and `1)`, also
+    // nested and with more than one space after the marker.
+    const markers =
+        "* ```zig test\n" ++
+        "  test \"star\" {}\n" ++
+        "  ```\n" ++
+        "+ ```zig test\n" ++
+        "  test \"plus\" {}\n" ++
+        "  ```\n" ++
+        "1. ```zig test\n" ++
+        "   test \"dot\" {}\n" ++
+        "   ```\n" ++
+        "12) ```zig test\n" ++
+        "    test \"paren\" {}\n" ++
+        "    ```\n" ++
+        "- outer\n" ++
+        "  -   ```zig test\n" ++
+        "      test \"nested\" {}\n" ++
+        "      ```\n";
+    const pm = try parser.parse(a, "doc.md", markers);
+    try expectEqual(@as(usize, 0), pm.diagnostics.len);
+    try expectEqual(@as(usize, 5), doctestCount(pm));
+    const names = [_][]const u8{ "star", "plus", "dot", "paren", "nested" };
+    for (names, 0..) |name, i| {
+        try expectEqualStrings(try a.print("test \"{s}\" {{}}\n", .{name}), pm.blocks[i].content);
+    }
+
+    // A marker must be followed by a space: `-```zig` is prose, and so is a
+    // line where the backticks are not right after the marker's spaces.
+    const not_items =
+        "-```zig test\n" ++
+        "1.```zig test\n" ++
+        "- text ```zig test\n";
+    const pn = try parser.parse(a, "doc.md", not_items);
+    try expectEqual(@as(usize, 0), pn.blocks.len);
+}
+
+test "an info-less fence that would swallow a doctest is reported, and the doctest still runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A stray closer (here after an opener the parser does not take as a fence)
+    // opens an info-less fence. Its closing line is the next doctest's closer,
+    // so the doctest in between used to vanish without a word.
+    const src =
+        "> ```zig\n" ++ // 1 a blockquoted opener: reported on its own
+        "stray text\n" ++ // 2
+        "```\n" ++ // 3 stray closer
+        "\n" ++ // 4
+        "```zig test\n" ++ // 5
+        "test \"swallowed\" { try @import(\"std\").testing.expect(false); }\n" ++ // 6
+        "```\n" ++ // 7
+        "\n" ++ // 8
+        "```zig test\n" ++ // 9
+        "test \"next\" {}\n" ++ // 10
+        "```\n"; // 11
+    const ex = try extractor.extractSource(a, "doc.md", src);
+    var stray = false;
+    for (ex.diagnostics) |d| {
+        if (d.line == 3) {
+            stray = true;
+            try expectEqualStrings(error_codes.doctest_invalid_block, d.code);
+        }
+    }
+    try expect(stray);
+    // Both doctests after the stray line are cases again.
+    try expectEqual(@as(usize, 2), ex.cases.len);
+    try expectEqual(@as(u32, 5), ex.cases[0].anchor_line);
+    try expectEqual(@as(u32, 9), ex.cases[1].anchor_line);
+
+    // An info-less fence that is just closed by its own closer is ordinary
+    // documentation, and a longer info-less fence may show a doctest example.
+    const fine =
+        "```\n" ++
+        "plain text\n" ++
+        "```\n" ++
+        "\n" ++
+        "````\n" ++
+        "```zig test\n" ++
+        "test \"example only\" {}\n" ++
+        "```\n" ++
+        "````\n";
+    const pf = try parser.parse(a, "doc.md", fine);
+    try expectEqual(@as(usize, 0), pf.diagnostics.len);
+    try expectEqual(@as(usize, 0), doctestCount(pf));
+
+    // An unterminated info-less fence above a doctest swallows the rest of the
+    // file; that is reported too.
+    const open =
+        "```\n" ++
+        "never closed\n" ++
+        "\n" ++
+        "```zig test\n" ++
+        "test \"hidden\" {}\n";
+    const po = try parser.parse(a, "doc.md", open);
+    try expect(po.diagnostics.len >= 1);
+    try expectEqual(@as(u32, 1), po.diagnostics[0].line);
+}
+
 test "a tilde fence hides nested backtick fences and an executable-looking one is invalid" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -262,6 +392,36 @@ test "two producer cases with the same label in one file are invalid" {
     try expectEqual(@as(usize, 0), ex.cases.len);
     try expectEqual(@as(usize, 2), ex.invalid.len);
     try expect(hasInvalidMessage(ex, "duplicate case label"));
+}
+
+test "regression: a duplicate label is found when the other holder is invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The duplicate check only compared valid cases, so a label also held by
+    // an invalid producer (here: an unsupported tag, or an expectation-taking
+    // problem) went unnoticed and the valid holder ran.
+    const holders = [_][]const u8{
+        "```zig test bogus case:dup\ntest {}\n```\n",
+        "```zig case:dup\npub const a = 1;\n```\n\n```text output\nx\n```\n",
+        "```bash cli case:dup\nzentinel version\n```\n\n```json expected\n{ nope }\n```\n",
+    };
+    for (holders, 0..) |invalid_holder, n| {
+        const src = try std.fmt.allocPrint(a, "{s}\n# Next\n\n```bash cli case:dup\nzentinel --help\n```\n", .{invalid_holder});
+        const ex = try extractor.extractSource(a, "doc.md", src);
+        expectEqual(@as(usize, 0), ex.cases.len) catch |err| {
+            std.debug.print("holder {d} not detected\n", .{n});
+            return err;
+        };
+        try expect(hasInvalidMessage(ex, "duplicate case label"));
+    }
+
+    // A label on a stray expectation block names no case of its own: it is
+    // not a second holder.
+    const stray = "```text output case:dup\nx\n```\n\n```bash cli case:dup\nzentinel --help\n```\n";
+    const ex = try extractor.extractSource(a, "doc.md", stray);
+    try expectEqual(@as(usize, 1), ex.cases.len);
+    try expect(!hasInvalidMessage(ex, "duplicate case label"));
 }
 
 // --- grouping --------------------------------------------------------------

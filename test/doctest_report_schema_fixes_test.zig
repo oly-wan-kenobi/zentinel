@@ -44,10 +44,12 @@ const Exec = struct {
         _ = plan;
     }
 
+    /// Prints what `zig test` prints, so the example's `text output`
+    /// expectation holds for the unmutated snippet in the mutation pass too.
     fn snippet(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
         _ = ctx;
         const broke = std.mem.find(u8, mutated, "return a - b") != null;
-        return outcome(if (broke) 1 else 0, "", if (broke) "1 failed.\n" else "");
+        return outcome(if (broke) 1 else 0, "", if (broke) "1 failed.\n" else "All 1 tests passed.\n");
     }
 };
 

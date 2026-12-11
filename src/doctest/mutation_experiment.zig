@@ -11,6 +11,7 @@
 // the stable mutation-aware doctest report is owned by a later task.
 const std = @import("std");
 const ast_backend = @import("../ast_backend.zig");
+const astgen_filter = @import("../astgen_filter.zig");
 const mutant = @import("../mutant.zig");
 const arithmetic = @import("../mutators/arithmetic.zig");
 const comparison = @import("../mutators/comparison.zig");
@@ -29,6 +30,9 @@ const extractor = @import("extractor.zig");
 const case_mod = @import("case.zig");
 const mutation_id = @import("mutation_id.zig");
 const zig_policy = @import("../zig_version.zig");
+const normalizer = @import("normalizer.zig");
+const snapshot = @import("snapshot.zig");
+const error_codes = @import("../error_codes.zig");
 
 pub const schema_version = "zentinel.doctest.mutation_experiment.v1";
 
@@ -49,9 +53,19 @@ pub const SnippetRunner = struct {
     ctx: *anyopaque,
     runFn: *const fn (ctx: *anyopaque, mutated_source: []const u8) runner.RawOutcome,
     commandFn: ?*const fn (ctx: *anyopaque, mutated_source: []const u8) StableCommand = null,
+    /// Normalization options for the output of `mutated_source`'s run: the
+    /// absolute project root and the absolute workspace the snippet ran in,
+    /// so expectation blocks see the same placeholders an ordinary doctest run
+    /// gives them. Null normalizes without path replacement.
+    normalizeFn: ?*const fn (ctx: *anyopaque, mutated_source: []const u8) normalizer.Options = null,
 
     pub fn run(self: SnippetRunner, mutated_source: []const u8) runner.RawOutcome {
         return self.runFn(self.ctx, mutated_source);
+    }
+
+    pub fn options(self: SnippetRunner, mutated_source: []const u8) normalizer.Options {
+        if (self.normalizeFn) |f| return f(self.ctx, mutated_source);
+        return .{};
     }
 
     pub fn command(self: SnippetRunner, mutated_source: []const u8) StableCommand {
@@ -122,15 +136,14 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         const snippet = producer.content;
         summary.cases += 1;
 
-        if (!try hasBehavioralAssertion(arena, snippet)) {
+        if (!try hasBehavioralAssertion(arena, snippet, c.block_refs.len > 1)) {
             summary.skipped_cases += 1;
             try cases.append(arena, skippedCase(c, "no_behavioral_assertion"));
             continue;
         }
 
         // Preflight: a normal doctest failure prevents mutation for this case.
-        const pre = try classify(arena, snippet_runner.run(snippet), mutationCommand());
-        if (pre.status != .passed) {
+        if (!try preflightPasses(arena, c, parsed.blocks, snippet_runner, snippet)) {
             summary.skipped_cases += 1;
             try cases.append(arena, skippedCase(c, "normal_doctest_did_not_pass"));
             continue;
@@ -140,8 +153,7 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         var outcomes: std.ArrayList(MutantOutcome) = .empty;
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
-            const command = snippet_runner.command(mutated);
-            const cr = try classify(arena, snippet_runner.run(mutated), command);
+            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, snippet_runner.command(mutated));
             const single = try arena.dupe(report.CommandResult, &.{cr});
             const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
             summary.mutants += 1;
@@ -193,27 +205,77 @@ fn classify(arena: std.mem.Allocator, raw: runner.RawOutcome, command: StableCom
     return runner.classifyCommand(arena, .mutant, command.original, command.argv, command.cwd, raw);
 }
 
-/// A doctest has a behavioral assertion when it declares a `test` and uses a
-/// `try`-based check or an `expect`-prefixed call (the canonical std.testing
-/// idioms); otherwise it cannot kill any mutant. Tokenized rather than
-/// substring-matched, so the words `test`/`expect` appearing in a comment or a
-/// string literal never count as an assertion (and vice versa).
-fn hasBehavioralAssertion(arena: std.mem.Allocator, snippet: []const u8) std.mem.Allocator.Error!bool {
+/// Whether the unmutated snippet passes under the mutation runner: its test
+/// passes and its output satisfies every expectation block of the case. If the
+/// original already misses an expectation, an expectation mismatch could not
+/// tell a mutant from it, so the case is not mutated.
+fn preflightPasses(arena: std.mem.Allocator, c: case_mod.Case, blocks: []const block.Block, snippet_runner: SnippetRunner, snippet: []const u8) std.mem.Allocator.Error!bool {
+    const raw = snippet_runner.run(snippet);
+    const pre = try classify(arena, raw, mutationCommand());
+    if (pre.status != .passed) return false;
+    const checked = try snapshot.checkExpectations(arena, c, blocks, raw.stdout, raw.stderr, snippet_runner.options(snippet));
+    return checked.all_matched;
+}
+
+/// Run one mutated snippet and classify the command. A mutant whose test
+/// passes is still killed when its output no longer matches the example's
+/// expectation blocks: the documented output is part of the example's
+/// contract (docs/DOCTEST_SPEC.md "Mutation-Aware Doctest Reports"). The
+/// blocks are matched exactly as an ordinary doctest run matches them
+/// (snapshot.checkExpectations), and the evidence names the block.
+fn runMutant(
+    arena: std.mem.Allocator,
+    c: case_mod.Case,
+    blocks: []const block.Block,
+    snippet_runner: SnippetRunner,
+    mutated: []const u8,
+    command: StableCommand,
+) std.mem.Allocator.Error!report.CommandResult {
+    const raw = snippet_runner.run(mutated);
+    var cr = try classify(arena, raw, command);
+    if (cr.status != .passed) return cr;
+    const checked = try snapshot.checkExpectations(arena, c, blocks, raw.stdout, raw.stderr, snippet_runner.options(mutated));
+    if (checked.first_mismatch_ref) |ref| {
+        cr.status = .failed;
+        cr.failure_kind = .test_failure;
+        cr.evidence.failure_summary = try arena.print("{s}: output does not match the expectation block at {s}", .{ error_codes.doctest_snapshot_mismatch, ref });
+    }
+    return cr;
+}
+
+/// A doctest has a behavioral assertion when it declares a `test` and checks
+/// something a wrong result would trip (docs/DOCTEST_MUTATION_STRATEGY.md
+/// "Behavioral Assertions"): a `try`, an `expect`-prefixed call (the
+/// std.testing idioms), an `assert` call (`std.debug.assert`), `return error`,
+/// `@panic` or `unreachable`; or when the case carries an expectation block,
+/// whose output check kills a mutant on its own. Tokenized rather than
+/// substring-matched, so the words appearing in a comment or a string literal
+/// never count (and vice versa).
+fn hasBehavioralAssertion(arena: std.mem.Allocator, snippet: []const u8, has_expectation: bool) std.mem.Allocator.Error!bool {
     const buf = try arena.dupeSentinel(u8, snippet, 0);
     var tok = std.zig.Tokenizer.init(buf);
     var saw_test = false;
-    var saw_assertion = false;
+    var saw_assertion = has_expectation;
+    var prev: std.zig.Token.Tag = .eof;
     while (true) {
         const t = tok.next();
+        const text = buf[t.loc.start..t.loc.end];
         switch (t.tag) {
             .eof => break,
             .keyword_test => saw_test = true,
-            .keyword_try => saw_assertion = true,
+            .keyword_try, .keyword_unreachable => saw_assertion = true,
+            .keyword_error => if (prev == .keyword_return) {
+                saw_assertion = true;
+            },
+            .builtin => if (std.mem.eql(u8, text, "@panic")) {
+                saw_assertion = true;
+            },
             .identifier => {
-                if (std.mem.startsWith(u8, buf[t.loc.start..t.loc.end], "expect")) saw_assertion = true;
+                if (std.mem.startsWith(u8, text, "expect") or std.mem.eql(u8, text, "assert")) saw_assertion = true;
             },
             else => {},
         }
+        prev = t.tag;
     }
     return saw_test and saw_assertion;
 }
@@ -340,11 +402,55 @@ fn mutationCommand() StableCommand {
     return .{ .original = mutate_command, .argv = &.{ "zig", "test", "src/doctest.zig" }, .cwd = "." };
 }
 
-fn mutatedDiff(arena: std.mem.Allocator, m: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
-    const buf = try arena.alloc([]const u8, 2);
-    buf[0] = try arena.print("- {s}", .{m.original});
-    buf[1] = try arena.print("+ {s}", .{m.replacement});
-    return buf;
+/// Line-level diff of one documentation mutant (docs/DOCTEST_SPEC.md
+/// `mutated_diff`): every snippet line the span touches, each prefixed `- `,
+/// then the same lines with the replacement applied, each prefixed `+ `. The
+/// indentation the original lines share is removed from both sides and
+/// trailing whitespace is stripped, so `["- if (i >= n) return x;", "+ if (i
+/// > n) return x;"]` reads like the documented line and two mutants of one
+/// line differ. One element is one line, never an embedded newline.
+pub fn mutatedDiff(arena: std.mem.Allocator, snippet: []const u8, m: mutant.Mutant) std.mem.Allocator.Error![]const []const u8 {
+    const start: usize = m.span.byte_start;
+    const end: usize = m.span.byte_end;
+    const line_start = if (std.mem.findScalarLast(u8, snippet[0..start], '\n')) |i| i + 1 else 0;
+    const line_end = if (std.mem.findScalarPos(u8, snippet, end, '\n')) |i| i else snippet.len;
+    const original = snippet[line_start..line_end];
+
+    var patched: std.ArrayList(u8) = .empty;
+    try patched.appendSlice(arena, snippet[line_start..start]);
+    try patched.appendSlice(arena, m.replacement);
+    try patched.appendSlice(arena, snippet[end..line_end]);
+
+    const indent = sharedIndent(original);
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendDiffLines(arena, &lines, "- ", original, indent);
+    try appendDiffLines(arena, &lines, "+ ", patched.items, indent);
+    return lines.toOwnedSlice(arena);
+}
+
+/// Bytes of leading spaces/tabs every non-blank line of `text` starts with.
+fn sharedIndent(text: []const u8) usize {
+    var shared: ?usize = null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const body = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.trim(u8, body, " \t\r").len == 0) continue;
+        const n = line.len - body.len;
+        shared = if (shared) |s| @min(s, n) else n;
+    }
+    return shared orelse 0;
+}
+
+fn appendDiffLines(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), prefix: []const u8, text: []const u8, indent: usize) std.mem.Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        // Strip at most `indent` bytes of leading whitespace: a line the
+        // replacement shortened keeps whatever it has left.
+        var cut: usize = 0;
+        while (cut < indent and cut < line.len and (line[cut] == ' ' or line[cut] == '\t')) cut += 1;
+        const body = std.mem.trimEnd(u8, line[cut..], " \t\r");
+        try lines.append(arena, try arena.print("{s}{s}", .{ prefix, body }));
+    }
 }
 
 /// Report order (docs/DOCTEST_SPEC.md "Doctest Reports"): project-relative
@@ -480,8 +586,14 @@ fn candidatesOrParseError(arena: std.mem.Allocator, source: []const u8) std.mem.
     try integer_boundary.collect(&collector, parsed, snippet_file, test_ranges);
     try loop_boundary.collect(&collector, parsed, snippet_file, test_ranges);
     if (collector.invalidCount() > 0) return .invalid_candidate;
-    return .{ .ok = try collector.finish() };
+    // The same AstGen filter `run` and `list-mutants` apply: a candidate that
+    // leaves a name unused can only be a compile_error, so it is not
+    // generated (docs/MUTATOR_SPEC.md "Uncompilable candidates").
+    const files = [_]SourceFile{.{ .path = snippet_file, .source = source }};
+    return .{ .ok = try astgen_filter.dropUncompilable(arena, try collector.finish(), &files) };
 }
+
+const SourceFile = struct { path: []const u8, source: []const u8 };
 
 /// Which doctest cases may be mutated.
 pub const Gate = struct {
@@ -550,7 +662,7 @@ pub fn stableMutationCases(
             mutation_summary.skipped += 1;
             continue;
         }
-        if (!try hasBehavioralAssertion(arena, snippet)) {
+        if (!try hasBehavioralAssertion(arena, snippet, c.block_refs.len > 1)) {
             try cases.append(arena, try skippedMutationCase(arena, c, "no_behavioral_assertion"));
             mutation_summary.total += 1;
             mutation_summary.skipped += 1;
@@ -558,8 +670,7 @@ pub fn stableMutationCases(
         }
         // Preflight gate: a normal doctest failure blocks mutation-aware
         // execution for this case.
-        const pre = try classify(arena, snippet_runner.run(snippet), mutationCommand());
-        if (pre.status != .passed) {
+        if (!try preflightPasses(arena, c, parsed.blocks, snippet_runner, snippet)) {
             try cases.append(arena, try skippedMutationCase(arena, c, "normal_doctest_did_not_pass"));
             mutation_summary.total += 1;
             mutation_summary.skipped += 1;
@@ -586,11 +697,11 @@ pub fn stableMutationCases(
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
             const command = snippet_runner.command(mutated);
-            const cr = try classify(arena, snippet_runner.run(mutated), command);
+            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, command);
             const single = try arena.dupe(report.CommandResult, &.{cr});
             const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
 
-            const diff = try mutatedDiff(arena, m);
+            const diff = try mutatedDiff(arena, snippet, m);
             const norm = try mutation_id.normalizeDiff(arena, diff);
             const ident = mutation_id.Identity{
                 .doctest_case_id = c.id,

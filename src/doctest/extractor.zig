@@ -10,6 +10,7 @@ const block = @import("block.zig");
 const case = @import("case.zig");
 const parser = @import("parser.zig");
 const error_codes = @import("../error_codes.zig");
+const matcher = @import("matcher.zig");
 
 pub const Diagnostic = struct {
     code: []const u8,
@@ -169,6 +170,9 @@ const Builder = struct {
 
 const invalid_code = error_codes.doctest_invalid_block;
 
+/// Diagnostic for a `json expected` block whose content is not JSON.
+pub const json_expected_message = "json expected block is not valid JSON";
+
 /// Why a producer of `kind` cannot carry an expectation block, or null when it
 /// can. An expectation that can never be checked must be reported, not attached
 /// to a case that then fails (or passes) for an unrelated reason.
@@ -207,11 +211,18 @@ pub fn extract(
 
     var groups: std.ArrayList(GroupBuilder) = .empty;
     var current: ?usize = null;
+    // Labels held by producers that are reported invalid. A label names one
+    // case per file whether or not that case can run, so a valid producer
+    // sharing one is a duplicate too.
+    var invalid_holder_labels: std.ArrayList([]const u8) = .empty;
 
     for (blocks, 0..) |b, idx| {
         if (b.invalid) |problem| {
             // The parser already recorded the diagnostic for this block.
             try bld.invalidBlock(idx, problem.code, problem.message, false);
+            if (b.case_label) |label| {
+                if (!isExpectation(b) and b.kind != .after) try invalid_holder_labels.append(arena, label);
+            }
             current = null;
             continue;
         }
@@ -281,6 +292,14 @@ pub fn extract(
             try g.indices.append(arena, idx);
             g.problem = message;
             if (current == ti) current = null;
+        } else if (b.language == .json and !matcher.isJson(arena, b.content)) {
+            // A `json expected` block is parsed as JSON during planning
+            // (docs/DOCTEST_BLOCK_FORMATS.md): a malformed one would fail
+            // every match and read as wrong output, so the case is invalid
+            // and its producer never runs.
+            try bld.diag(invalid_code, json_expected_message, b.line_start);
+            try g.indices.append(arena, idx);
+            if (g.problem == null) g.problem = json_expected_message;
         } else {
             try g.indices.append(arena, idx);
         }
@@ -292,12 +311,14 @@ pub fn extract(
         const c = try bld.groupCase(g);
         if (g.problem) |message| {
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
+            if (c.label) |label| try invalid_holder_labels.append(arena, label);
             continue;
         }
         if (g.needs_after) {
             const message = "zig before without a matching zig after";
             try bld.diag(invalid_code, message, c.anchor_line);
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
+            if (c.label) |label| try invalid_holder_labels.append(arena, label);
             continue;
         }
         try candidates.append(arena, c);
@@ -314,6 +335,11 @@ pub fn extract(
             if (i == j) continue;
             if (std.mem.eql(u8, c.id, c2.id)) duplicate_id = true;
             if (c.label != null and c2.label != null and std.mem.eql(u8, c.label.?, c2.label.?)) duplicate_label = true;
+        }
+        if (c.label) |label| {
+            for (invalid_holder_labels.items) |held| {
+                if (std.mem.eql(u8, label, held)) duplicate_label = true;
+            }
         }
         if (duplicate_id) {
             const message = "duplicate unlabeled identical doctest cases; add explicit case labels";

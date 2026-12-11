@@ -89,7 +89,9 @@ Mutation-aware doctests are only meaningful when examples contain assertions.
 
 Strong examples:
 
-- `zig test` with `std.testing.expect`
+- `zig test` with `std.testing.expect` (any `expect`-prefixed call) or a `try`
+- `zig test` that checks with `std.debug.assert` (any `assert` call), `return error.X`, `@panic` or `unreachable`
+- `zig test` followed by `text output`, `json expected` or `diagnostic expected`: a mutant whose test passes but whose output no longer matches the expectation is killed (`docs/DOCTEST_SPEC.md`, "How a mutant is judged")
 - CLI block with exact `text output`
 - CLI block with `json expected`
 - config failure block with expected diagnostic
@@ -100,7 +102,7 @@ Weak examples:
 - CLI command without expected output
 - JSON example not tied to a producer
 
-Mutation mode may skip weak examples with reason:
+A `zig test` case counts as a strong example when its snippet declares a `test` and uses one of these checks, or when it carries an expectation block. The checks are found by tokenizing the snippet, so the same words in a comment or a string do not count. Mutation mode may skip weak examples with reason:
 
 ```text
 no_behavioral_assertion

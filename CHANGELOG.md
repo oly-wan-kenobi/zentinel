@@ -18,6 +18,13 @@ change between minor versions; breaking changes are called out here.
   durable `m_`/`dm_`/`ds_` mutant id and every result-cache key changes. Results
   cached under Zig 0.16.0 are not reused. Regenerate any baselines keyed by
   mutant id.
+- **`doctest --mutate` `mutated_diff` shows whole lines**, so every `dm_`
+  mutation id and `ds_` survivor ref changes (both hash the diff). The diff
+  was the operator token alone (`["- >", "+ >="]`), so two mutants of one
+  line looked the same; it is now the snippet line before and after the
+  mutation (`["- return x > lo and hi > x;", "+ return x >= lo and hi > x;"]`),
+  without the snippet's indentation, as `docs/DOCTEST_SPEC.md` documents.
+  Re-run `doctest --mutate` before `doctest explain-survivor`.
 - `--mode`/mode-matrix runs pass Zig 0.17's canonical optimize spellings
   (`-Ofast`, `-Doptimize=safe`, ...) instead of the deprecated
   `-OReleaseFast`/`-Doptimize=ReleaseSafe` aliases. zentinel's own mode
@@ -444,6 +451,86 @@ change between minor versions; breaking changes are called out here.
   the stub no longer tells you to add a test for a mutant that is already
   killed, and `privacy.redactions_applied` now records redactions made in
   `result.skip_reason`.
+- **A doctest fence on a list-item line is found.** A fence that starts a
+  list item's line (`- ```zig test`, `1. ```bash cli`) was not recognized, so
+  its closer opened a phantom block that swallowed the doctests after it
+  without a diagnostic. Such a fence now opens a block, and the item's content
+  indentation is removed from its lines, as CommonMark does. An info-less
+  fence that would still hide a doctest fence (a stray closer) is reported as
+  `ZNTL_DOCTEST_INVALID_BLOCK`, and parsing resumes after it so the doctests
+  below still run.
+- **A CLI doctest can no longer write to the real repository.** It runs in a
+  copy of the project, but a path argument could point back out of the copy:
+  `zentinel --root ../../../../.. run --output README.md` replaced the
+  project's README with a report and the case passed. Every argument of a
+  `bash cli` doctest that is absolute, drive-prefixed or has a `..` segment
+  (including `--option=value` values and `--scope-files` entries) is now
+  rejected with `ZNTL_DOCTEST_COMMAND_REJECTED` before anything runs.
+- **The doctest recursion guard holds through `zentinel run`.** A CLI doctest
+  that ran `zentinel run` started that run's test commands with the minimal
+  environment, which dropped `ZENTINEL_DOCTEST_ACTIVE`. A suite that runs
+  `zentinel doctest` on the same document then recursed without bound
+  (hundreds of processes, no report). The minimal command environment now
+  keeps the marker whenever zentinel has it, so the nested `zentinel doctest`
+  refuses to start and the run's baseline fails. Outside a doctest nothing
+  changes.
+- **Ordinary doctest reports are deterministic.** A failing or panicking
+  example's raw excerpts kept the absolute workspace path, run id included,
+  and every excerpt kept the panic's thread id and the Zig test runner's
+  random `--seed`, so two runs of one document never gave the same report.
+  Raw excerpts (`stdout_excerpt`, `stderr_excerpt`, `snapshot.actual_excerpt`)
+  are now masked as mutation evidence is (`<path>`, `0x<addr>`, `<tid>`),
+  and doctest normalization also rewrites `thread <tid> panic:`,
+  `--seed=<seed>` and stack-frame addresses (`: 0x<addr> in`). Every excerpt
+  is cut from the full output after masking, so its length no longer depends
+  on the project's path.
+- **`doctest --mutate` checks a mutant against the example's expected
+  output.** A mutant whose `zig test` passed was reported `survived` even
+  when its output no longer matched the example's `text output`,
+  `json expected` or `diagnostic expected` block. A passing mutant is now
+  matched against every expectation block with the same matcher an ordinary
+  run uses, and a mismatch kills it; the evidence names the block
+  (`ZNTL_DOCTEST_SNAPSHOT_MISMATCH: output does not match the expectation
+  block at <ref>`). The unmutated snippet must also match its expectations
+  under the mutation runner, or the case is skipped.
+- **`doctest --mutate` generates the mutants `run` generates.** It skipped
+  the AstGen filter, so `x orelse d` with `d` used nowhere else yielded an
+  `x orelse unreachable` mutant that could only be a `compile_error`, and a
+  `zig before`/`zig after` pair documenting it passed. Snippet mutants and
+  pair validation now go through the same filter as `run` and
+  `list-mutants`.
+- **A malformed `json expected` block is reported as `invalid`.** It was
+  only parsed when matched, so the command ran and the case was `failed`
+  with no diagnostic, as if the output were wrong. The block is now parsed
+  during planning; one that is not JSON makes the case `invalid` with
+  `ZNTL_DOCTEST_INVALID_BLOCK`, and its producer is not run.
+- **A duplicate doctest label is found when the other holder is invalid.**
+  Only valid cases were compared, so a label shared with an invalid producer
+  (an unsupported tag, a `zig` block given an expectation) went unnoticed
+  and the valid holder ran. It is now reported as a duplicate label too.
+- **`doctest --mutate` mutates examples that check with `std.debug.assert`
+  or `return error.X`.** Only `try` and `expect*` calls counted as
+  behavioral assertions, so such examples were skipped as
+  `no_behavioral_assertion`. An `assert` call, `return error`, `@panic`,
+  `unreachable`, and an expectation block on the case now count too.
+- **The doctest normalizer rewrote values the spec does not list.** It
+  replaced any number followed by `s` with `<duration>`, so `1990s` and the
+  tail of `0.17.1s` changed, and it replaced ISO timestamps with
+  `<timestamp>`, a rule DOCTEST_BLOCK_FORMATS.md never listed. It now
+  rewrites exactly the listed duration forms (an integer or decimal count of
+  `ns`, `us` or `ms`, or a decimal count of seconds, as a whole word) and
+  leaves timestamps, whole seconds and versions alone.
+- **`doctest --case ./docs/x.md:3` did not find the case.** The file part of
+  a `file:line[:label]` selector was compared byte for byte with the
+  normalized document path, so a ref spelled the way `--file` accepts it
+  (`./docs/x.md`, `docs//x.md`) was "case not found". It is now normalized
+  the same way first.
+- **`doctest --mutate --file a.md --file b.md` silently ran only `b.md`.**
+  The second `--file` replaced the first. A repeated `--file` is now a
+  usage error (`ZNTL_CLI_INVALID_OPTION`, exit `2`).
+- **`doctest --mutate --no-color` was rejected as an unsupported option.**
+  CLI_SPEC accepts `--no-color` after every command; `--mutate` now accepts
+  it too (a no-op, as everywhere).
 
 ### Added
 

@@ -2700,9 +2700,26 @@ const DoctestMutateCtx = struct {
     /// own container, which the run removes when it ends.
     run_id: []const u8,
     zig_version: []const u8,
+    /// Absolute project root ("" when unknown): output is normalized against
+    /// it, and against the mutant's workspace inside it, before expectation
+    /// blocks are matched, exactly as in an ordinary doctest run.
+    project_root_abs: []const u8 = "",
 };
 
 const doctest_mutate_argv = [_][]const u8{ "zig", "test", zentinel.doctest.workspace.zig_source_path };
+
+/// Normalization options for a mutated snippet's output: the same
+/// placeholders an ordinary run of the example gets (`<workspace>` for the
+/// workspace it ran in, `<project>` for the project root).
+fn doctestMutateNormalizeFn(ctx: *anyopaque, mutated_source: []const u8) zentinel.doctest.normalizer.Options {
+    const rt: *DoctestMutateCtx = @ptrCast(@alignCast(ctx));
+    var opts: zentinel.doctest.normalizer.Options = .{ .project_root = rt.project_root_abs };
+    if (rt.project_root_abs.len == 0) return opts;
+    const plan = zentinel.doctest.workspace.zigPlan(rt.gpa, rt.run_id, "mutant", mutated_source, rt.zig_version) catch return opts;
+    opts.workspace_root = rt.gpa.print("{s}/{s}", .{ std.mem.trimEnd(u8, rt.project_root_abs, "/"), plan.dir }) catch return opts;
+    opts.workspace_placeholder = "<workspace>";
+    return opts;
+}
 
 /// Command evidence for a mutated snippet. The snippet is always written to
 /// the same workspace-relative path, so the recorded command is stable across
@@ -2748,25 +2765,17 @@ fn runDoctestMutate(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    var file: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < inv.args.len) : (i += 1) {
-        const arg = inv.args[i];
-        if (std.mem.eql(u8, arg, "--mutate")) continue;
-        if (std.mem.eql(u8, arg, "--file")) {
-            i += 1;
-            if (i >= inv.args.len) {
-                try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file requires a value\n");
-                return 2;
-            }
-            file = inv.args[i];
-        } else {
-            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unsupported doctest --mutate option {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, arg)});
-            return 2;
+    var bad_arg: []const u8 = "";
+    const mutate_opts = zentinel.doctest_command.parseMutateArgs(inv.args, &bad_arg) catch |err| {
+        switch (err) {
+            error.MissingValue => try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file requires a value\n"),
+            error.DuplicateOption => try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file may be given only once\n"),
+            error.UnknownOption => try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unsupported doctest --mutate option {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, bad_arg)}),
         }
-    }
+        return 2;
+    };
 
-    const raw_doc = file orelse {
+    const raw_doc = mutate_opts.file orelse {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: doctest --mutate requires --file\n");
         return 2;
     };
@@ -2851,8 +2860,9 @@ fn runDoctestMutate(
         .env = &minimal_env,
         .run_id = run_id,
         .zig_version = zig_label,
+        .project_root_abs = obs.project_root_abs,
     };
-    const sr = zentinel.doctest.mutation_experiment.SnippetRunner{ .ctx = &ctx, .runFn = doctestMutateRunFn, .commandFn = doctestMutateCommandFn };
+    const sr = zentinel.doctest.mutation_experiment.SnippetRunner{ .ctx = &ctx, .runFn = doctestMutateRunFn, .commandFn = doctestMutateCommandFn, .normalizeFn = doctestMutateNormalizeFn };
 
     // Everything either pass generates lives under this run's own container.
     const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);

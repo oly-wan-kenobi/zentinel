@@ -361,6 +361,41 @@ test "a CLI doctest cannot modify the project it documents" {
     try expectEqualStrings(project_config, after);
 }
 
+test "regression: a CLI doctest cannot point --root back at the real project" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The copy lives at .zig-cache/zentinel/doctest/<run>/<case>, five levels
+    // below the project: this `--root` named the real project and the report
+    // replaced its README while the case passed.
+    const doc =
+        \\# Escape
+        \\
+        \\```bash cli
+        \\zentinel --root ../../../../.. run --output README.md
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "escape.md", doc, a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "README.md", .data = "ORIGINAL README\n" });
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/escape.md", "--format", "json" });
+    try expectExit(result, 1);
+    const cases = try reportCases(a, result);
+    try expectEqualStrings("invalid", status(cases[0]));
+    const diag = cases[0].object.get("diagnostics").?.array.items[0].object;
+    try expectEqualStrings("ZNTL_DOCTEST_COMMAND_REJECTED", diag.get("code").?.string);
+    const readme = try proj.readFileAlloc(io, "README.md", a, read_limit);
+    try expectEqualStrings("ORIGINAL README\n", readme);
+}
+
 test "zentinel doctest refuses to run from inside a doctest" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -400,6 +435,52 @@ test "zentinel doctest refuses to run from inside a doctest" {
     try expect(std.mem.find(u8, direct.stderr, "ZNTL_DOCTEST_COMMAND_REJECTED") != null);
     const mutate = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--file", "docs/plain.md" });
     try expectExit(mutate, 2);
+}
+
+test "regression: the recursion guard holds through a nested zentinel run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The doc runs `zentinel run`, whose test command runs `zentinel doctest`.
+    // The run's minimal environment dropped the doctest marker, so the nested
+    // doctest ran; with a suite that doctests the same doc this recursed
+    // without bound. The nested target here is a case-free doc, so even
+    // without the guard the chain stops after one level.
+    const doc =
+        \\# Chain
+        \\
+        \\```bash cli
+        \\zentinel run --report json
+        \\```
+        \\
+    ;
+    var proj = try writeProject(io, tmp, "chain.md", doc, a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "docs/plain.md", .data = "# Plain\n\nNo examples here.\n" });
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "doctest_chain"
+        \\include = ["calc.zig"]
+        \\
+        \\[test]
+        \\commands = ["zentinel doctest --file docs/plain.md"]
+        \\
+    });
+    var env = try childEnv(a, null);
+
+    const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/chain.md", "--format", "json" });
+    try expectExit(result, 1);
+    const cases = try reportCases(a, result);
+    try expectEqualStrings("failed", status(cases[0]));
+    const res = cases[0].object.get("result").?.object;
+    // The nested run's baseline is refused (exit 3), and its report says why.
+    try expectEqual(@as(i64, 3), res.get("exit_code").?.integer);
+    try expect(std.mem.find(u8, res.get("stdout_excerpt").?.string, "ZNTL_DOCTEST_COMMAND_REJECTED") != null);
 }
 
 test "doctest --mutate validates normally first and fails on an invalid block" {
@@ -458,6 +539,32 @@ test "doctest --mutate validates normally first and fails on an invalid block" {
     defer scratch.close(io);
     var it = scratch.iterate();
     try expect((try it.next(io)) == null);
+}
+
+test "regression: doctest --mutate rejects a repeated --file and accepts --no-color" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var proj = try writeProject(io, tmp, "plain.md", "# Plain\n\nNo examples here.\n", a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "docs/other.md", .data = "# Other\n" });
+    var env = try childEnv(a, null);
+
+    // The second --file used to replace the first without a word.
+    const twice = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--file", "docs/plain.md", "--file", "docs/other.md" });
+    try expectExit(twice, 2);
+    try expect(std.mem.find(u8, twice.stderr, "error[ZNTL_CLI_INVALID_OPTION]: --file may be given only once") != null);
+    try expectEqualStrings("", twice.stdout);
+    try expect(!exists(io, proj, "zig-out/zentinel/doctest/report.json"));
+
+    // --no-color is accepted after every command; --mutate rejected it.
+    const no_color = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--no-color", "--file", "docs/plain.md" });
+    try expectExit(no_color, 0);
+    try expectEqual(@as(usize, 0), (try reportCases(a, no_color)).len);
 }
 
 test "a CLI doctest runs the binary under test, not the zentinel on PATH" {

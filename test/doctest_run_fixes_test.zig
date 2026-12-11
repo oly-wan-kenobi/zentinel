@@ -409,6 +409,44 @@ test "output is normalized against the real project root and the case workspace"
     try expectEqualStrings("<project>", cli.report.run.project_root);
 }
 
+test "regression: a json expected block that is not JSON is invalid at planning time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The block is parsed as JSON during planning (docs/DOCTEST_BLOCK_FORMATS.md
+    // `json expected`). A malformed one used to run the command and report a
+    // plain `failed` with no diagnostic, as if the output were wrong.
+    const bad = [_][]const u8{
+        "{ \"total\": 3, }",
+        "{ total: 3 }",
+        "",
+        "[1, 2",
+    };
+    for (bad) |body| {
+        var rec = Recorder{ .out = ok("{\"total\": 3}\n") };
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\nzentinel version\n```\n\n```json expected subset\n{s}\n```\n", .{body});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        try expectEqual(@as(usize, 1), out.report.cases.len);
+        const c = out.report.cases[0];
+        try expectEqual(dreport.Status.invalid, c.status);
+        try expectEqualStrings("ZNTL_DOCTEST_INVALID_BLOCK", c.diagnostics[0].code);
+        try expect(std.mem.find(u8, c.diagnostics[0].message, "not valid JSON") != null);
+        try expectEqual(@as(usize, 0), rec.calls);
+        try expectEqual(@as(u8, 1), out.exit_code);
+    }
+
+    // Valid JSON, including a bare scalar, is still matched normally.
+    for ([_][]const u8{ "{ \"total\": 3 }", "3" }) |body| {
+        var rec = Recorder{ .out = ok("{\"total\": 3}\n") };
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\nzentinel version\n```\n\n```json expected subset\n{s}\n```\n", .{body});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        try expect(out.report.cases[0].status != .invalid);
+        try expectEqual(@as(usize, 1), rec.calls);
+    }
+}
+
 // --- CLI command policy ----------------------------------------------------
 
 test "a multi-line bash cli block is rejected instead of embedding a newline in argv" {
@@ -445,6 +483,70 @@ test "a rejected CLI command records no command evidence" {
     try expect(std.mem.find(u8, json, "\"argv\": []") == null);
 }
 
+test "a CLI doctest path argument that leaves the project copy is rejected and never run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `--root ../../../../..` from the copy under .zig-cache/zentinel/doctest/
+    // named the real project, so `run --output README.md` overwrote the
+    // repository's README with a report while the case passed.
+    const escapes = [_][]const u8{
+        "zentinel --root ../../../../.. run --output README.md",
+        "zentinel run --output /tmp/report.json",
+        "zentinel --config ../zentinel.toml check",
+        "zentinel run --root=../..",
+        "zentinel doctest --file docs/../../x.md",
+        "zentinel explain m_1 --input-report \"..\\\\..\\\\report.json\"",
+        "zentinel run --scope-files src/a.zig,../b.zig",
+        "zentinel run --scope-files src/a.zig,/etc/b.zig",
+        "zentinel run --output \"C:\\\\report.json\"",
+        "zentinel run --output C:report.json",
+        "zentinel run --output \"\\\\\\\\server\\\\share\\\\r.json\"",
+        "zentinel doctest suggest ../docs/x.md",
+    };
+    for (escapes) |line| {
+        var rec = Recorder{};
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\n{s}\n```\n", .{line});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        const c = out.report.cases[0];
+        expectEqual(dreport.Status.invalid, c.status) catch |err| {
+            std.debug.print("not rejected: {s}\n", .{line});
+            return err;
+        };
+        try expectEqualStrings(drunner.command_rejected_code, c.diagnostics[0].code);
+        expect(std.mem.find(u8, c.diagnostics[0].message, "project copy") != null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ line, c.diagnostics[0].message });
+            return err;
+        };
+        try expectEqual(@as(usize, 0), rec.calls);
+        try expectEqual(@as(usize, 0), plans.materialized);
+        try expect(c.command == null);
+    }
+
+    // Paths that stay inside the copy, and arguments that only look like
+    // paths, still run.
+    const inside = [_][]const u8{
+        "zentinel --root . run --output out/report.json",
+        "zentinel --config ./ci/zentinel.toml check",
+        "zentinel run --scope-files src/a.zig,./src/b.zig",
+        "zentinel run --diff HEAD~1",
+        "zentinel doctest --case docs/x.md:3",
+        "zentinel run --root=sub/dir",
+    };
+    for (inside) |line| {
+        var rec = Recorder{};
+        var plans = Plans{};
+        const src = try std.fmt.allocPrint(a, "```bash cli\n{s}\n```\n", .{line});
+        const out = try runDoc(a, &rec, &plans, "doc.md", src);
+        expectEqual(dreport.Status.passed, out.report.cases[0].status) catch |err| {
+            std.debug.print("rejected: {s}\n", .{line});
+            return err;
+        };
+        try expectEqual(@as(usize, 1), rec.calls);
+    }
+}
+
 test "nested doctest runs are refused only for the routes that execute examples" {
     try expect(dc.nestedRunRejected(.parse, true));
     try expect(dc.nestedRunRejected(.mutate, true));
@@ -454,6 +556,69 @@ test "nested doctest runs are refused only for the routes that execute examples"
     try expect(!dc.nestedRunRejected(.suggest, true));
     try expect(!dc.nestedRunRejected(.explain_survivor, true));
     try expectEqualStrings("ZENTINEL_DOCTEST_ACTIVE", dc.active_env_var);
+}
+
+// --- report determinism ----------------------------------------------------
+
+/// Executor that prints what a panicking `zig test` prints: the absolute path
+/// of the workspace it ran in (which holds the run id), the OS thread id, a
+/// stack-frame address and the test runner's random seed.
+const PanicExec = struct {
+    root: []const u8,
+    tid: []const u8,
+    seed: []const u8,
+    arena: std.mem.Allocator,
+
+    fn run(ctx: *anyopaque, inv: Invocation) proc.RawOutcome {
+        const self: *PanicExec = @ptrCast(@alignCast(ctx));
+        const err = std.fmt.allocPrint(self.arena, "1/1 doctest.test.oob...thread {s} panic: index out of bounds: index 5, len 2\n" ++
+            "{s}/{s}/src/doctest.zig:2:46: 0x124eee7 in idx (doctest.zig)\n" ++
+            "error: the following test command terminated with signal ABRT:\n" ++
+            ".zig-cache/o/fc792cb4fab76245b5b52687c6cd2b5f/test --seed=0x{s}\n", .{ self.tid, self.root, inv.cwd, self.seed }) catch unreachable;
+        const out = std.fmt.allocPrint(self.arena, "wrote {s}/{s}/out.txt\n", .{ self.root, inv.cwd }) catch unreachable;
+        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = out, .stderr = err };
+    }
+};
+
+test "regression: an ordinary doctest report is the same on every run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The report kept the absolute workspace path (with the run id) in the raw
+    // excerpts, and the thread id and test-runner seed in every excerpt, so
+    // two runs of one document never produced the same report.
+    const src =
+        "```zig test\nconst std = @import(\"std\");\ntest \"oob\" {}\n```\n\n" ++
+        "```text output contains\nnever printed\n```\n";
+    const runs = [_]struct { root: []const u8, run_id: []const u8, tid: []const u8, seed: []const u8 }{
+        .{ .root = "/home/dev/proj", .run_id = "doctest_run_18f_00aa11bb22cc33dd", .tid = "9249", .seed = "5e469035" },
+        .{ .root = "/srv/ci/build-77/checkout", .run_id = "doctest_run_1a0_99ee88dd77cc66bb", .tid = "131", .seed = "68186afe" },
+    };
+    var cases_json: [runs.len][]const u8 = undefined;
+    for (runs, 0..) |r, i| {
+        var exec = PanicExec{ .root = r.root, .tid = r.tid, .seed = r.seed, .arena = a };
+        var plans = Plans{};
+        var o = obs();
+        o.run_id = r.run_id;
+        o.project_root_abs = r.root;
+        const deps: dc.Deps = .{
+            .executor = .{ .ctx = &exec, .runFn = PanicExec.run },
+            .provider = .{ .ctx = &plans, .materializeFn = Plans.materialize, .releaseFn = Plans.release },
+        };
+        const out = try dc.run(a, .{ .format = .json }, "doc.md", src, o, deps);
+        try expectEqual(dreport.Status.failed, out.report.cases[0].status);
+        var rep = out.report;
+        rep.run.id = "<run-id>";
+        const json = try dreport.toJson(a, rep);
+        for ([_][]const u8{ r.root, r.run_id, r.tid, r.seed }) |volatile_text| {
+            if (std.mem.find(u8, json, volatile_text) != null) {
+                std.debug.print("report still holds `{s}`:\n{s}\n", .{ volatile_text, json });
+                return error.TestUnexpectedResult;
+            }
+        }
+        cases_json[i] = json;
+    }
+    try expectEqualStrings(cases_json[0], cases_json[1]);
 }
 
 // --- report conformance ----------------------------------------------------
@@ -536,4 +701,24 @@ test "the documentation path is normalized to one spelling" {
     try expectEqualStrings("docs/x.md", try dc.normalizeDocPath(a, "docs/x.md"));
     try expectEqualStrings("/abs/x.md", try dc.normalizeDocPath(a, "/abs//x.md"));
     try expectEqualStrings("../x.md", try dc.normalizeDocPath(a, "../x.md"));
+}
+
+test "regression: a --case source ref selects the case however its file part is spelled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rec = Recorder{ .out = ok("") };
+    var plans = Plans{};
+    const src = "```bash cli\nzentinel version\n```\n\n```bash cli case:second\nzentinel version\n```\n";
+    const doc = [_]dc.Doc{.{ .file = "docs/x.md", .source = src }};
+    // `--file ./docs/x.md` and `docs/x.md` name one document, so the case's
+    // own `source_ref` (docs/x.md:5:second) must be reachable through the
+    // same spellings. The file part was compared byte for byte, so
+    // `./docs/x.md:5` was "case not found".
+    for ([_][]const u8{ "./docs/x.md:5", "docs//x.md:5", "docs/./x.md:5:second" }) |ref| {
+        const out = try dc.runDocs(a, .{ .format = .json, .case_ref = ref }, &doc, obs(), depsOf(&rec, &plans));
+        try expectEqual(@as(u64, 1), out.report.summary.total);
+        try expectEqualStrings("docs/x.md:5:second", out.report.cases[0].source_ref);
+    }
+    try std.testing.expectError(error.CaseNotFound, dc.runDocs(a, .{ .case_ref = "./docs/x.md:3" }, &doc, obs(), depsOf(&rec, &plans)));
 }

@@ -126,10 +126,10 @@ Rules:
 - Supported doctest fences use exactly three or four backticks.
 - the opening fence info string is split into language plus tags
 - a fence opens only at the start of a line (after optional indentation) and its info string contains no backtick, so an inline code span is never a fence
-- indentation outside fences is ignored; the indentation of the opening fence is removed from each content line
+- indentation outside fences is ignored; the indentation of the opening fence is removed from each content line. A fence that starts a list item's line takes the item's content indentation (marker plus spaces) as its indentation
 - apart from that de-indentation, fenced content is preserved exactly before normalization
 - `~~~` fences are code fences but never doctests; fences inside blockquotes are not supported; fences inside HTML comments are ignored
-- malformed fences (unterminated, mismatched fence length, unsupported tags or tag combinations, a doctest-tagged `~~~` or blockquoted fence) are reported as invalid doctest cases
+- malformed fences (unterminated, mismatched fence length, unsupported tags or tag combinations, a doctest-tagged `~~~` or blockquoted fence, an info-less stray fence that would hide a doctest fence) are reported as invalid doctest cases
 
 The parser must preserve:
 
@@ -171,7 +171,7 @@ Grouping rules:
 2. Without a label, an executable block may consume immediately following expectation blocks.
 3. A Markdown heading (ATX or setext) ends implicit grouping, and so does any other fenced block. An expectation block is never attached across a heading.
 4. Ambiguous grouping is an extraction error.
-5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples. Duplicate labels in one file are an extraction error too.
+5. Duplicate unlabeled cases in one file with the same case kind, normalized grouping metadata, and grouped-block content hash are an extraction error. Add explicit labels to distinguish intentionally repeated examples. Duplicate labels in one file are an extraction error too, counting producers that are invalid for another reason.
 
 Every extraction error is reported as an invalid case (see "Extraction Pipeline").
 
@@ -216,12 +216,12 @@ Rules:
 - workspace name is derived from durable case ID, block content hash, Zig version, and doctest engine version
 - a Zig case's command runs with the workspace as its working directory, so its recorded `argv` and its diagnostics use the stable path `src/doctest.zig`
 - a CLI case's workspace is a copy of the project tree without `.zig-cache`, `zig-out` and `.git`; the command runs at its root
-- original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy
+- original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy, and a CLI example with a path argument that would leave the copy (absolute, drive-prefixed, or with a `..` segment, such as `--root ../../..`) is rejected before it runs
 - a workspace is removed as soon as its case has run, and the run removes its `<run-id>` directory when it ends; it never removes the shared `.zig-cache/zentinel/doctest/` parent or another run's directory. A run that is killed leaves its directory behind; it is safe to delete.
 - generated workspaces are safe to delete
 - absolute paths are normalized out of snapshots: the workspace path becomes `<workspace>` for a Zig case and `<project>` for a CLI case
 - symlink escape rules from `docs/SANDBOX_SECURITY.md` apply to creation and to cleanup: a workspace path that leaves the project root through a symlink is neither written nor deleted, and the case is `invalid` with `ZNTL_DOCTEST_WORKSPACE_FAILED`
-- every process a doctest spawns runs with the minimal command environment plus `ZENTINEL_DOCTEST_ACTIVE`, which makes a nested `zentinel doctest` refuse to start
+- every process a doctest spawns runs with the minimal command environment plus `ZENTINEL_DOCTEST_ACTIVE`, which makes a nested `zentinel doctest` refuse to start; the minimal environment keeps the marker whenever zentinel has it, so it also reaches the test commands of a `zentinel run` started from a CLI doctest
 
 ## Zig Compiler Integration
 
@@ -249,6 +249,7 @@ Doctest snapshots normalize:
 
 - absolute paths
 - temp workspace names
+- run ids, panic thread ids, the test runner's seed, and stack-frame addresses
 - durations
 - Zig cache paths
 - line endings
@@ -331,7 +332,7 @@ Cache entries must not store:
 1. Runs normal doctests, reports them, and exits `1` if one fails or is invalid.
 2. Selects the `zig test` cases that passed, and validates `zig before`/`zig after` pairs.
 3. Generates mutants for the selected snippets.
-4. Executes the doctest assertions against each mutant, in its own generated workspace under the run directory.
+4. Executes the doctest assertions against each mutant, in its own generated workspace under the run directory, then matches a passing mutant's output against the case's expectation blocks with the ordinary matcher; a mismatch kills the mutant.
 5. Reports killed/survived doctest mutants next to the ordinary entries.
 
 The mutation-aware path must use the shared `Mutant` model and normal result semantics. It must not create a separate mutation truth system.

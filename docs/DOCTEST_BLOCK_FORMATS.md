@@ -47,6 +47,8 @@ Tag rules (a fence that breaks one is an `invalid` case, never silently treated 
 - longer backtick fences are documentation-only until a future task explicitly extends parser support
 - a fence opens only when the backticks start the line (after optional indentation) and the info string contains no backtick, so an inline code span such as `` ```zig test`` `` in prose is not a fence
 - indentation before a fence is ignored, whatever its depth (a fence inside a list item is still a fence). The same amount of leading whitespace, at most, is removed from each content line.
+- a fence may also start a list item's line (`- ```zig test`, after `-`, `*`, `+`, `1.` or `1)` and at least one space). The marker and the spaces after it count as the fence's indentation, so the item's content indentation is removed from each content line, as CommonMark does. A list-item line never closes a fence.
+- a fence with no info string that encloses a line opening a doctest fence at least as long as itself is `invalid`: it is a stray closing fence whose opener was not recognized, and as documentation it would hide that doctest. The line is reported and parsing continues right after it, so the doctests below still run. A longer info-less fence that shows a shorter doctest fence as an example is documentation.
 - apart from that de-indentation, content is preserved exactly before normalization
 - a fence inside a blockquote (`>`) is not supported: one that carries doctest tags is `invalid`
 - fences inside an HTML comment (`<!-- ... -->`) are ignored
@@ -221,7 +223,7 @@ Semantics:
 Execution:
 
 - no direct execution
-- parses as JSON during doctest planning
+- parses as JSON during doctest planning: a block that is not valid JSON makes its case `invalid` with `ZNTL_DOCTEST_INVALID_BLOCK` (`json expected block is not valid JSON`), and the producer is not run
 
 Matching:
 
@@ -407,7 +409,12 @@ All doctest matching applies:
 - forward slash `/` is the canonical path separator in normalized output; backslash path separators are NOT converted (content such as regex escapes may legitimately contain backslashes, and the temp-directory matchers are Unix-only)
 - project root replaced with `<project>`
 - temporary directories replaced with `<tmp>`: an absolute path that starts with `/tmp/`, `/var/folders/` or `/private/var/folders/`. A relative or project path that merely contains a `tmp` component (`src/tmp/a.zig`, `<project>/tmp/a.zig`) is left alone.
-- duration values replaced with `<duration>`
+- duration values replaced with `<duration>`: an integer or decimal count of `ns`, `us` or `ms` (`12ms`, `1.25ms`), or a decimal count of seconds (`1.5s`), standing as its own word (not after a letter, digit, `_` or `.`, and not followed by a letter, digit or `_`). A whole number followed by `s` (`5s`, `1990s`) is kept, because it is as likely a count or a decade as a time, and so is a version such as `0.17.1s`; match a whole-second timing with a `regex` expectation.
 - run IDs replaced with `<run-id>`: a whole `doctest_run_...` id, and a mutation run id of the form `run_<hex>_<16 hex>`
+- a panic header's thread id replaced with `<tid>`: `thread 9249 panic:` becomes `thread <tid> panic:`
+- the Zig test runner's random seed replaced with `<seed>`: `--seed=0x5e469035` becomes `--seed=<seed>`
+- a stack-trace frame address replaced with `0x<addr>`: `: 0x124eee7 in idx` becomes `: 0x<addr> in idx`. Other hex values are kept.
 - generated doctest workspace paths replaced with `.zig-cache/zentinel/doctest/<workspace>`
 - ANSI color escape sequences are always stripped
+
+Nothing else is rewritten. A date, an ISO timestamp, or any other number a program prints is part of its output; match a value that changes between runs with a `regex` or `contains` expectation.
