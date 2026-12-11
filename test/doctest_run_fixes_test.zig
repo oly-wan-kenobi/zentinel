@@ -520,6 +520,69 @@ test "nested doctest runs are refused only for the routes that execute examples"
     try expectEqualStrings("ZENTINEL_DOCTEST_ACTIVE", dc.active_env_var);
 }
 
+// --- report determinism ----------------------------------------------------
+
+/// Executor that prints what a panicking `zig test` prints: the absolute path
+/// of the workspace it ran in (which holds the run id), the OS thread id, a
+/// stack-frame address and the test runner's random seed.
+const PanicExec = struct {
+    root: []const u8,
+    tid: []const u8,
+    seed: []const u8,
+    arena: std.mem.Allocator,
+
+    fn run(ctx: *anyopaque, inv: Invocation) proc.RawOutcome {
+        const self: *PanicExec = @ptrCast(@alignCast(ctx));
+        const err = std.fmt.allocPrint(self.arena, "1/1 doctest.test.oob...thread {s} panic: index out of bounds: index 5, len 2\n" ++
+            "{s}/{s}/src/doctest.zig:2:46: 0x124eee7 in idx (doctest.zig)\n" ++
+            "error: the following test command terminated with signal ABRT:\n" ++
+            ".zig-cache/o/fc792cb4fab76245b5b52687c6cd2b5f/test --seed=0x{s}\n", .{ self.tid, self.root, inv.cwd, self.seed }) catch unreachable;
+        const out = std.fmt.allocPrint(self.arena, "wrote {s}/{s}/out.txt\n", .{ self.root, inv.cwd }) catch unreachable;
+        return .{ .exit_code = null, .timed_out = false, .crashed = true, .duration_ms = 0, .stdout = out, .stderr = err };
+    }
+};
+
+test "regression: an ordinary doctest report is the same on every run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The report kept the absolute workspace path (with the run id) in the raw
+    // excerpts, and the thread id and test-runner seed in every excerpt, so
+    // two runs of one document never produced the same report.
+    const src =
+        "```zig test\nconst std = @import(\"std\");\ntest \"oob\" {}\n```\n\n" ++
+        "```text output contains\nnever printed\n```\n";
+    const runs = [_]struct { root: []const u8, run_id: []const u8, tid: []const u8, seed: []const u8 }{
+        .{ .root = "/home/dev/proj", .run_id = "doctest_run_18f_00aa11bb22cc33dd", .tid = "9249", .seed = "5e469035" },
+        .{ .root = "/srv/ci/build-77/checkout", .run_id = "doctest_run_1a0_99ee88dd77cc66bb", .tid = "131", .seed = "68186afe" },
+    };
+    var cases_json: [runs.len][]const u8 = undefined;
+    for (runs, 0..) |r, i| {
+        var exec = PanicExec{ .root = r.root, .tid = r.tid, .seed = r.seed, .arena = a };
+        var plans = Plans{};
+        var o = obs();
+        o.run_id = r.run_id;
+        o.project_root_abs = r.root;
+        const deps: dc.Deps = .{
+            .executor = .{ .ctx = &exec, .runFn = PanicExec.run },
+            .provider = .{ .ctx = &plans, .materializeFn = Plans.materialize, .releaseFn = Plans.release },
+        };
+        const out = try dc.run(a, .{ .format = .json }, "doc.md", src, o, deps);
+        try expectEqual(dreport.Status.failed, out.report.cases[0].status);
+        var rep = out.report;
+        rep.run.id = "<run-id>";
+        const json = try dreport.toJson(a, rep);
+        for ([_][]const u8{ r.root, r.run_id, r.tid, r.seed }) |volatile_text| {
+            if (std.mem.find(u8, json, volatile_text) != null) {
+                std.debug.print("report still holds `{s}`:\n{s}\n", .{ volatile_text, json });
+                return error.TestUnexpectedResult;
+            }
+        }
+        cases_json[i] = json;
+    }
+    try expectEqualStrings(cases_json[0], cases_json[1]);
+}
+
 // --- report conformance ----------------------------------------------------
 
 test "non-UTF-8 output is stored as strings, never as byte arrays" {

@@ -411,5 +411,8 @@ All doctest matching applies:
 - temporary directories replaced with `<tmp>`: an absolute path that starts with `/tmp/`, `/var/folders/` or `/private/var/folders/`. A relative or project path that merely contains a `tmp` component (`src/tmp/a.zig`, `<project>/tmp/a.zig`) is left alone.
 - duration values replaced with `<duration>`
 - run IDs replaced with `<run-id>`: a whole `doctest_run_...` id, and a mutation run id of the form `run_<hex>_<16 hex>`
+- a panic header's thread id replaced with `<tid>`: `thread 9249 panic:` becomes `thread <tid> panic:`
+- the Zig test runner's random seed replaced with `<seed>`: `--seed=0x5e469035` becomes `--seed=<seed>`
+- a stack-trace frame address replaced with `0x<addr>`: `: 0x124eee7 in idx` becomes `: 0x<addr> in idx`. Other hex values are kept.
 - generated doctest workspace paths replaced with `.zig-cache/zentinel/doctest/<workspace>`
 - ANSI color escape sequences are always stripped

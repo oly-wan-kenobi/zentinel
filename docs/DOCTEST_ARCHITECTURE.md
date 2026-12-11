@@ -249,6 +249,7 @@ Doctest snapshots normalize:
 
 - absolute paths
 - temp workspace names
+- run ids, panic thread ids, the test runner's seed, and stack-frame addresses
 - durations
 - Zig cache paths
 - line endings

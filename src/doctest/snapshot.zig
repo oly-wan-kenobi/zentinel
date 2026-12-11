@@ -12,6 +12,7 @@ const matcher = @import("matcher.zig");
 const runner = @import("runner.zig");
 const proc = @import("../runner.zig");
 const error_codes = @import("../error_codes.zig");
+const mutation_report = @import("../report.zig");
 
 pub const excerpt_limit = 4096;
 
@@ -76,7 +77,7 @@ pub fn compare(
         .file = file,
         .line = line,
         .expected_excerpt = try bounded(arena, expected),
-        .actual_excerpt = try bounded(arena, actual),
+        .actual_excerpt = try rawExcerpt(arena, actual),
         .normalized_expected = try bounded(arena, norm_expected),
         .normalized_actual = try bounded(arena, norm_actual),
         .diagnostic = diag,
@@ -112,6 +113,23 @@ pub fn renderDiagnostic(arena: std.mem.Allocator, r: Result) std.mem.Allocator.E
     try out.appendSlice(arena, std.mem.trimEnd(u8, r.normalized_actual, "\n"));
     try out.appendSlice(arena, "\n");
     return out.toOwnedSlice(arena);
+}
+
+/// The report's raw excerpt of captured output: machine- and run-specific
+/// text masked exactly as mutation command evidence masks it (absolute paths
+/// become `<path>`, `0x` addresses `0x<addr>`, a panic's thread id `<tid>`),
+/// then bounded. Masking first keeps the cut point independent of how long
+/// the project's absolute path is, so the excerpt is the same on every run
+/// and machine (docs/DOCTEST_SPEC.md "Doctest Reports"). Verdicts never read
+/// it: expectations are matched against the full, doctest-normalized output.
+pub fn rawExcerpt(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return bounded(arena, try mutation_report.normalizeExcerpt(arena, text));
+}
+
+/// The report's normalized excerpt: the full output after doctest
+/// normalization, then bounded.
+pub fn normalizedExcerpt(arena: std.mem.Allocator, text: []const u8, opts: normalizer.Options) std.mem.Allocator.Error![]const u8 {
+    return bounded(arena, try normalizer.normalize(arena, text, opts));
 }
 
 fn bounded(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {

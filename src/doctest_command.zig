@@ -619,10 +619,13 @@ fn runCase(
         .exit_code = cr.exit_code,
         .timed_out = cr.timed_out,
         .duration_ms = 0,
-        .stdout_excerpt = try doc_report.sanitizeUtf8(arena, cr.stdout_excerpt),
-        .stderr_excerpt = try doc_report.sanitizeUtf8(arena, cr.stderr_excerpt),
-        .normalized_stdout_excerpt = try doc_report.sanitizeUtf8(arena, try normalizer.normalize(arena, cr.stdout_excerpt, norm_opts)),
-        .normalized_stderr_excerpt = try doc_report.sanitizeUtf8(arena, try normalizer.normalize(arena, cr.stderr_excerpt, norm_opts)),
+        // Excerpts are taken from the full streams, masked or normalized
+        // first and bounded after, so neither the absolute workspace path
+        // (with its run id) nor its length reaches the report.
+        .stdout_excerpt = try doc_report.sanitizeUtf8(arena, try snap.rawExcerpt(arena, cr.stdout)),
+        .stderr_excerpt = try doc_report.sanitizeUtf8(arena, try snap.rawExcerpt(arena, cr.stderr)),
+        .normalized_stdout_excerpt = try doc_report.sanitizeUtf8(arena, try snap.normalizedExcerpt(arena, cr.stdout, norm_opts)),
+        .normalized_stderr_excerpt = try doc_report.sanitizeUtf8(arena, try snap.normalizedExcerpt(arena, cr.stderr, norm_opts)),
         .snapshot = snapshot,
         .failure_summary = failureSummary(status),
     } else null;

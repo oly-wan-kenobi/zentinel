@@ -335,6 +335,16 @@ change between minor versions; breaking changes are called out here.
   keeps the marker whenever zentinel has it, so the nested `zentinel doctest`
   refuses to start and the run's baseline fails. Outside a doctest nothing
   changes.
+- **Ordinary doctest reports are deterministic.** A failing or panicking
+  example's raw excerpts kept the absolute workspace path, run id included,
+  and every excerpt kept the panic's thread id and the Zig test runner's
+  random `--seed`, so two runs of one document never gave the same report.
+  Raw excerpts (`stdout_excerpt`, `stderr_excerpt`, `snapshot.actual_excerpt`)
+  are now masked as mutation evidence is (`<path>`, `0x<addr>`, `<tid>`),
+  and doctest normalization also rewrites `thread <tid> panic:`,
+  `--seed=<seed>` and stack-frame addresses (`: 0x<addr> in`). Every excerpt
+  is cut from the full output after masking, so its length no longer depends
+  on the project's path.
 
 ### Added
 

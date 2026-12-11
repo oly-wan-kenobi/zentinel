@@ -3,8 +3,9 @@
 // Pure, idempotent normalization of volatile doctest output before snapshot
 // matching (docs/DOCTEST_ARCHITECTURE.md "Snapshot Strategy"). It rewrites
 // absolute project paths, OS temp directories, generated workspace paths,
-// run ids (`<run-id>`), ISO timestamps, durations, ANSI color, and line endings
-// to stable placeholders, and strips trailing whitespace per line while preserving line
+// run ids (`<run-id>`), panic thread ids, the test runner's seed, stack-frame
+// addresses, ISO timestamps, durations, ANSI color, and line endings to stable
+// placeholders, and strips trailing whitespace per line while preserving line
 // order. Re-normalizing already-normalized text is a no-op.
 const std = @import("std");
 
@@ -46,6 +47,9 @@ pub fn normalize(arena: std.mem.Allocator, input: []const u8, opts: Options) std
     s = try transform(arena, s, matchTempDir);
     s = try transform(arena, s, matchWorkspace);
     s = try transform(arena, s, matchRunId);
+    s = try transform(arena, s, matchPanicThread);
+    s = try transform(arena, s, matchSeed);
+    s = try transform(arena, s, matchFrameAddress);
     s = try transform(arena, s, matchTimestamp);
     s = try transform(arena, s, matchDuration);
     s = try stripTrailingWhitespace(arena, s);
@@ -194,6 +198,49 @@ fn matchRunId(s: []const u8, i: usize) ?Match {
 
 fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
+}
+
+fn isHex(c: u8) bool {
+    return isDigit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+/// The panic header `thread <id> panic:`: the id is an OS thread id, a
+/// different number on every run. Matches the form mutation evidence masks
+/// (report.normalizeExcerpt).
+fn matchPanicThread(s: []const u8, i: usize) ?Match {
+    const lead = "thread ";
+    if (i > 0 and isIdentChar(s[i - 1])) return null;
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isDigit(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (!std.mem.startsWith(u8, s[j..], " panic:")) return null;
+    return .{ .len = j - i, .repl = "thread <tid>" };
+}
+
+/// The Zig test runner's `--seed=0x<hex>`, which it picks at random on every
+/// run and prints when a test fails or crashes.
+fn matchSeed(s: []const u8, i: usize) ?Match {
+    const lead = "--seed=0x";
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isHex(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (j < s.len and isIdentChar(s[j])) return null;
+    return .{ .len = j - i, .repl = "--seed=<seed>" };
+}
+
+/// A stack-trace frame address, `: 0x<hex> in <function>`: it depends on how
+/// the binary was linked and loaded. Only this frame shape is rewritten, so a
+/// hex value a program prints is left alone.
+fn matchFrameAddress(s: []const u8, i: usize) ?Match {
+    const lead = ": 0x";
+    if (!std.mem.startsWith(u8, s[i..], lead)) return null;
+    var j = i + lead.len;
+    while (j < s.len and isHex(s[j])) j += 1;
+    if (j == i + lead.len) return null;
+    if (!std.mem.startsWith(u8, s[j..], " in ")) return null;
+    return .{ .len = j - i, .repl = ": 0x<addr>" };
 }
 
 fn matchTimestamp(s: []const u8, i: usize) ?Match {
