@@ -83,7 +83,7 @@ Each failure mode has:
 
 **F-010. Sandbox creation failed**
 - *Phase.* Sandbox.
-- *Expected outcome.* Run stops before applying mutants. This covers the unmutated workspace copy the baseline runs in: when it cannot be created nothing can be judged, and the run exits `4` before any command is executed. That includes a `.zig-cache` (or `.zig-cache/zentinel/workspaces`) that leaves the project root through a symlink: no workspace is created and nothing is deleted through it, and the message names the link. A per-mutant workspace that cannot be created classifies that one mutant `invalid`, and a run with any `invalid` mutant exits `4`.
+- *Expected outcome.* Run stops before applying mutants. This covers the run's locked workspace container (`.zig-cache/zentinel/workspaces/<run_id>` and its `.lock` file) and the unmutated workspace copy the baseline runs in: when either cannot be created nothing can be judged, and the run exits `4` before any command is executed. That includes a `.zig-cache` (or `.zig-cache/zentinel/workspaces`) that leaves the project root through a symlink: no workspace is created and nothing is deleted through it, and the message names the link. A per-mutant workspace that cannot be created classifies that one mutant `invalid`, and a run with any `invalid` mutant exits `4`.
 - *Code/status.* `ZNTL_SANDBOX_CREATE_FAILED`.
 - *Invariants stressed.* I-007.
 - *Required test surface.* Sandbox error-path test.

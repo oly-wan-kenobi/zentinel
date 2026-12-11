@@ -689,34 +689,16 @@ fn setupWorkspaceRetrying(rt: *RunCtx, m: zentinel.mutant.Mutant, patched: []con
 /// The per-run workspace container parent: every run's `workspaceRunBase`
 /// (`.zig-cache/zentinel/workspaces/{run_id}`) is a direct child. Mirrors the
 /// `zig_cache_namespace` label in `buildObservation`.
-const workspaces_parent = ".zig-cache/zentinel/workspaces";
+const workspaces_parent = zentinel.worker_pool.workspaces_parent;
 
-/// Best-effort sweep of stale `run_*` workspace containers left by interrupted
-/// runs (a SIGINT/crash before the end-of-run `deleteTree(run_base)`), which
-/// otherwise accumulate one full-tree copy each under the controlled cache
-/// namespace. The current run's `run_id` is skipped so an in-flight sibling run
-/// is never disturbed. Every step is catch-ignored: a missing parent (first run),
-/// an unreadable entry, or a failed delete must never affect the run -- a stale
-/// dir that survives is reclaimed on a later run. Only `run_*`-prefixed children
-/// are removed, so unrelated entries under the namespace are left intact.
-///
-/// Deleting is all the sweep does, so it never follows a symlink: when any
-/// component of the workspace parent is a symlink (a `.zig-cache` linked to a
-/// shared cache outside the project), nothing is swept -- the `run_*` entries
-/// there belong to whatever the link points at, not to this project.
-fn sweepStaleRunWorkspaces(io: std.Io, root_dir: std.Io.Dir, current_run_id: []const u8) void {
-    if (zentinel.config.pathEscapesRoot(io, root_dir, workspaces_parent)) return;
-    var parent = root_dir.openDir(io, workspaces_parent, .{ .iterate = true }) catch return;
-    defer parent.close(io);
-    var it = parent.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        if (!std.mem.startsWith(u8, entry.name, "run_")) continue;
-        if (std.mem.eql(u8, entry.name, current_run_id)) continue;
-        // `entry.name` slices the iterator buffer (invalidated by the next
-        // `it.next`), so delete it immediately within this iteration.
-        parent.deleteTree(io, entry.name) catch continue;
-    }
+/// Best-effort sweep of `run_*` workspace containers abandoned by interrupted
+/// runs (a SIGINT/crash before the end-of-run release), which otherwise
+/// accumulate one full-tree copy each under the controlled cache namespace.
+/// Only containers whose run lock can be taken are removed -- their owner has
+/// exited -- so a run in progress in the same project (another shell, another
+/// CI job) keeps its workspaces. See `worker_pool.sweepStaleRunContainers`.
+fn sweepStaleRunWorkspaces(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, current_run_id: []const u8) void {
+    zentinel.worker_pool.sweepStaleRunContainers(io, gpa, root_dir, current_run_id);
 }
 
 /// Terminal `.invalid` result for a single mutant when this worker hits OOM
@@ -1389,11 +1371,33 @@ fn runRun(
         .env = &minimal_env,
         .cleanup_failures = std.atomic.Value(u32).init(0),
     };
-    // Best-effort sweep of stale `run_*` workspace containers left by interrupted
-    // runs before this run materializes its own (skips the current run_id). Done
-    // here, before the deterministic run creates any workspace, so an aborted
-    // run's full-tree copies cannot accumulate under the cache namespace.
-    sweepStaleRunWorkspaces(io, root_dir, rt.run_id);
+    // This run's workspace container, created and locked before any workspace
+    // exists and held until the end of the run: a concurrent run's sweep sees
+    // the lock and leaves every workspace in it alone. Without it no workspace
+    // can be made, so a failure stops the run (docs/FAILURE_MODES.md F-010).
+    var container = zentinel.worker_pool.RunContainer.acquire(io, gpa, root_dir, rt.run_id) catch |err| {
+        // Workspaces are never created through a symlink that leaves the project
+        // (an untrusted checkout must not direct writes elsewhere), and for the
+        // same reason nothing is cleaned up through one. Name that cause: the
+        // bare error says only that creation failed.
+        if (zentinel.config.pathEscapesRoot(io, root_dir, workspaces_parent)) {
+            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project: {s} leaves the project root through a symlink\n", .{workspaces_parent});
+            return 4;
+        }
+        try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the workspace container {s} ({s})\n", .{ workspaces_parent, @errorName(err) });
+        return 4;
+    };
+    // Released on every path out of this function; the success path below
+    // releases it itself, with accounting.
+    var container_live = true;
+    defer if (container_live) {
+        _ = container.release(io, root_dir);
+    };
+    // Best-effort sweep of `run_*` containers abandoned by interrupted runs
+    // (skips this run's own). Done before the deterministic run creates any
+    // workspace, so an aborted run's full-tree copies cannot accumulate under
+    // the cache namespace; a live run's container is locked and kept.
+    sweepStaleRunWorkspaces(io, gpa, root_dir, rt.run_id);
     const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
     const mutant_executor = zentinel.run_command.MutantRunner{ .ctx = &rt, .runFn = mutantRunFn, .runSpecsFn = mutantRunSpecsFn, .runModesFn = mutantRunModesFn };
 
@@ -1444,18 +1448,12 @@ fn runRun(
             try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project: {s} leaves the project root through a symlink\n", .{workspaces_parent});
             return 4;
         }
-        if (zentinel.worker_pool.workspaceRunBase(gpa, rt.run_id)) |run_base| {
-            root_dir.deleteTree(io, run_base) catch {};
-        } else |_| {}
         try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project ({s})\n", .{@errorName(err)});
         return 4;
     };
     rt.baseline_dir = baseline_ws.dir;
     // Released on every path out of this function: the handle first, then the
     // run container (the success path below does both itself, with accounting).
-    const run_base_path = try zentinel.worker_pool.workspaceRunBase(gpa, rt.run_id);
-    var run_base_live = true;
-    defer if (run_base_live) root_dir.deleteTree(io, run_base_path) catch {};
     var baseline_dir_open = true;
     defer if (baseline_dir_open) baseline_ws.dir.close(io);
 
@@ -1491,20 +1489,18 @@ fn runRun(
         if (executed.len != 0) explainWorkspaceOnlyFailure(&rt, executed[executed.len - 1], &copy_skips, stderr) catch {};
     }
 
-    // Remove the per-run workspace container that setupWorkspace materialized via
-    // createDirPath (.zig-cache/zentinel/workspaces/{run_id}). mutantRunSpecsFn
-    // deletes each content-addressed per-mutant leaf, but nothing removed the
-    // {run_id} parent, so every invocation leaked one stale `run_<x>` dir under
-    // the controlled cache namespace. It also holds the unmutated baseline
-    // workspace. Best-effort and counted like the per-mutant cleanup so a failure
-    // surfaces in the warning below.
+    // Remove the per-run workspace container (.zig-cache/zentinel/workspaces/
+    // {run_id}) and release its lock. mutantRunSpecsFn deletes each
+    // content-addressed per-mutant leaf; the container also holds the unmutated
+    // baseline workspace. Best-effort and counted like the per-mutant cleanup so
+    // a failure surfaces in the warning below.
     {
         baseline_ws.dir.close(io);
         baseline_dir_open = false;
-        run_base_live = false;
-        rt.root_dir.deleteTree(rt.io, run_base_path) catch {
+        container_live = false;
+        if (!container.release(rt.io, rt.root_dir)) {
             _ = rt.cleanup_failures.fetchAdd(1, .monotonic);
-        };
+        }
     }
 
     try zentinel.emitCleanupWarningIfNeeded(rt.cleanup_failures.load(.monotonic), stderr);

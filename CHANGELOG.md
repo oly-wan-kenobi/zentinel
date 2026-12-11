@@ -312,6 +312,12 @@ change between minor versions; breaking changes are called out here.
   the stub no longer tells you to add a test for a mutant that is already
   killed, and `privacy.redactions_applied` now records redactions made in
   `result.skip_reason`.
+- **Two runs in one project no longer delete each other's workspaces.** A
+  starting `run` removed every other `run_*` workspace container, including
+  one whose commands were still running, so the earlier run's baseline failed
+  or its mutants were reported (and cached) as `killed`. Each run now holds an
+  OS file lock on its container for its whole life, and a run removes only
+  containers whose lock it can take or that have no lock file.
 
 ### Added
 

@@ -147,6 +147,11 @@ pub fn run(jobs: usize, count: usize, ctx: *anyopaque, task: Task) void {
     while (j < spawned) : (j += 1) threads[j].join();
 }
 
+/// The parent of every run's workspace container. Every run's
+/// `workspaceRunBase` is a direct child, beside the lock file that marks it live
+/// (`runLockPath`).
+pub const workspaces_parent = ".zig-cache/zentinel/workspaces";
+
 /// The per-run workspace container holding every per-mutant workspace for one
 /// run: `.zig-cache/zentinel/workspaces/{run_id}`. setupWorkspace materializes it
 /// (via createDirPath of a nested `workspaceRoot`), but the per-mutant cleanup
@@ -155,7 +160,156 @@ pub fn run(jobs: usize, count: usize, ctx: *anyopaque, task: Task) void {
 /// Every `workspaceRoot` for the run is nested under it, so a single deleteTree
 /// reclaims all leaves.
 pub fn workspaceRunBase(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
-    return arena.print(".zig-cache/zentinel/workspaces/{s}", .{run_id});
+    return arena.print(workspaces_parent ++ "/{s}", .{run_id});
+}
+
+/// The lock file of run `run_id`'s container: `{workspaces_parent}/{run_id}.lock`,
+/// BESIDE the container rather than inside it, so it exists (and is held) before
+/// the container does. A container is never visible without its lock already
+/// held, which is what lets another run's sweep treat "lock can be taken" as
+/// "owner is gone".
+pub fn runLockPath(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
+    return arena.print(workspaces_parent ++ "/{s}.lock", .{run_id});
+}
+
+/// One run's workspace container, held for the run's whole life through an
+/// exclusive OS file lock (`flock` on POSIX, `LockFileEx` on Windows) on
+/// `runLockPath`. The operating system releases the lock when the process ends
+/// in any way, a crash or SIGKILL included, so "the lock can be taken" means
+/// exactly "no live run owns this container". `sweepStaleRunContainers` relies
+/// on that to remove only abandoned containers, never a sibling run's live one.
+pub const RunContainer = struct {
+    /// `workspaceRunBase(run_id)`, project-relative.
+    rel: []const u8,
+    /// `runLockPath(run_id)`, project-relative.
+    lock_rel: []const u8,
+    /// The held lock, or null where the filesystem does not support file locks.
+    /// Without a lock the container is still created and removed as usual;
+    /// another run's sweep then cannot tell it is live and leaves it alone.
+    lock: ?std.Io.File,
+
+    /// Create and lock run `run_id`'s container: first the lock file (taken
+    /// exclusively), then the container directory, so no other run can see the
+    /// directory before it is locked. Refuses a workspace parent reached through
+    /// a symlink (`config.pathEscapesRoot`), like every workspace path.
+    pub fn acquire(io: std.Io, arena: std.mem.Allocator, root_dir: std.Io.Dir, run_id: []const u8) !RunContainer {
+        if (config.pathEscapesRoot(io, root_dir, workspaces_parent)) return error.WorkspaceCreateFailed;
+        try root_dir.createDirPath(io, workspaces_parent);
+        const rel = try workspaceRunBase(arena, run_id);
+        const lock_rel = try runLockPath(arena, run_id);
+        if (config.pathEscapesRoot(io, root_dir, lock_rel)) return error.WorkspaceCreateFailed;
+        const lock: ?std.Io.File = root_dir.createFile(io, lock_rel, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.FileLocksUnsupported => blk: {
+                // Keep the file so the container is not mistaken for one left
+                // by an older zentinel; nothing holds it.
+                const plain = try root_dir.createFile(io, lock_rel, .{ .truncate = false });
+                plain.close(io);
+                break :blk null;
+            },
+            else => |e| return e,
+        };
+        errdefer if (lock) |held| {
+            root_dir.deleteFile(io, lock_rel) catch {};
+            held.close(io);
+        };
+        try root_dir.createDirPath(io, rel);
+        return .{ .rel = rel, .lock_rel = lock_rel, .lock = lock };
+    }
+
+    /// Remove the container and its lock file. The container is deleted while
+    /// the lock is still held, so no other run's sweep can race the removal;
+    /// only then is the lock released and its file removed. Returns false when
+    /// the container could not be removed (the caller counts a cleanup
+    /// failure); a later run's sweep reclaims it once the lock is gone.
+    pub fn release(self: *RunContainer, io: std.Io, root_dir: std.Io.Dir) bool {
+        var removed = true;
+        root_dir.deleteTree(io, self.rel) catch {
+            removed = false;
+        };
+        if (self.lock) |held| {
+            held.close(io);
+            self.lock = null;
+        }
+        // Another run's sweep may have taken the released lock and removed the
+        // file first; either way it is gone.
+        root_dir.deleteFile(io, self.lock_rel) catch {};
+        return removed;
+    }
+};
+
+/// Best-effort sweep of abandoned `run_*` workspace containers: those left by a
+/// run that was interrupted (SIGINT, a crash, SIGKILL) before it removed its
+/// own container, which otherwise accumulate one full-tree copy each. A
+/// container is removed only when its owner is gone:
+///
+/// - its lock file can be locked: the owning process has ended (the OS dropped
+///   its lock), so the container and the lock file are removed, while holding
+///   the lock;
+/// - it has no lock file at all: it was left by a zentinel that predates the
+///   lock, or its owner already released the lock after a failed cleanup.
+///
+/// A container whose lock is held by another process (a run in progress in the
+/// same project, from another shell or CI job) is never touched, and neither is
+/// one whose lock state cannot be determined (an unsupported or failing lock
+/// call): leaking an abandoned copy is harmless, deleting a live one turns its
+/// survivors into false kills. `current_run_id` is skipped. Every step is
+/// catch-ignored, so a sweep failure never affects the run; only `run_*`
+/// directories are considered, so unrelated entries stay intact.
+///
+/// Deleting is all the sweep does, so it never follows a symlink: when any
+/// component of the workspace parent is a symlink (a `.zig-cache` linked to a
+/// shared cache outside the project), nothing is swept -- the `run_*` entries
+/// there belong to whatever the link points at, not to this project.
+pub fn sweepStaleRunContainers(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, current_run_id: []const u8) void {
+    if (config.pathEscapesRoot(io, root_dir, workspaces_parent)) return;
+    var parent = root_dir.openDir(io, workspaces_parent, .{ .iterate = true }) catch return;
+    defer parent.close(io);
+
+    // Collect the candidates first: deleting while iterating would invalidate
+    // the iterator's buffer.
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var it = parent.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "run_")) continue;
+        if (std.mem.eql(u8, entry.name, current_run_id)) continue;
+        const kind = if (entry.kind == .unknown)
+            (parent.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
+        else
+            entry.kind;
+        if (kind != .directory) continue;
+        const name = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, name) catch {
+            gpa.free(name);
+            return;
+        };
+    }
+
+    var lock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (names.items) |name| {
+        const lock_name = std.fmt.bufPrint(&lock_buf, "{s}.lock", .{name}) catch continue;
+        const lock = parent.openFile(io, lock_name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            // No lock file: nobody can own this container.
+            error.FileNotFound => {
+                parent.deleteTree(io, name) catch {};
+                continue;
+            },
+            // Held by a live run (WouldBlock), or undeterminable: leave it.
+            else => continue,
+        };
+        // The container goes while the lock is held; the lock file after it is
+        // closed (Windows cannot delete a file that is still open).
+        parent.deleteTree(io, name) catch {};
+        lock.close(io);
+        parent.deleteFile(io, lock_name) catch {};
+    }
 }
 
 /// Dedicated, content-addressed writable workspace root for one mutant run,

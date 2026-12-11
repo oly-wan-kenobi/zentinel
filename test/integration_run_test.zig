@@ -1922,3 +1922,87 @@ test "regression: a .zig-cache symlink that leaves the project stops the run and
     }
     try expectEqual(@as(usize, 1), entries);
 }
+
+// --- Concurrent runs in one project -----------------------------------------------
+
+/// Poll until `path` exists under `dir`, or fail after `limit_ms`.
+fn waitForFile(io: std.Io, dir: std.Io.Dir, path: []const u8, limit_ms: u32) !void {
+    var waited: u32 = 0;
+    while (waited < limit_ms) : (waited += 50) {
+        if (dir.access(io, path, .{})) |_| return else |_| {}
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.MarkerNeverAppeared;
+}
+
+// A starting run used to delete every other `run_*` workspace container,
+// including one whose commands were still running in it. The first run's
+// commands then failed in a deleted directory: its baseline failed, or its
+// mutants were reported `killed` and the false kills were cached.
+test "regression: a second run in the same project leaves the first run's workspaces alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "signals");
+    var project = try tmp.dir.openDir(io, "project", .{ .iterate = true });
+    defer project.close(io);
+
+    // The first run's suite says it has started, waits for the go-ahead, then
+    // reads a file from its working directory. Its result does not depend on
+    // the mutation, so its one mutant survives -- unless the workspace it runs
+    // in disappears underneath it.
+    const started = try absTmpPath(a, tmp, "signals/started");
+    const go = try absTmpPath(a, tmp, "signals/go");
+    try writeScriptProject(a, io, project, try a.print(
+        \\touch "{s}"
+        \\while [ ! -f "{s}" ]; do sleep 0.05; done
+        \\test -f data.txt
+        \\
+    , .{ started, go }), 120000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "x\n" });
+    // The second run uses a suite that finishes at once.
+    try project.writeFile(io, .{ .sub_path = "quick.toml", .data = "[project]\nname = \"q\"\n\n[mutators]\nenabled = [\"arithmetic_add_sub\"]\n\n[test]\ncommands = [\"true\"]\nselection = \"all\"\n" });
+
+    const exe = try exePath(a);
+    var first = try std.process.spawn(io, .{
+        .argv = &.{ exe, "run", "--quiet", "--output", "first.json" },
+        .cwd = .{ .dir = project },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    // Whatever happens, let the first run finish and reap it.
+    defer if (!reaped) {
+        tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" }) catch {};
+        _ = first.wait(io) catch {};
+    };
+
+    // The first run's baseline is now running inside its workspace container.
+    try waitForFile(io, tmp.dir, "signals/started", 60_000);
+
+    // A complete second run in the same project, while the first is in flight.
+    const second = try std.process.run(a, io, .{
+        .argv = &.{ exe, "--config", "quick.toml", "run", "--quiet", "--output", "second.json" },
+        .cwd = .{ .dir = project },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(second, 0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" });
+    const term = try first.wait(io);
+    reaped = true;
+    try expect(term == .exited);
+    const bytes = try project.readFileAlloc(io, "first.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try expectEqualStrings("passed", baselineCommand(report).get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(report));
+    try expectEqual(@as(u8, 0), term.exited);
+}

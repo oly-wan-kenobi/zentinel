@@ -73,6 +73,7 @@ Rules:
 
 - workspace paths are not included raw in stable snapshots
 - workspaces are content-isolated by mutant/run identifier
+- every `run` keeps its workspaces in one run container, `.zig-cache/zentinel/workspaces/<run_id>/`, and holds an exclusive OS file lock on `.zig-cache/zentinel/workspaces/<run_id>.lock` from before the container exists until after it is removed. At start, a run removes the `run_*` containers of runs that ended without cleaning up (SIGINT, a crash, SIGKILL): those whose lock it can take, and those with no lock file at all. A container whose lock another process holds belongs to a run in progress and is never touched, so two runs in one project (two shells, two CI jobs) do not delete each other's workspaces. Where the filesystem does not support file locks, a run still uses and removes its own container but cannot tell another run's container is abandoned, and leaves it in place
 - concurrent workers use distinct writable workspace directories
 - local `.zig-cache` and `zig-out` writes are isolated or namespaced per worker or mutant
 - shared Zig compiler cache use is allowed only for content-addressed cache entries that cannot be corrupted by concurrent writes
