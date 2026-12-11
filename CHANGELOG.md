@@ -115,6 +115,8 @@ change between minor versions; breaking changes are called out here.
   `errdefer { // nothing }` and `orelse unreachable // why` were compared to
   the replacement with whitespace stripped but comments kept, so they yielded
   a mutant that changed nothing. Sites are now compared token by token.
+- **A source file of exactly 64 MiB is read.** The documented limit is "at
+  most 64 MiB", but the reader failed once it reached the limit.
 - **Arithmetic mutants carry their equivalent risks.** `arithmetic_add_sub`
   and `arithmetic_mul_div` left `equivalent_risks` empty although
   docs/MUTATOR_SPEC.md lists them (`a + 0`, `a * 1`, ...); both backends now

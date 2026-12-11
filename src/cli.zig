@@ -13,13 +13,16 @@ const exec = @import("zentinel_exec");
 const config_path = zentinel.config_default_path;
 const read_limit = std.Io.Limit.limited(1 << 20);
 
-/// Upper bound for ONE project source file read into memory. Deliberately far
-/// above `read_limit` (which sizes config and manifest reads): generated tables
-/// and amalgamated sources of several MiB are ordinary Zig, and a file that
-/// `check` accepts must not abort `run`/`list-mutants`. The bound only keeps a
-/// pathological input from exhausting memory.
+/// Upper bound for ONE project source file read into memory, inclusive: a file
+/// of exactly 64 MiB is read. Deliberately far above `read_limit` (which sizes
+/// config and manifest reads): generated tables and amalgamated sources of
+/// several MiB are ordinary Zig, and a file that `check` accepts must not abort
+/// `run`/`list-mutants`. The bound only keeps a pathological input from
+/// exhausting memory.
 const source_read_limit_bytes: usize = 64 << 20;
-const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes);
+/// `readFileAlloc` fails once its limit is reached, not only when it is
+/// exceeded, so the reader's limit sits one byte above the inclusive bound.
+const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes + 1);
 
 /// Print `ZNTL_BACKEND_PARSE_ERROR` for the first source file the backend
 /// refused, with the location and label of its first diagnostic. A file nested
