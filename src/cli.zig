@@ -3140,7 +3140,9 @@ fn runDoctestMutate(
         return 2;
     }
     if (std.Io.Dir.path.dirname(out_path)) |parent| root_dir.createDirPath(io, parent) catch {};
-    root_dir.writeFile(io, .{ .sub_path = out_path, .data = json }) catch |err| {
+    // Replaced whole or not at all, like the run reports: `doctest
+    // explain-survivor` must never read a half-written report.
+    writeFileAtomic(gpa, io, root_dir, out_path, json) catch |err| {
         try stderr.print("error: could not write doctest mutation report to {s}: {s}\n", .{ out_path, @errorName(err) });
         return 2;
     };

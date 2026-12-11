@@ -118,7 +118,7 @@ pub const Report = struct {
 };
 
 pub fn toJson(arena: std.mem.Allocator, r: Report) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, r, .{ .whitespace = .indent_2 });
+    return report.jsonAlloc(arena, r, .{ .whitespace = .indent_2 });
 }
 
 /// Run the experimental mutation pass over a fixture doc. Only `zig test`
@@ -771,7 +771,7 @@ pub fn stableMutationCases(
 }
 
 pub fn stableToJson(arena: std.mem.Allocator, r: StableReport) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, r, .{ .whitespace = .indent_2 });
+    return report.jsonAlloc(arena, r, .{ .whitespace = .indent_2 });
 }
 
 /// Produce the persistable stable mutation-aware doctest report JSON for one doc:

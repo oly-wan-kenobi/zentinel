@@ -130,7 +130,7 @@ When code, tests, or docs cite an invariant, use the exact number, for example:
 - *Enforcement.* `docs/SCHEMA_REGISTRY.md` and the JSON schemas under `schemas/`.
 - *Failure mode.* A report cannot be safely consumed by future agents.
 
-**I-015.** Snapshot outputs normalize absolute paths, durations, timestamps, and nondeterministic ordering.
+**I-015.** Snapshot outputs normalize absolute paths, durations, and nondeterministic ordering, exactly as the doctest normalization rules list them (docs/DOCTEST_BLOCK_FORMATS.md, Normalization Rules); any other value that changes between runs, such as a date or timestamp, is matched with a `regex` or `contains` expectation rather than rewritten.
 - *Rationale.* Snapshots are tests only if they are stable across machines.
 - *Status.* documented.
 - *Enforcement.* Snapshot tests and review.

@@ -102,6 +102,14 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **Doctest reports are valid UTF-8, and the `--mutate` report is written
+  atomically.** A documentation file name, command, diagnostic or captured
+  output holding a byte that is not UTF-8 made `zentinel doctest --format
+  json` and `doctest --mutate` write that string as an array of numbers,
+  which the doctest report schema rejects. Every string is now written with
+  U+FFFD in place of such a byte, as in the mutation report. The `--mutate`
+  report file is replaced through a temporary file and a rename, so
+  `doctest explain-survivor` never reads a half-written report.
 - **A command ends when its direct process exits.** A descendant that kept
   writing to the inherited output (a helper loop left running by a test
   script) held the command open until its timeout, so a command that had

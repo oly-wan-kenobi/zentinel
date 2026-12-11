@@ -23,6 +23,7 @@ const doc_report = @import("doctest/report.zig");
 const mutation = @import("doctest/mutation_experiment.zig");
 const mutator_doctest = @import("doctest/mutator_doctest.zig");
 const error_codes = @import("error_codes.zig");
+const core_report = @import("report.zig");
 
 pub const Format = enum { text, json };
 
@@ -525,7 +526,7 @@ pub fn runMutate(
 }
 
 pub fn mutateToJson(arena: std.mem.Allocator, report: MutateReport) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
+    return core_report.jsonAlloc(arena, report, .{ .whitespace = .indent_2 });
 }
 
 fn runCase(

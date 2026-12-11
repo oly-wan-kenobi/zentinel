@@ -468,7 +468,7 @@ Minimal valid JSON shape:
 }
 ```
 
-Report field rules:
+Report field rules (every string in the report is valid UTF-8: a byte of a file name, command, diagnostic or captured output that is not part of a valid UTF-8 sequence is written as U+FFFD, as in the mutation report, `docs/REPORT_FORMAT.md`, Text Encoding):
 
 | Field | Rule |
 | --- | --- |

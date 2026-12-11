@@ -276,6 +276,13 @@ fn validUtf8Value(arena: std.mem.Allocator, value: anytype, changed: *bool) std.
             changed.* = true;
             return c;
         },
+        .@"union" => |info| {
+            if (info.tag_type == null) @compileError("toValidUtf8: unsupported untagged union " ++ @typeName(T));
+            // A tagged union: clean the active payload, keep the tag.
+            switch (value) {
+                inline else => |payload, tag| return @unionInit(T, @tagName(tag), try validUtf8Value(arena, payload, changed)),
+            }
+        },
         else => @compileError("toValidUtf8: unsupported type " ++ @typeName(T)),
     }
 }

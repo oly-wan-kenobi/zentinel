@@ -10,6 +10,7 @@ const std = @import("std");
 const case_mod = @import("case.zig");
 const runner = @import("runner.zig");
 const matcher = @import("matcher.zig");
+const core_report = @import("../report.zig");
 
 pub const schema_version = "zentinel.doctest.report.v1";
 
@@ -146,8 +147,11 @@ pub fn sanitizeUtf8(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocat
     return out.toOwnedSlice(arena);
 }
 
+/// Every string is written as UTF-8, like the mutation report
+/// (`report.jsonAlloc`): a file name, diagnostic or command holding other bytes
+/// would otherwise become an array of integers.
 pub fn toJson(arena: std.mem.Allocator, report: Report) std.mem.Allocator.Error![]u8 {
-    return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
+    return core_report.jsonAlloc(arena, report, .{ .whitespace = .indent_2 });
 }
 
 // --- Summary + ordering ----------------------------------------------------
