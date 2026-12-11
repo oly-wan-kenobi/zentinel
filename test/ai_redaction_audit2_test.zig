@@ -73,6 +73,13 @@ test "redaction stays linear on runs that the sk- and JWT matchers reject" {
         try repeat(a, "ghp_", n),
         try repeat(a, "xoxb-", n),
         try repeat(a, "AIza-", n),
+        // Label rules that scan a value before rejecting it.
+        try repeat(a, "token:(", n),
+        try repeat(a, "token:.", n),
+        try repeat(a, "token:/", n),
+        try repeat(a, "token:{", n),
+        try std.mem.concat(a, u8, &.{ "token: ", try repeat(a, "token:x", n), "," }),
+        try std.mem.concat(a, u8, &.{ "token = ", try repeat(a, "x", n), " more" }),
     };
     for (inputs) |input| {
         const start = std.Io.Clock.Timestamp.now(io, .awake);
@@ -284,5 +291,133 @@ test "explain does not leak the head of a token the report's excerpt cut" {
         const rendered = try render(a, prompt);
         try expect(std.mem.find(u8, rendered, "ghp_ABC") == null);
         try expect(std.mem.find(u8, rendered, "\"secret_value\"") != null);
+    }
+}
+
+// --- 6.3: the same credential is redacted in every field and every shape ----
+
+fn redactText(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var log = context.RedactionLog.init(a);
+    return context.redactField(a, text, &command.default_redact_patterns, &log);
+}
+
+test "common credential shapes are redacted and the key, flag or scheme kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_][2][]const u8{
+        // An HTTP auth header: the scheme word stays, the credential goes,
+        // whatever labels are configured.
+        .{ "Authorization: Bearer s3cr3tC", "Authorization: Bearer [REDACTED]" },
+        .{ "Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [REDACTED]" },
+        .{ "authorization: token abc123def", "authorization: token [REDACTED]" },
+        .{ "Proxy-Authorization: Digest a1b2c3d4", "Proxy-Authorization: Digest [REDACTED]" },
+        .{ "Authorization: s3cr3t-value", "Authorization: [REDACTED]" },
+        .{ "curl -H \"Authorization: Bearer abc0123\" -v", "curl -H \"Authorization: Bearer [REDACTED]\" -v" },
+        .{ "{\"Authorization\": \"Bearer abc0123\"}", "{\"Authorization\": \"Bearer [REDACTED]\"}" },
+        // A labeled key with a scheme word.
+        .{ "X-Auth-Token: Bearer abc0123", "X-Auth-Token: Bearer [REDACTED]" },
+        // Quoted and dotted keys: the label only has to be inside the key.
+        .{ "{\"auth.token\": \"abc123\"}", "{\"auth.token\": \"[REDACTED]\"}" },
+        .{ "{\"my token\": \"abc123\"}", "{\"my token\": \"[REDACTED]\"}" },
+        // Numbers, compact JSON, and a value followed by more text.
+        .{ "{\"token\": 123456789012, \"x\": 1}", "{\"token\": [REDACTED], \"x\": 1}" },
+        .{ "{\"token\":123456789012,\"x\":1}", "{\"token\":[REDACTED],\"x\":1}" },
+        .{ "token: s3cr3tvalue, user: bob", "token: [REDACTED], user: bob" },
+        .{ "token: s3cr3tvalue # rotated", "token: [REDACTED] # rotated" },
+        .{ "token:s3cr3tvalue", "token:[REDACTED]" },
+        // A spaced `=` with a bare value, and a quoted value on the next line.
+        .{ "API_KEY = s3cr3tD", "API_KEY = [REDACTED]" },
+        .{ "api_key= s3cr3tD\nnext", "api_key= [REDACTED]\nnext" },
+        .{ "const api_key =\n    \"s3cr3tE\";", "const api_key =\n    \"[REDACTED]\";" },
+        // A tab-separated table.
+        .{ "TOKEN\ts3cr3tvalue", "TOKEN\t[REDACTED]" },
+        // Command-line flags, spaced and joined.
+        .{ "mytool --token s3cr3tvalue --verbose", "mytool --token [REDACTED] --verbose" },
+        .{ "mytool --api-key s3cr3tvalue", "mytool --api-key [REDACTED]" },
+        .{ "mytool --token \"s3cr3t value\" x", "mytool --token \"[REDACTED]\" x" },
+        .{ "mytool --token=s3cr3tvalue", "mytool --token=[REDACTED]" },
+        .{
+            "curl -H \"X-Api-Key: s3cr3tA\" --token s3cr3tB https://x",
+            "curl -H \"X-Api-Key: [REDACTED]\" --token [REDACTED] https:<path>",
+        },
+    };
+    for (cases) |c| try expectEqualStrings(c[1], try redactText(a, c[0]));
+
+    // A configured `authorization` label keeps the scheme word too.
+    const auth = [_][]const u8{"(?i)credential"};
+    var log = context.RedactionLog.init(a);
+    try expectEqualStrings("Credential: Basic [REDACTED]", try context.redactField(a, "Credential: Basic dXNlcjpwYXNz", &auth, &log));
+}
+
+test "the new shapes still leave ordinary code and prose alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const untouched = [_][]const u8{
+        "const token = other;",
+        "const token = try self.next();",
+        "token: Token,",
+        "token: u32,",
+        "token: u8 = 0,",
+        "token: []const u8,",
+        "token: ?Token = null,",
+        "token: std.zig.Token,",
+        "var token: Token = undefined;",
+        "fn f(token: Token) void {",
+        ".token = 0,",
+        ".token = Token.init(a),",
+        "std.debug.print(\"token: {s}\\n\", .{tok});",
+        "if (self.token == .eof) return;",
+        "token => |t| t,",
+        "a token was expected",
+        "the token flag",
+        "--token --verbose",
+        "token: Token = .{},",
+        "api_key: [32]u8,",
+        "TOKEN\tvalue with spaces",
+    };
+    for (untouched) |text| try expectEqualStrings(text, try redactText(a, text));
+}
+
+test "a value redacted in one field is redacted in every field of the context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The audit's context: argv redacted the header and the flag value, the
+    // command line kept them, stderr kept every other shape, and the stub
+    // echoed a file name holding one of them.
+    var report = try std.mem.replaceOwned(u8, a, mutation_report,
+        \\"original": "zig test src/calc.zig",
+        \\              "argv": ["zig", "test", "src/calc.zig"],
+    ,
+        \\"original": "curl -H \"X-Api-Key: s3cr3tA\" --token s3cr3tB https://x",
+        \\              "argv": ["curl", "-H", "X-Api-Key: s3cr3tA", "--token", "s3cr3tB", "https://x"],
+    );
+    report = try std.mem.replaceOwned(u8, a, report, "\"stderr_excerpt\": \"expected 5, found 1\"",
+        \\"stderr_excerpt": "Authorization: Bearer s3cr3tC\nAPI_KEY = s3cr3tD\nconst api_key =\n    \"s3cr3tE\";\nretrying with s3cr3tB and s3cr3tC\n"
+    );
+    report = try std.mem.replaceOwned(u8, a, report, "\"file\": \"src/calc.zig\"", "\"file\": \"src/s3cr3tB/calc.zig\"");
+    const parsed = try parse(a, report);
+    const mutant = parsed.object.get("mutants").?.array.items[1];
+    const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, parsed, settings());
+    try expectEqual(command.PromptViolation.ok, command.validatePrompt(prompt));
+    const rendered = try render(a, prompt);
+    for ([_][]const u8{ "s3cr3tA", "s3cr3tB", "s3cr3tC", "s3cr3tD", "s3cr3tE" }) |secret| {
+        try expect(std.mem.find(u8, rendered, secret) == null);
+    }
+    const applied = try render(a, prompt.object.get("context").?.object.get("privacy").?.object.get("redactions_applied").?);
+    for ([_][]const u8{ "(?i)api[_-]?key", "(?i)token", "secret_value" }) |label| {
+        try expect(std.mem.find(u8, applied, label) != null);
+    }
+
+    // The answer echoes the file name: it carries the same redaction.
+    for ([_]command.Format{ .json, .text }) |format| {
+        const out = try command.run(a, .{ .flow = .explain, .mutant_ref = "2", .provider_override = null, .report_json = report, .settings = settings() }, format);
+        try expect(std.mem.find(u8, out.body, "s3cr3tB") == null);
+        try expect(std.mem.find(u8, out.body, "src/[REDACTED]/calc.zig") != null);
     }
 }

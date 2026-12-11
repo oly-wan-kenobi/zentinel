@@ -328,6 +328,17 @@ change between minor versions; breaking changes are called out here.
   omission line and a token-shaped fragment right after one.
   AI_CONTEXT_SCHEMA.md said truncation could not split a secret; it now
   describes exactly what is redacted at a cut.
+- **AI redaction covers the common credential forms, in every field.** A
+  value redacted in `argv` stayed in `command.original` (`curl -H
+  "X-Api-Key: ..." --token ...`), and `Authorization: Bearer ...`,
+  `Authorization: Basic ...`, `--token value`, `API_KEY = value`,
+  `{"auth.token": "..."}`, `{"token": 123456789012}`, `token:value`,
+  `token: value, user: bob`, a tab-separated `TOKEN value` and a quoted value
+  on the line after `=` were never redacted. Each is now (the exact shapes are
+  in AI_CONTEXT_SCHEMA.md), an `Authorization`/`Proxy-Authorization` header
+  is redacted whatever patterns are configured, and a context is built in two
+  passes so a value redacted in one field is redacted wherever else it
+  appears, including the report fields the stub echoes.
 
 ### Added
 

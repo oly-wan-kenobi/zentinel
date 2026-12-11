@@ -445,16 +445,15 @@ fn redactedEvidence(arena: std.mem.Allocator, ev: ?std.json.Value, patterns: []c
 fn redactedArgv(arena: std.mem.Allocator, argv_value: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (redaction.Error || Failure)![]const []const u8 {
     const argv = arrOf(argv_value) orelse return error.AiReportInvalid;
     if (argv.len == 0) return error.AiReportInvalid;
-    const out = try arena.alloc([]const u8, argv.len);
-    for (argv, 0..) |arg, i| {
-        // Each argv element is one value, so an absolute path inside it is
-        // normalized whole (`-I/abs/include`, a directory name with a space).
-        out[i] = try context.redactTokenField(arena, switch (arg) {
-            .string => |t| t,
-            else => return error.AiReportInvalid,
-        }, patterns, log);
-    }
-    return out;
+    const raw = try arena.alloc([]const u8, argv.len);
+    for (argv, 0..) |arg, i| raw[i] = switch (arg) {
+        .string => |t| t,
+        else => return error.AiReportInvalid,
+    };
+    // Each argv element is one value, so an absolute path inside it is
+    // normalized whole (`-I/abs/include`, a directory name with a space), and
+    // the value of a labeled flag (`--token`, then its value) is redacted.
+    return context.redactArgv(arena, raw, patterns, log);
 }
 
 fn commandResultFromReport(
@@ -541,6 +540,14 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.find(u8, haystack, needle) != null;
 }
 
+/// A built context and the values its first pass redacted, which an answer
+/// that echoes report fields redacts too.
+const BuiltContext = struct { context: context.Context, known: *const redaction.KnownSet };
+
+/// Build the context in two passes: the first collects every value a rule
+/// redacted in any field, the second redacts each of those values wherever it
+/// appears, so a secret redacted in one field (`--token s3cr3t` in argv) does
+/// not leak from another that shows it without a label (docs/AI_CONTEXT_SCHEMA.md).
 fn buildContext(
     arena: std.mem.Allocator,
     flow: Flow,
@@ -548,51 +555,67 @@ fn buildContext(
     mutant: std.json.Value,
     report: std.json.Value,
     settings: Settings,
+) (Failure || redaction.Error)!BuiltContext {
+    var first = context.RedactionLog.init(arena);
+    _ = try buildContextWith(arena, flow, mode, mutant, report, settings, &first);
+    const known = try first.knownSet();
+    var log = context.RedactionLog.withKnown(arena, known);
+    return .{ .context = try buildContextWith(arena, flow, mode, mutant, report, settings, &log), .known = known };
+}
+
+fn buildContextWith(
+    arena: std.mem.Allocator,
+    flow: Flow,
+    mode: Mode,
+    mutant: std.json.Value,
+    report: std.json.Value,
+    settings: Settings,
+    log_ptr: *context.RedactionLog,
 ) (Failure || redaction.Error)!context.Context {
     const result = get(mutant, "result") orelse return error.AiReportInvalid;
     const rstatus = s(get(result, "status"));
     const patterns = settings.redact_patterns;
-    var log = context.RedactionLog.init(arena);
+    const log = log_ptr;
 
     // Redact every path/source/diff-bearing field through the same path-normalize
     // + secret-scrub pass as evidence, accumulating what was redacted so
     // privacy.redactions_applied stays truthful (audit F-4). These must be
     // computed before the context literal because redactions_applied appears
     // earlier in the struct and must reflect every field's redactions.
-    const result_evidence = try redactedEvidence(arena, get(result, "evidence"), patterns, &log);
-    const m_file = try context.redactTokenField(arena, s(get(mutant, "file")), patterns, &log);
-    const m_original = try context.redactField(arena, s(get(mutant, "original")), patterns, &log);
-    const m_replacement = try context.redactField(arena, s(get(mutant, "replacement")), patterns, &log);
+    const result_evidence = try redactedEvidence(arena, get(result, "evidence"), patterns, log);
+    const m_file = try context.redactTokenField(arena, s(get(mutant, "file")), patterns, log);
+    const m_original = try context.redactField(arena, s(get(mutant, "original")), patterns, log);
+    const m_replacement = try context.redactField(arena, s(get(mutant, "replacement")), patterns, log);
     // The mutant id and operator are free-form report strings under full control
     // of an untrusted `--input-report`, so they pass through the same redaction as
     // every other field rather than reaching the provider verbatim. A
     // legitimate id/operator carries no path or secret, so it is unchanged.
-    const m_id = try context.redactField(arena, s(get(mutant, "id")), patterns, &log);
-    const m_operator = try context.redactField(arena, s(get(mutant, "operator")), patterns, &log);
-    const m_diff = try context.redactStrArray(arena, try readStrArray(arena, get(mutant, "diff")), patterns, &log);
-    const project_name = try context.redactField(arena, settings.project_name, patterns, &log);
+    const m_id = try context.redactField(arena, s(get(mutant, "id")), patterns, log);
+    const m_operator = try context.redactField(arena, s(get(mutant, "operator")), patterns, log);
+    const m_diff = try context.redactStrArray(arena, try readStrArray(arena, get(mutant, "diff")), patterns, log);
+    const project_name = try context.redactField(arena, settings.project_name, patterns, log);
 
     // Per-command status/failure_kind come straight from each command object in
     // the report (commandResultFromReport reads them), so no synthesized default
     // is needed here; a non-running mutant legitimately has an empty command set.
-    const commands = try commandsFromResult(arena, result, patterns, &log);
+    const commands = try commandsFromResult(arena, result, patterns, log);
 
     const run_info = get(report, "run");
     const selection = get(mutant, "test_selection");
-    const project_zig = try context.redactField(arena, sOr(getO(run_info, "zig_version"), settings.zig_version), patterns, &log);
-    const project_zentinel = try context.redactField(arena, sOr(getO(run_info, "zentinel_version"), settings.zentinel_version), patterns, &log);
+    const project_zig = try context.redactField(arena, sOr(getO(run_info, "zig_version"), settings.zig_version), patterns, log);
+    const project_zentinel = try context.redactField(arena, sOr(getO(run_info, "zentinel_version"), settings.zentinel_version), patterns, log);
     // The selection strategy is a free-form string on the read side of an untrusted
     // `--input-report` (parsed as a raw JSON string, not the typed Strategy enum),
     // so it passes through the same logged redaction as every other field rather
     // than reaching the provider verbatim. A legitimate strategy carries no
     // path or secret, so it is unchanged. Computed here (not inline in the literal)
     // so its redactions land in `log` before privacy.redactions_applied reads it.
-    const selection_reason = try context.redactField(arena, sOr(getO(selection, "strategy"), "same_file_then_package"), patterns, &log);
+    const selection_reason = try context.redactField(arena, sOr(getO(selection, "strategy"), "same_file_then_package"), patterns, log);
     // Redacted here, before the literal, for the same reason: privacy sits first
     // in the context, so a redaction made while building a later field would be
     // missing from redactions_applied.
     const result_skip_reason: ?[]const u8 = if (eqStr(rstatus, "skipped"))
-        try context.redactField(arena, sOr(get(result, "skip_reason"), "result skipped"), patterns, &log)
+        try context.redactField(arena, sOr(get(result, "skip_reason"), "result skipped"), patterns, log)
     else
         null;
 
@@ -672,15 +695,28 @@ pub fn buildPromptValue(
     report: std.json.Value,
     settings: Settings,
 ) !std.json.Value {
-    const ctx = try buildContext(arena, flow, mode, mutant, report, settings);
+    return (try buildPrompt(arena, flow, mode, mutant, report, settings)).value;
+}
+
+const BuiltPrompt = struct { value: std.json.Value, known: *const redaction.KnownSet };
+
+fn buildPrompt(
+    arena: std.mem.Allocator,
+    flow: Flow,
+    mode: Mode,
+    mutant: std.json.Value,
+    report: std.json.Value,
+    settings: Settings,
+) !BuiltPrompt {
+    const built = try buildContext(arena, flow, mode, mutant, report, settings);
     const prompt = Prompt{
         .flow = flowName(flow),
         .instructions = &prompt_instructions,
-        .context = ctx,
+        .context = built.context,
         .response_schema = .{ .name = responseSchemaName(flow) },
     };
     const bytes = try std.json.Stringify.valueAlloc(arena, prompt, .{ .whitespace = .indent_2 });
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    return .{ .value = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}), .known = built.known };
 }
 
 pub const PromptViolation = enum {
@@ -795,12 +831,13 @@ fn categoryWord(classification: []const u8) []const u8 {
     return "uncovered";
 }
 
-fn stubMutantResponse(arena: std.mem.Allocator, flow: Flow, mutant: std.json.Value, patterns: []const []const u8) redaction.Error!Response {
+fn stubMutantResponse(arena: std.mem.Allocator, flow: Flow, mutant: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
     // Redact every report field the stub echoes into its advisory text -- file,
     // operator, and id -- so the rendered output (stdout) never leaks an absolute
-    // path or secret-looking token from an untrusted report. A
-    // legitimate operator carries no path/secret, so classification is unchanged.
-    var sink = context.RedactionLog.init(arena);
+    // path or secret-looking token from an untrusted report, nor a value the
+    // context redacted in another field. A legitimate operator carries no
+    // path/secret, so classification is unchanged.
+    var sink = context.RedactionLog.withKnown(arena, known);
     const operator = try context.redactField(arena, s(get(mutant, "operator")), patterns, &sink);
     const id = try context.redactField(arena, s(get(mutant, "id")), patterns, &sink);
     const file = try context.redactTokenField(arena, s(get(mutant, "file")), patterns, &sink);
@@ -877,7 +914,7 @@ fn stubMutantResponse(arena: std.mem.Allocator, flow: Flow, mutant: std.json.Val
     }
 }
 
-fn stubReview(arena: std.mem.Allocator, report: std.json.Value, patterns: []const []const u8) redaction.Error!Response {
+fn stubReview(arena: std.mem.Allocator, report: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
     const mutants = arrOf(get(report, "mutants")) orelse &.{};
     const ids = try arena.alloc([]const u8, mutants.len);
     const classes = try arena.alloc([]const u8, mutants.len);
@@ -885,7 +922,7 @@ fn stubReview(arena: std.mem.Allocator, report: std.json.Value, patterns: []cons
     // rendered clusters: the `m_` prefix validator does not exclude a path- or
     // secret-shaped id, so an unredacted id would leak to stdout/JSON -- the same
     // leak stubMutantResponse guards against.
-    var log = context.RedactionLog.init(arena);
+    var log = context.RedactionLog.withKnown(arena, known);
     var n: usize = 0;
     for (mutants) |m| {
         const status = s(getO(get(m, "result"), "status"));
@@ -1504,8 +1541,9 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
 
     // Build and validate the prompt request envelope before anything is "sent".
     // A failure here is about the context, never about a provider response.
+    var known: ?*const redaction.KnownSet = null;
     if (anchor) |mutant| {
-        const prompt = buildPromptValue(arena, input.flow, mode, mutant, report, input.settings) catch |err| switch (err) {
+        const built = buildPrompt(arena, input.flow, mode, mutant, report, input.settings) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // A missing, ill-typed or out-of-range report value.
             error.AiReportInvalid => return error.AiReportInvalid,
@@ -1513,12 +1551,13 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
             // prompt could not be re-read.
             else => return error.AiContextInvalid,
         };
-        if (validatePrompt(prompt) != .ok) return error.AiContextInvalid;
+        if (validatePrompt(built.value) != .ok) return error.AiContextInvalid;
+        known = built.known;
     }
 
     const response: Response = (switch (input.flow) {
-        .explain, .suggest => stubMutantResponse(arena, input.flow, anchor.?, input.settings.redact_patterns),
-        .review_tests => stubReview(arena, report, input.settings.redact_patterns),
+        .explain, .suggest => stubMutantResponse(arena, input.flow, anchor.?, input.settings.redact_patterns, known),
+        .review_tests => stubReview(arena, report, input.settings.redact_patterns, known),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RedactionFailed => return error.AiContextInvalid,

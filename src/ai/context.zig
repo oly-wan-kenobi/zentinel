@@ -192,9 +192,28 @@ pub const label_secret_value = "secret_value";
 pub const RedactionLog = struct {
     arena: std.mem.Allocator,
     labels: std.ArrayList([]const u8) = .empty,
+    /// Every value a rule redacted, collected by the first pass of a context
+    /// build (`collecting`).
+    found: std.ArrayList(redaction.KnownValue) = .empty,
+    /// The values the first pass collected: the second pass redacts each of them
+    /// wherever it appears, in every field (`withKnown`).
+    known: ?*const redaction.KnownSet = null,
 
     pub fn init(arena: std.mem.Allocator) RedactionLog {
         return .{ .arena = arena };
+    }
+
+    /// A log for the second pass of a context build, or for an answer that
+    /// echoes report fields: every occurrence of a value in `known` is redacted.
+    pub fn withKnown(arena: std.mem.Allocator, known: ?*const redaction.KnownSet) RedactionLog {
+        return .{ .arena = arena, .known = known };
+    }
+
+    /// The values this log's fields redacted, ready for the second pass.
+    pub fn knownSet(self: RedactionLog) std.mem.Allocator.Error!*const redaction.KnownSet {
+        const set = try self.arena.create(redaction.KnownSet);
+        set.* = try redaction.KnownSet.build(self.arena, self.found.items);
+        return set;
     }
 
     fn has(self: RedactionLog, label: []const u8) bool {
@@ -226,7 +245,15 @@ fn redactLogged(arena: std.mem.Allocator, text: []const u8, patterns: []const []
 }
 
 fn logRedacted(arena: std.mem.Allocator, r: redaction.Redacted, log: *RedactionLog, mode: redaction.PathMode) redaction.Error!FieldResult {
-    const np = try redaction.normalizeAbsolutePathsMode(arena, r.text, mode);
+    var text = r.text;
+    try log.found.appendSlice(log.arena, r.values);
+    // A value redacted in any field is redacted here too, wherever it stands.
+    if (log.known) |known| {
+        const k = try known.apply(arena, text);
+        text = k.text;
+        for (k.matched) |v| try log.add(v.pattern orelse label_secret_value);
+    }
+    const np = try redaction.normalizeAbsolutePathsMode(arena, text, mode);
     if (np.changed) try log.add(label_absolute_path);
     for (r.applied) |p| try log.add(p);
     if (r.builtin_matched) try log.add(label_secret_value);
@@ -248,6 +275,29 @@ pub fn redactField(arena: std.mem.Allocator, text: []const u8, patterns: []const
 /// option-glued path (`-I/abs/include`) are all normalized whole.
 pub fn redactTokenField(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const u8 {
     return (try redactLogged(arena, text, patterns, log, .token)).text;
+}
+
+/// Redact an argv array: each element as one value (`redactTokenField`), and
+/// the element after a flag whose name contains a configured label
+/// (`--token`, `--api-key`) whole, since it is that flag's value. A value that
+/// is itself a flag is not one.
+pub fn redactArgv(arena: std.mem.Allocator, argv: []const []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, argv.len);
+    var label: ?[]const u8 = null;
+    for (argv, 0..) |arg, i| {
+        if (label) |l| {
+            if (arg.len > 0 and arg[0] != '-') {
+                out[i] = redaction.marker;
+                try log.add(l);
+                try log.found.append(log.arena, .{ .text = arg, .pattern = l });
+                label = null;
+                continue;
+            }
+        }
+        out[i] = try redactTokenField(arena, arg, patterns, log);
+        label = try redaction.flagLabel(arena, arg, patterns);
+    }
+    return out;
 }
 
 /// Redact every line of a string array (e.g. a `diff` or `mutated_diff`) through

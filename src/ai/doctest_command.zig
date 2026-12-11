@@ -504,14 +504,12 @@ fn readArgv(arena: std.mem.Allocator, v: ?std.json.Value, patterns: []const []co
     const items = arr(v) orelse return error.AiReportInvalid;
     if (items.len == 0) return error.AiReportInvalid;
     const buf = try arena.alloc([]const u8, items.len);
-    for (items, 0..) |it, idx| {
-        const text: []const u8 = switch (it) {
-            .string => |t| t,
-            else => return error.AiReportInvalid,
-        };
-        buf[idx] = try context.redactTokenField(arena, text, patterns, log);
-    }
-    return buf;
+    for (items, 0..) |it, idx| buf[idx] = switch (it) {
+        .string => |t| t,
+        else => return error.AiReportInvalid,
+    };
+    // The value of a labeled flag (`--token`, then its value) is redacted too.
+    return context.redactArgv(arena, buf, patterns, log);
 }
 
 /// Read a case's `command`: null/absent is "no command"; anything else must be a
@@ -596,36 +594,55 @@ fn missingKindFor(path: []const u8) []const u8 {
 
 /// Build the doctest AI context as a validated JSON value for the given flow.
 pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input: ContextInput, settings: Settings) !std.json.Value {
+    return (try buildContextKnown(arena, flow, mode, input, settings)).value;
+}
+
+/// A built context and the values its first pass redacted, which an answer that
+/// echoes report fields redacts too.
+const Built = struct { value: std.json.Value, known: *const redaction.KnownSet };
+
+/// Build the context in two passes: the first collects every value a rule
+/// redacted in any field, the second redacts each of those values wherever it
+/// appears (docs/AI_CONTEXT_SCHEMA.md).
+fn buildContextKnown(arena: std.mem.Allocator, flow: Flow, mode: Mode, input: ContextInput, settings: Settings) !Built {
+    var first = context.RedactionLog.init(arena);
+    _ = try buildContextWith(arena, flow, mode, input, settings, &first);
+    const known = try first.knownSet();
+    var log = context.RedactionLog.withKnown(arena, known);
+    return .{ .value = try buildContextWith(arena, flow, mode, input, settings, &log), .known = known };
+}
+
+fn buildContextWith(arena: std.mem.Allocator, flow: Flow, mode: Mode, input: ContextInput, settings: Settings, log_ptr: *context.RedactionLog) !std.json.Value {
     const patterns = settings.redact_patterns;
     const provider_mode = provider.modeName(mode);
     // Accumulates redactions across every field of the selected flow so
     // privacy.redactions_applied is truthful (audit F-4). Only one switch arm
     // runs, so a single log spans that arm's evidence, meta, and doc fields.
-    var log = context.RedactionLog.init(arena);
+    const log = log_ptr;
     const bytes = switch (flow) {
         .explain_doctest_failure => blk: {
             const case = input.case orelse return error.DoctestCaseNotFound;
             const result = get(case, "result");
             const snapshot = getO(result, "snapshot");
-            const command_ev = try readCommand(arena, get(case, "command"), patterns, &log);
+            const command_ev = try readCommand(arena, get(case, "command"), patterns, log);
             const ev = CaseFailureEvidence{
                 .status = try caseStatus(case),
                 .command = command_ev,
-                .expected_excerpt = try redactOpt(arena, getO(snapshot, "expected_excerpt"), patterns, &log),
-                .actual_excerpt = try redactOpt(arena, getO(snapshot, "actual_excerpt"), patterns, &log),
-                .normalized_expected_excerpt = try redactOpt(arena, getO(snapshot, "normalized_expected_excerpt"), patterns, &log),
-                .normalized_actual_excerpt = try redactOpt(arena, getO(snapshot, "normalized_actual_excerpt"), patterns, &log),
-                .diagnostics = try readDiagnostics(arena, case, patterns, &log),
-                .failure_summary = try context.redactAndCapLogged(arena, s(getO(result, "failure_summary")), patterns, context.excerpt_limit, &log),
+                .expected_excerpt = try redactOpt(arena, getO(snapshot, "expected_excerpt"), patterns, log),
+                .actual_excerpt = try redactOpt(arena, getO(snapshot, "actual_excerpt"), patterns, log),
+                .normalized_expected_excerpt = try redactOpt(arena, getO(snapshot, "normalized_expected_excerpt"), patterns, log),
+                .normalized_actual_excerpt = try redactOpt(arena, getO(snapshot, "normalized_actual_excerpt"), patterns, log),
+                .diagnostics = try readDiagnostics(arena, case, patterns, log),
+                .failure_summary = try context.redactAndCapLogged(arena, s(getO(result, "failure_summary")), patterns, context.excerpt_limit, log),
             };
-            const meta = try redactedMeta(arena, try metaFromCase(arena, case), patterns, &log);
+            const meta = try redactedMeta(arena, try metaFromCase(arena, case), patterns, log);
             const ctx = DoctestContext(CaseFailureEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
-                .project = try projectOf(arena, settings, input.report, patterns, &log),
+                .project = try projectOf(arena, settings, input.report, patterns, log),
                 .doctest = meta,
                 .evidence = ev,
-                .privacy = privacyOf(settings, &log),
+                .privacy = privacyOf(settings, log),
             };
             break :blk try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
         },
@@ -636,32 +653,32 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
             const ev = SnapshotDiffEvidence{
                 .case_status = try caseStatus(case),
                 .snapshot = .{
-                    .expected_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "expected_excerpt")), patterns, context.excerpt_limit, &log),
-                    .actual_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "actual_excerpt")), patterns, context.excerpt_limit, &log),
-                    .normalized_expected_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "normalized_expected_excerpt")), patterns, context.excerpt_limit, &log),
-                    .normalized_actual_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "normalized_actual_excerpt")), patterns, context.excerpt_limit, &log),
-                    .match_mode = try context.redactField(arena, sOr(get(snap, "match_mode"), "exact"), patterns, &log),
-                    .expected_block_ref = if (optStr(get(snap, "expected_block_ref"))) |ref| try context.redactField(arena, ref, patterns, &log) else null,
-                    .actual_ref = try context.redactField(arena, sOr(get(snap, "actual_ref"), "stdout"), patterns, &log),
+                    .expected_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "expected_excerpt")), patterns, context.excerpt_limit, log),
+                    .actual_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "actual_excerpt")), patterns, context.excerpt_limit, log),
+                    .normalized_expected_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "normalized_expected_excerpt")), patterns, context.excerpt_limit, log),
+                    .normalized_actual_excerpt = try context.redactAndCapLogged(arena, s(get(snap, "normalized_actual_excerpt")), patterns, context.excerpt_limit, log),
+                    .match_mode = try context.redactField(arena, sOr(get(snap, "match_mode"), "exact"), patterns, log),
+                    .expected_block_ref = if (optStr(get(snap, "expected_block_ref"))) |ref| try context.redactField(arena, ref, patterns, log) else null,
+                    .actual_ref = try context.redactField(arena, sOr(get(snap, "actual_ref"), "stdout"), patterns, log),
                     // Absent stays `false`; a present non-boolean was rejected by
                     // checkSnapshotShape above.
                     .matched = if (present(get(snap, "matched"))) |matched| try requiredBool(matched) else false,
                 },
             };
-            const meta = try redactedMeta(arena, try metaFromCase(arena, case), patterns, &log);
+            const meta = try redactedMeta(arena, try metaFromCase(arena, case), patterns, log);
             const ctx = DoctestContext(SnapshotDiffEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
-                .project = try projectOf(arena, settings, input.report, patterns, &log),
+                .project = try projectOf(arena, settings, input.report, patterns, log),
                 .doctest = meta,
                 .evidence = ev,
-                .privacy = privacyOf(settings, &log),
+                .privacy = privacyOf(settings, log),
             };
             break :blk try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
         },
         .suggest_doctest => blk: {
             const doc = input.doc_path orelse return error.DoctestDocNotFound;
-            const doc_red = try context.redactTokenField(arena, doc, patterns, &log);
+            const doc_red = try context.redactTokenField(arena, doc, patterns, log);
             const ev = DocsTargetEvidence{
                 .target_file = doc_red,
                 .heading_context = &.{},
@@ -671,16 +688,16 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
             const ctx = DoctestContext(DocsTargetEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
-                .project = try projectOf(arena, settings, input.report, patterns, &log),
+                .project = try projectOf(arena, settings, input.report, patterns, log),
                 .doctest = docsTargetMeta(doc_red),
                 .evidence = ev,
-                .privacy = privacyOf(settings, &log),
+                .privacy = privacyOf(settings, log),
             };
             break :blk try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
         },
         .suggest_missing_doctests => blk: {
             const doc = input.doc_path orelse "docs/";
-            const doc_red = try context.redactTokenField(arena, doc, patterns, &log);
+            const doc_red = try context.redactTokenField(arena, doc, patterns, log);
             const docs = try arena.alloc(DocsEntry, 1);
             docs[0] = .{ .file = doc_red, .public = isPublicDoc(doc), .has_doctests = false, .executable_case_count = 0 };
             const candidates = try arena.alloc(Candidate, 1);
@@ -689,10 +706,10 @@ pub fn buildContextValue(arena: std.mem.Allocator, flow: Flow, mode: Mode, input
             const ctx = DoctestContext(MissingEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
-                .project = try projectOf(arena, settings, input.report, patterns, &log),
+                .project = try projectOf(arena, settings, input.report, patterns, log),
                 .doctest = docsTargetMeta(doc_red),
                 .evidence = ev,
-                .privacy = privacyOf(settings, &log),
+                .privacy = privacyOf(settings, log),
             };
             break :blk try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
         },
@@ -937,7 +954,7 @@ fn explainClassification(status: []const u8) []const u8 {
     return "unclear";
 }
 
-fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8) (redaction.Error || command.Failure)!Response {
+fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) (redaction.Error || command.Failure)!Response {
     // The status is echoed into the summary, so it is the validated report enum
     // value, never the raw report string.
     const status = try caseStatus(case);
@@ -946,7 +963,7 @@ fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const
     // evidence ref (F-4): the report is untrusted and the validator only
     // prefix-checks the id, so route both through the same sink as
     // stubSurvivorExplain rather than echo an unredacted path/secret to stdout/JSON.
-    var sink = context.RedactionLog.init(arena);
+    var sink = context.RedactionLog.withKnown(arena, known);
     const file = try context.redactTokenField(arena, s(get(case, "file")), patterns, &sink);
     const id = try context.redactField(arena, s(get(case, "id")), patterns, &sink);
     const refs = try arena.alloc(EvidenceRef, 1);
@@ -965,8 +982,8 @@ fn supportedBlock(doc_path: []const u8) []const u8 {
     return "```bash cli\nzentinel version\n```";
 }
 
-fn stubSuggest(arena: std.mem.Allocator, doc_path: []const u8, patterns: []const []const u8) redaction.Error!Response {
-    var sink = context.RedactionLog.init(arena);
+fn stubSuggest(arena: std.mem.Allocator, doc_path: []const u8, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
+    var sink = context.RedactionLog.withKnown(arena, known);
     const target = try context.redactTokenField(arena, doc_path, patterns, &sink);
     const suggestions = try arena.alloc(Suggestion, 1);
     suggestions[0] = .{
@@ -992,14 +1009,14 @@ fn snapshotClassification(expected: []const u8, actual: []const u8) []const u8 {
     return "semantic_change";
 }
 
-fn stubSnapshotReview(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8) redaction.Error!Response {
+fn stubSnapshotReview(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
     const snap = getO(get(case, "result"), "snapshot");
     const expected = s(getO(snap, "normalized_expected_excerpt"));
     const actual = s(getO(snap, "normalized_actual_excerpt"));
     const classification = snapshotClassification(expected, actual);
     const risk: []const u8 = if (eqStr(classification, "semantic_change")) "high" else if (eqStr(classification, "wording_change")) "medium" else "low";
     // The block ref can be a source_ref path; redact it before it is echoed (F-4).
-    var sink = context.RedactionLog.init(arena);
+    var sink = context.RedactionLog.withKnown(arena, known);
     const block_ref = try context.redactField(arena, optStr(getO(snap, "expected_block_ref")) orelse s(get(case, "source_ref")), patterns, &sink);
     const refs = try arena.alloc(EvidenceRef, 1);
     refs[0] = .{ .kind = "block_ref", .ref = block_ref };
@@ -1176,8 +1193,9 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
     const mode = try command.resolveProvider(input.settings, input.provider_override);
 
     var ctx_input: ContextInput = .{};
-    const response: Response = switch (input.flow) {
-        .explain_doctest_failure, .review_snapshot => blk: {
+    var case_value: std.json.Value = .null;
+    switch (input.flow) {
+        .explain_doctest_failure, .review_snapshot => {
             const bytes = try command.reportBytes(input.report_json, input.report_problem);
             const report = try command.parseReport(arena, bytes, "cases");
             const ref = input.case_ref orelse return error.DoctestCaseNotFound;
@@ -1190,28 +1208,23 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
                 try checkSnapshotShape(snap);
             }
             ctx_input = .{ .case = case, .report = report };
-            break :blk if (input.flow == .explain_doctest_failure)
-                (stubExplain(arena, case, input.settings.redact_patterns) catch |e| return stubFailure(e))
-            else
-                (stubSnapshotReview(arena, case, input.settings.redact_patterns) catch |e| return stubFailure(e));
+            case_value = case;
         },
-        .suggest_doctest => blk: {
+        .suggest_doctest => {
             const doc = input.doc_path orelse return error.DoctestDocNotFound;
             if (!input.doc_exists) return error.DoctestDocNotFound;
             ctx_input = .{ .doc_path = doc, .report = try optionalReport(arena, input) };
-            break :blk stubSuggest(arena, doc, input.settings.redact_patterns) catch |e| return stubFailure(e);
         },
-        .suggest_missing_doctests => blk: {
+        .suggest_missing_doctests => {
             if (input.doc_path != null and !input.doc_exists) return error.DoctestDocNotFound;
             ctx_input = .{ .doc_path = input.doc_path, .report = try optionalReport(arena, input) };
-            break :blk stubSuggest(arena, input.doc_path orelse "docs/", input.settings.redact_patterns) catch |e| return stubFailure(e);
         },
-    };
+    }
 
     // Build, validate the doctest context and prompt envelope before "sending".
     // A failure here is about the report or the context, never about a provider
     // response.
-    const ctx = buildContextValue(arena, input.flow, mode, ctx_input, input.settings) catch |e| switch (e) {
+    const built = buildContextKnown(arena, input.flow, mode, ctx_input, input.settings) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A missing, ill-typed or out-of-range report value.
         error.AiReportInvalid => return error.AiReportInvalid,
@@ -1220,12 +1233,20 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
         // Redaction could not be applied (fail closed).
         else => return error.AiContextInvalid,
     };
-    if (validateContext(ctx) != .ok) return error.AiContextInvalid;
-    const prompt = buildPromptValue(arena, input.flow, ctx) catch |e| switch (e) {
+    if (validateContext(built.value) != .ok) return error.AiContextInvalid;
+    const prompt = buildPromptValue(arena, input.flow, built.value) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.AiContextInvalid,
     };
     if (validatePrompt(prompt) != .ok) return error.AiContextInvalid;
+
+    const patterns = input.settings.redact_patterns;
+    const response: Response = switch (input.flow) {
+        .explain_doctest_failure => stubExplain(arena, case_value, patterns, built.known) catch |e| return stubFailure(e),
+        .review_snapshot => stubSnapshotReview(arena, case_value, patterns, built.known) catch |e| return stubFailure(e),
+        .suggest_doctest => stubSuggest(arena, ctx_input.doc_path.?, patterns, built.known) catch |e| return stubFailure(e),
+        .suggest_missing_doctests => stubSuggest(arena, input.doc_path orelse "docs/", patterns, built.known) catch |e| return stubFailure(e),
+    };
 
     // Validate the response before rendering.
     const json = try responseJson(arena, response);
@@ -1383,8 +1404,21 @@ const SurvivorContextT = struct {
 
 /// Build the survivor context as a validated JSON value from a survived case.
 pub fn buildSurvivorContextValue(arena: std.mem.Allocator, mode: Mode, case: std.json.Value, settings: Settings) !std.json.Value {
+    return (try buildSurvivorContextKnown(arena, mode, case, settings)).value;
+}
+
+/// `buildContextKnown` for the survivor context.
+fn buildSurvivorContextKnown(arena: std.mem.Allocator, mode: Mode, case: std.json.Value, settings: Settings) !Built {
+    var first = context.RedactionLog.init(arena);
+    _ = try buildSurvivorContextWith(arena, mode, case, settings, &first);
+    const known = try first.knownSet();
+    var log = context.RedactionLog.withKnown(arena, known);
+    return .{ .value = try buildSurvivorContextWith(arena, mode, case, settings, &log), .known = known };
+}
+
+fn buildSurvivorContextWith(arena: std.mem.Allocator, mode: Mode, case: std.json.Value, settings: Settings, log_ptr: *context.RedactionLog) !std.json.Value {
     const patterns = settings.redact_patterns;
-    var log = context.RedactionLog.init(arena);
+    const log = log_ptr;
     const mutation = present(get(case, "mutation")) orelse return error.DoctestSurvivorNotFound;
     // Every report-sourced id/operator string under an untrusted --input-report is
     // routed through the same path-normalize + secret-scrub pass as .file/.source_ref,
@@ -1393,30 +1427,30 @@ pub fn buildSurvivorContextValue(arena: std.mem.Allocator, mode: Mode, case: std
     // reach the provider, and redactions_applied stays truthful (mirroring the
     // same guard in the mutation AI flows).
     const ev = SurvivorEvidence{
-        .survivor_ref = try context.redactField(arena, s(get(mutation, "survivor_ref")), patterns, &log),
+        .survivor_ref = try context.redactField(arena, s(get(mutation, "survivor_ref")), patterns, log),
         .source_case = .{
-            .doctest_case_id = if (optStr(get(mutation, "doctest_case_id"))) |id| try context.redactField(arena, id, patterns, &log) else null,
-            .file = try context.redactTokenField(arena, s(get(case, "file")), patterns, &log),
-            .source_ref = if (optStr(get(case, "source_ref"))) |sr| try context.redactField(arena, sr, patterns, &log) else null,
+            .doctest_case_id = if (optStr(get(mutation, "doctest_case_id"))) |id| try context.redactField(arena, id, patterns, log) else null,
+            .file = try context.redactTokenField(arena, s(get(case, "file")), patterns, log),
+            .source_ref = if (optStr(get(case, "source_ref"))) |sr| try context.redactField(arena, sr, patterns, log) else null,
         },
         .mutation_case = .{
-            .case_id = try context.redactField(arena, s(get(case, "id")), patterns, &log),
-            .mutant_id = try context.redactField(arena, s(get(mutation, "mutant_id")), patterns, &log),
-            .operator = try context.redactField(arena, s(get(mutation, "operator")), patterns, &log),
+            .case_id = try context.redactField(arena, s(get(case, "id")), patterns, log),
+            .mutant_id = try context.redactField(arena, s(get(mutation, "mutant_id")), patterns, log),
+            .operator = try context.redactField(arena, s(get(mutation, "operator")), patterns, log),
             // The mutated diff is source the AI is meant to see; path-normalize and
             // secret-scrub it (F-4) without redacting the code itself.
-            .mutated_diff = try context.redactStrArray(arena, try readStrArray(arena, get(mutation, "mutated_diff")), patterns, &log),
+            .mutated_diff = try context.redactStrArray(arena, try readStrArray(arena, get(mutation, "mutated_diff")), patterns, log),
             .backend_stability = "stable",
-            .runner_evidence = try readRunnerEvidence(arena, mutation, patterns, &log),
+            .runner_evidence = try readRunnerEvidence(arena, mutation, patterns, log),
         },
     };
-    const meta = try redactedMeta(arena, try survivorMeta(case), patterns, &log);
+    const meta = try redactedMeta(arena, try survivorMeta(case), patterns, log);
     const ctx = SurvivorContextT{
         .provider_mode = provider.modeName(mode),
-        .project = try projectOf(arena, settings, null, patterns, &log),
+        .project = try projectOf(arena, settings, null, patterns, log),
         .doctest = meta,
         .evidence = ev,
-        .privacy = privacyOf(settings, &log),
+        .privacy = privacyOf(settings, log),
     };
     const bytes = try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
     return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
@@ -1499,12 +1533,12 @@ pub fn validateSurvivorPrompt(value: std.json.Value) PromptViolation {
     return .ok;
 }
 
-fn stubSurvivorExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8) redaction.Error!Response {
+fn stubSurvivorExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
     const mutation = get(case, "mutation");
     // The report is untrusted: redact every field echoed into the rendered
     // advisory (summary + evidence refs) so a path- or secret-shaped survivor_ref/
     // id/operator cannot leak to stdout, matching stubExplain/stubSuggest (F-4).
-    var sink = context.RedactionLog.init(arena);
+    var sink = context.RedactionLog.withKnown(arena, known);
     const survivor_ref = try context.redactField(arena, s(getO(mutation, "survivor_ref")), patterns, &sink);
     const dm = try context.redactField(arena, s(get(case, "id")), patterns, &sink);
     const operator = try context.redactField(arena, s(getO(mutation, "operator")), patterns, &sink);
@@ -1542,7 +1576,7 @@ pub fn runSurvivor(arena: std.mem.Allocator, input: SurvivorInput, format: Forma
     const case = resolveSurvivor(report, ref) orelse return error.DoctestSurvivorNotFound;
     try checkSurvivorShape(case);
 
-    const ctx = buildSurvivorContextValue(arena, mode, case, input.settings) catch |e| switch (e) {
+    const built = buildSurvivorContextKnown(arena, mode, case, input.settings) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A missing, ill-typed or out-of-range report value.
         error.AiReportInvalid => return error.AiReportInvalid,
@@ -1550,14 +1584,14 @@ pub fn runSurvivor(arena: std.mem.Allocator, input: SurvivorInput, format: Forma
         // Redaction could not be applied (fail closed).
         else => return error.AiContextInvalid,
     };
-    if (validateSurvivorContext(ctx) != .ok) return error.AiContextInvalid;
-    const prompt = buildSurvivorPromptValue(arena, ctx) catch |e| switch (e) {
+    if (validateSurvivorContext(built.value) != .ok) return error.AiContextInvalid;
+    const prompt = buildSurvivorPromptValue(arena, built.value) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.AiContextInvalid,
     };
     if (validateSurvivorPrompt(prompt) != .ok) return error.AiContextInvalid;
 
-    const response = stubSurvivorExplain(arena, case, input.settings.redact_patterns) catch |e| switch (e) {
+    const response = stubSurvivorExplain(arena, case, input.settings.redact_patterns, built.known) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RedactionFailed => return error.AiContextInvalid,
     };

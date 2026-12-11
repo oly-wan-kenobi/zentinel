@@ -7,9 +7,10 @@
 //   1. Configured LABEL patterns (`ai.redact_patterns`, default `(?i)api[_-]?key`
 //      and `(?i)token`). A pattern names a secret-bearing KEY. It redacts the
 //      VALUE assigned to a key that contains a match -- `API_KEY=abc`,
-//      `token: "abc"`, `"apiKey": "abc"` -- and nothing else, so a file called
-//      `src/tokenizer.zig` or a variable called `token` is left alone. See
-//      `assignedValue` for the exact shapes.
+//      `token: "abc"`, `"apiKey": "abc"`, `--token abc` -- and nothing else, so
+//      a file called `src/tokenizer.zig` or a variable called `token` is left
+//      alone. An HTTP `Authorization` header is such a key whatever is
+//      configured. See `assignedValue` for the exact shapes.
 //   2. Built-in secret VALUE shapes (`matchSecretValue`): GitHub tokens, the AWS
 //      access-key id (`AKIA`/`ASIA`; the secret access key is intentionally NOT
 //      shape-matched -- it is generic base64 and would over-redact), Anthropic
@@ -19,6 +20,10 @@
 //      credential.
 //   3. Absolute-path normalization (`normalizeAbsolutePaths`): POSIX, `~`/`~user`
 //      home, Windows drive and UNC paths become the `<path>` placeholder.
+//
+// A context build also redacts every value that (1) or (2) redacted in one
+// field wherever else it appears (`KnownSet`), and treats the cuts in a report
+// excerpt as the end of a value (`redactExcerpt`).
 //
 // Redaction FAILS CLOSED -- an unsupported or malformed configured pattern
 // returns `error.RedactionFailed` so the caller aborts the AI flow rather than
@@ -55,6 +60,19 @@ pub const Redacted = struct {
     /// that redacts an array line by line must keep redacting the following lines
     /// until one carries the END marker (see `context.redactStrArray`).
     open_pem: bool = false,
+    /// Every value redacted by a label or a built-in token shape, verbatim, with
+    /// the configured pattern that labeled it (null for a built-in shape). A
+    /// context build redacts the same values wherever else they appear
+    /// (`KnownSet`), so a secret redacted in one field does not leak from
+    /// another field that shows it without a label.
+    values: []const Value = &.{},
+};
+
+/// One redacted value (`Redacted.values`).
+pub const Value = struct {
+    text: []const u8,
+    /// The configured pattern that labeled it, or null for a built-in shape.
+    pattern: ?[]const u8,
 };
 
 // --- Absolute-path normalization ---------------------------------------------
@@ -192,6 +210,15 @@ fn spanEnd(text: []const u8, start: usize, body: usize, mode: PathMode, stop_at_
     return trimTrailingPathPunctuation(text, start, end);
 }
 
+/// True when `text[..i]` ends with a path byte, or with a redaction marker that
+/// replaced bytes of the same token (`src/[REDACTED]/x.zig` is still one
+/// relative path, not `src/[REDACTED]` and an absolute `/x.zig`).
+fn glued(text: []const u8, i: usize) bool {
+    if (i == 0) return false;
+    if (isPathByte(text[i - 1])) return true;
+    return i >= marker.len and std.mem.eql(u8, text[i - marker.len .. i], marker);
+}
+
 /// A `/`-rooted path. A `/` starts one at a token boundary: start of text, after
 /// a non-path byte, after a `:` (`label:/abs`, `scheme://abs`), or glued to an
 /// option (`-I/abs`). A `//`-led run is a Zig comment marker (`//`, `///`,
@@ -201,7 +228,7 @@ fn spanEnd(text: []const u8, start: usize, body: usize, mode: PathMode, stop_at_
 /// operator (`a / b`) is never a path.
 fn posixPathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
     const prev_is_colon = i > 0 and text[i - 1] == ':';
-    if (i > 0 and isPathByte(text[i - 1]) and !prev_is_colon and !optionGluedBefore(text, i)) return null;
+    if (glued(text, i) and !prev_is_colon and !optionGluedBefore(text, i)) return null;
     var lead: usize = 1;
     while (i + lead < text.len and text[i + lead] == '/') lead += 1;
     // A slash followed by whitespace is an operator or a comment marker in every
@@ -226,7 +253,7 @@ fn posixPathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
 
 /// A home-directory path: `~/...` or `~user/...` at a token boundary.
 fn homePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
-    if (i > 0 and isPathByte(text[i - 1]) and !optionGluedBefore(text, i)) return null;
+    if (glued(text, i) and !optionGluedBefore(text, i)) return null;
     var j = i + 1;
     while (j < text.len and isNameByte(text[j])) j += 1;
     if (j >= text.len or text[j] != '/') return null;
@@ -236,7 +263,7 @@ fn homePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
 /// A Windows drive path: `C:\...` or `C:/...` at a token boundary.
 fn drivePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
     if (!isWindowsAbsoluteAt(text, i)) return null;
-    if (i > 0 and isPathByte(text[i - 1]) and text[i - 1] != ':' and !optionGluedBefore(text, i)) return null;
+    if (glued(text, i) and text[i - 1] != ':' and !optionGluedBefore(text, i)) return null;
     return spanEnd(text, i, i + 3, mode, true);
 }
 
@@ -244,7 +271,7 @@ fn drivePathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
 /// so a Zig multiline-string line (`\\text`) is not mistaken for one.
 fn uncPathEnd(text: []const u8, i: usize, mode: PathMode) ?usize {
     if (i + 1 >= text.len or text[i + 1] != '\\') return null;
-    if (i > 0 and isPathByte(text[i - 1]) and !optionGluedBefore(text, i)) return null;
+    if (glued(text, i) and !optionGluedBefore(text, i)) return null;
     const host = i + 2;
     var j = host;
     while (j < text.len and isNameByte(text[j])) j += 1;
@@ -433,66 +460,213 @@ fn quotedContents(text: []const u8, open_after: usize, char: u8, escaped: bool) 
     return .{ .start = open_after, .end = j };
 }
 
-/// The value assigned to the key run that ends at `key_end`, or null when the
-/// run is not the key of an assignment. Three shapes count -- the ones a secret
-/// is actually written in:
+/// The value assigned to the key run `text[key_start..key_end]` (a run that
+/// contains a configured label, or an `Authorization` header name), or null
+/// when the run is not the key of an assignment. The shapes a secret is
+/// written in:
 ///
-///   * `key=value`   -- `=` with no space on either side (shell, env, URL query,
-///                      `--flag=value`). The value is quoted, or the bytes up to
-///                      the next whitespace, quote or `&`.
-///   * `key = "v"`, `key: "v"`, `"key": "v"` -- `=` or `:` with optional spaces
-///                      and a QUOTED value (source, JSON, TOML, YAML).
-///   * `key: value`  -- `:`, a space, and one bare token that ends the line
-///                      (YAML, an HTTP header, a log line).
+///   * `key=value` -- `=` with no space on either side (shell, env, URL query,
+///     `--flag=value`): the bytes up to the next whitespace, quote or `&`.
+///   * `key:value` -- `:` with no space on either side (compact JSON, a log
+///     line): the bytes up to the next whitespace, quote, `,`, `;`, `&`, `)`,
+///     `}` or `]`.
+///   * `key = "v"`, `key: "v"`, `"key": "v"`, `key=\n  "v"` -- `=` or `:` and a
+///     QUOTED value, on the same line or at the start of the next one (source,
+///     JSON, TOML, YAML).
+///   * `key = value` -- a spaced `=` and one bare value that ends the line or
+///     the enclosing quoted string, does not end in `;` or `,`, and is not code
+///     (it holds no `(`, `{` or `[`, and starts with none of `. @ & * ! ? $`).
+///   * `key: value` -- a spaced `:` and one bare value that ends the line or
+///     the enclosing quoted string (YAML, an HTTP header, a log line); or that is
+///     followed by more text (`token: v1, user: bob`, `{"token": 123, ...}`)
+///     when it holds a digit and is not a Zig number type (`u8`, `f64`).
+///   * `KEY<TAB>value` -- tabs and one bare value that ends the line.
+///   * `--key value`, `-key value` -- a command-line flag at a token boundary
+///     and the next argument, quoted or bare, that is not itself a flag.
+///
+/// A quoted key needs only to contain the label (`"auth.token": "v"`). After any
+/// separator, an HTTP auth scheme word (`Bearer`, `Basic`, `Token`, `Digest`,
+/// `Negotiate`, `Bot`) is kept and the credential after it is the value.
 ///
 /// Everything else is left alone: `token == other`, `const token = next();`,
-/// `token: Token,`, `expected token ';'`.
+/// `const token = other;`, `token: Token,`, `expected token ';'`.
 fn assignedValue(text: []const u8, key_start: usize, key_end: usize) ?Span {
     var j = key_end;
-    // A quoted key (`"token": ...`) closes its quote before the separator.
-    if (key_start > 0) {
-        if (quoteAt(text, j)) |q| {
-            if (text[key_start - 1] == q.char) j = q.after;
-        }
-    }
-    const tight = j == key_end;
+    // A quoted key closes its quote before the separator. The label only has to
+    // be inside it (`"token": ...`, `"auth.token": ...`).
+    if (quoteAt(text, j)) |q| j = q.after;
+    const quoted_key = j != key_end;
+    const gap_start = j;
     while (j < text.len and (text[j] == ' ' or text[j] == '\t')) j += 1;
+    const spaced_before = j != gap_start;
     if (j >= text.len) return null;
     const sep = text[j];
-    if (sep != '=' and sep != ':') return null;
-    const spaced_before = !(tight and j == key_end);
+    if (sep != '=' and sep != ':') {
+        if (quoted_key or !spaced_before or isLineBreak(sep)) return null;
+        if (isFlagAt(text, key_start)) return flagValue(text, j);
+        // `KEY<TAB>value`: only tabs between the key and its value.
+        for (text[gap_start..j]) |c| if (c != '\t') return null;
+        return lineEndingValue(text, j);
+    }
     var v = j + 1;
     if (v >= text.len) return null;
-    // `==`, `=>`, `::` are operators, not assignments.
+    // `==`, `=>`, `::`, `:=` are operators, not assignments.
     if (text[v] == '=' or text[v] == '>' or text[v] == ':') return null;
     const sep_end = v;
     while (v < text.len and (text[v] == ' ' or text[v] == '\t')) v += 1;
+    const spaced_after = v != sep_end;
     if (v >= text.len) return null;
 
-    if (quoteAt(text, v)) |q| {
-        const contents = quotedContents(text, q.after, q.char, q.escaped);
-        return if (contents.end > contents.start) contents else null;
+    if (quoteAt(text, v)) |q| return quotedValue(text, q);
+    if (isLineBreak(text[v])) {
+        // A separator that ends the line, and a quoted value on the next one
+        // (`const api_key =\n    "v";`).
+        var n = v + 1;
+        if (text[v] == '\r' and n < text.len and text[n] == '\n') n += 1;
+        while (n < text.len and (text[n] == ' ' or text[n] == '\t')) n += 1;
+        if (quoteAt(text, n)) |q| return quotedValue(text, q);
+        return null;
     }
-    if (isLineBreak(text[v])) return null;
 
-    if (sep == '=') {
-        if (spaced_before or v != sep_end) return null;
+    if (sep == '=' and !spaced_before and !spaced_after) {
         var end = v;
         while (end < text.len and !isPathSpace(text[end]) and !isQuote(text[end]) and text[end] != '&') end += 1;
         return if (end > v) .{ .start = v, .end = end } else null;
     }
+    if (schemeCredential(text, v)) |cred| return cred;
+    // `key:value` is never a path or URL root (`token:/x`, `token://x`).
+    if (sep == ':' and !spaced_after and (text[v] == '/' or text[v] == '\\')) return null;
+    // Checked before the value is scanned, and the scan stops at a code opener,
+    // so a run of rejected candidates stays linear.
+    if (isCodeStart(text[v])) return null;
+    const end = bareValueEnd(text, v);
+    if (end == v or (end < text.len and isCodeOpener(text[end]))) return null;
+    const value = text[v..end];
+    if (sep == ':' and !spaced_after) return .{ .start = v, .end = end };
+    const closes = endsLineOrString(text, end);
+    if (sep == '=') {
+        // `key = value`: a statement such as `const token = other;` ends in `;`.
+        return if (closes) .{ .start = v, .end = end } else null;
+    }
+    if (closes) return .{ .start = v, .end = end };
+    // `key: value` followed by more text: only a value that holds a digit, so a
+    // field type (`token: Token,`) is not mistaken for one.
+    if (std.mem.findAny(u8, value, "0123456789") == null or isZigNumberType(value)) return null;
+    return .{ .start = v, .end = end };
+}
 
-    // `key: value` -- a bare token that ends the line.
-    if (v == sep_end) return null;
+/// The value of a quoted string whose opening quote is `q`, without an auth
+/// scheme word that starts it (`"Bearer abc"` keeps `Bearer`).
+fn quotedValue(text: []const u8, q: anytype) ?Span {
+    const contents = quotedContents(text, q.after, q.char, q.escaped);
+    if (contents.end <= contents.start) return null;
+    if (schemeCredential(text[0..contents.end], contents.start)) |cred| return cred;
+    return contents;
+}
+
+/// End of a bare value starting at `v`: the next whitespace, quote, or one of
+/// `, ; & ) } ]`, or a code opener `( { [` (which makes it code, not a value).
+fn bareValueEnd(text: []const u8, v: usize) usize {
     var end = v;
-    while (end < text.len and !isPathSpace(text[end])) : (end += 1) {
+    while (end < text.len and !isPathSpace(text[end]) and quoteAt(text, end) == null) : (end += 1) {
         switch (text[end]) {
-            ',', ';', '(', ')', '{', '}', '[', ']', '"', '\'' => return null,
+            ',', ';', '&', ')', '}', ']', '(', '{', '[' => break,
             else => {},
         }
     }
-    if (end < text.len and !isLineBreak(text[end])) return null;
-    return .{ .start = v, .end = end };
+    return end;
+}
+
+/// True when the bare value at `text[..end]` is the last thing on its line, or
+/// the last thing in the quoted string that encloses it (`"X-Api-Key: v"`).
+fn endsLineOrString(text: []const u8, end: usize) bool {
+    if (end < text.len and (isQuote(text[end]) or text[end] == '\\')) return true;
+    var k = end;
+    while (k < text.len and (text[k] == ' ' or text[k] == '\t')) k += 1;
+    return k == text.len or isLineBreak(text[k]);
+}
+
+/// True for the first byte of a bare value that reads as code rather than as a
+/// secret: a literal (`.{}`, `[4]u8`, `{s}`), a field or reference (`.eof`,
+/// `&x`, `*T`, `?T`, `!T`, `@import`), or a shell variable (`$TOKEN`).
+fn isCodeStart(c: u8) bool {
+    return switch (c) {
+        '.', '@', '&', '*', '!', '?', '$', '(', '{', '[' => true,
+        else => false,
+    };
+}
+
+/// A byte that makes the bare value before it a call or a literal (`next()`,
+/// `Token.init(a)`, `T{}`, `x[0]`).
+fn isCodeOpener(c: u8) bool {
+    return c == '(' or c == '{' or c == '[';
+}
+
+/// True for a Zig integer or float type name (`u8`, `i64`, `usize`-free
+/// `u7`, `f32`), which a struct field written `token: u32,` holds.
+fn isZigNumberType(value: []const u8) bool {
+    if (value.len < 2) return false;
+    if (value[0] != 'u' and value[0] != 'i' and value[0] != 'f') return false;
+    for (value[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// A bare value that ends its line: up to the next whitespace, which must be
+/// followed only by spaces or tabs to the end of the line.
+fn lineEndingValue(text: []const u8, v: usize) ?Span {
+    var end = v;
+    while (end < text.len and !isPathSpace(text[end])) end += 1;
+    if (end == v) return null;
+    var k = end;
+    while (k < text.len and (text[k] == ' ' or text[k] == '\t')) k += 1;
+    return if (k == text.len or isLineBreak(text[k])) .{ .start = v, .end = end } else null;
+}
+
+/// True when the key run at `key_start` is a command-line flag: one or two
+/// dashes and a letter, at the start of the text or after whitespace or a quote.
+fn isFlagAt(text: []const u8, key_start: usize) bool {
+    if (key_start > 0 and !isPathSpace(text[key_start - 1]) and !isQuote(text[key_start - 1])) return false;
+    var d = key_start;
+    while (d < text.len and text[d] == '-') d += 1;
+    const dashes = d - key_start;
+    return dashes >= 1 and dashes <= 2 and d < text.len and std.ascii.isAlphabetic(text[d]);
+}
+
+/// The argument after a flag, starting at `v`: quoted, or bare up to the next
+/// whitespace or quote. Another flag is not a value.
+fn flagValue(text: []const u8, v: usize) ?Span {
+    if (quoteAt(text, v)) |q| return quotedValue(text, q);
+    if (text[v] == '-') return null;
+    var end = v;
+    while (end < text.len and !isPathSpace(text[end]) and quoteAt(text, end) == null) end += 1;
+    return if (end > v) .{ .start = v, .end = end } else null;
+}
+
+const auth_schemes = [_][]const u8{ "bearer", "basic", "token", "digest", "negotiate", "bot" };
+
+/// When an HTTP auth scheme word starts `text[v..]`, the credential after it.
+fn schemeCredential(text: []const u8, v: usize) ?Span {
+    for (auth_schemes) |scheme| {
+        if (v + scheme.len >= text.len) continue;
+        if (!std.ascii.eqlIgnoreCase(text[v .. v + scheme.len], scheme)) continue;
+        var c = v + scheme.len;
+        if (text[c] != ' ' and text[c] != '\t') continue;
+        while (c < text.len and (text[c] == ' ' or text[c] == '\t')) c += 1;
+        if (c >= text.len or !std.ascii.isAlphanumeric(text[c])) continue;
+        const end = bareValueEnd(text, c);
+        if (end < text.len and isCodeOpener(text[end])) continue;
+        return .{ .start = c, .end = end };
+    }
+    return null;
+}
+
+/// True when the key run is an HTTP `Authorization` or `Proxy-Authorization`
+/// header name. Its value is a credential whatever labels are configured.
+fn isAuthorizationKey(key: []const u8) bool {
+    const name = "authorization";
+    if (key.len < name.len or !std.ascii.eqlIgnoreCase(key[key.len - name.len ..], name)) return false;
+    if (key.len == name.len) return true;
+    return std.ascii.eqlIgnoreCase(key, "proxy-authorization");
 }
 
 // --- Built-in secret VALUE shapes ------------------------------------------
@@ -878,6 +1052,7 @@ pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []con
     @memset(applied_flags, false);
     var builtin_matched = false;
     var open_pem = false;
+    var values: std.ArrayList(Value) = .empty;
     var seg_start: usize = 0;
     var after_omission = false;
     var search: usize = 0;
@@ -901,6 +1076,7 @@ pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []con
         }
         builtin_matched = builtin_matched or r.builtin_matched;
         open_pem = r.open_pem;
+        try values.appendSlice(arena, r.values);
         const l = line orelse break;
         try out.appendSlice(arena, text[l.start..l.end]);
         seg_start = l.end;
@@ -916,6 +1092,7 @@ pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []con
         .applied = try applied.toOwnedSlice(arena),
         .builtin_matched = builtin_matched,
         .open_pem = open_pem,
+        .values = try values.toOwnedSlice(arena),
     };
 }
 
@@ -935,6 +1112,8 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
     // and separator before it are still emitted byte by byte, so a built-in
     // shape inside them is redacted as usual.
     var pending: ?Span = null;
+    var pending_pattern: ?[]const u8 = null;
+    var values: std.ArrayList(Value) = .empty;
     // Every key run is analyzed once, at its first byte, so a long run with many
     // label matches stays linear.
     var analyzed_until: usize = 0;
@@ -963,27 +1142,30 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
                 pending = null;
             } else if (i >= span.start) {
                 try out.appendSlice(arena, marker);
+                try values.append(arena, .{ .text = text[i..span.end], .pattern = pending_pattern });
+                if (pending_pattern == null) builtin_matched = true;
                 i = span.end;
                 last_marker_end = i;
                 pending = null;
                 continue;
             }
         }
-        if (compiled.items.len > 0 and i >= analyzed_until and isKeyByte(text[i])) {
+        if (i >= analyzed_until and isKeyByte(text[i])) {
             var key_end = i;
             while (key_end < text.len and isKeyByte(text[key_end])) key_end += 1;
             analyzed_until = key_end;
             const key = text[i..key_end];
-            var labeled = false;
-            for (compiled.items) |pat| {
+            var first: ?usize = null;
+            for (compiled.items, 0..) |pat, pi| {
                 if (matchesInKey(pat, key)) {
-                    labeled = true;
+                    first = pi;
                     break;
                 }
             }
-            if (labeled) {
+            if (first != null or isAuthorizationKey(key)) {
                 if (assignedValue(text, i, key_end)) |span| {
                     pending = span;
+                    pending_pattern = if (first) |pi| patterns[pi] else null;
                     for (compiled.items, 0..) |pat, pi| {
                         if (matchesInKey(pat, key)) applied_flags[pi] = true;
                     }
@@ -994,6 +1176,7 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
         if (matchSecretValue(text, i, &scan, &pem_open_here)) |end| {
             if (end > i) {
                 try out.appendSlice(arena, marker);
+                if (!std.mem.startsWith(u8, text[i..], pem_begin)) try values.append(arena, .{ .text = text[i..end], .pattern = null });
                 i = end;
                 last_marker_end = i;
                 builtin_matched = true;
@@ -1014,5 +1197,173 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
         .applied = try applied.toOwnedSlice(arena),
         .builtin_matched = builtin_matched,
         .open_pem = open_pem,
+        .values = try values.toOwnedSlice(arena),
     };
+}
+
+// --- The same value in every field -------------------------------------------
+//
+// A label or a shape identifies a secret where it is written as one
+// (`--token s3cr3t`, `X-Api-Key: s3cr3t`), but the same bytes can appear in
+// another field with nothing around them that marks them as a secret: the
+// command line shows a header the argv redacted, a test prints the token it
+// was given. A context build therefore runs twice: the first pass collects
+// every value a rule redacted (`Redacted.values`), and the second redacts every
+// occurrence of those values in every field (`KnownSet`).
+
+/// Shortest collected value that is redacted wherever it appears: a shorter one
+/// (`1`, `abc`) would rewrite ordinary text.
+pub const known_min_len = 6;
+/// Longest collected value; anything longer is a block, not a token.
+pub const known_max_len = 1024;
+
+/// The label a known value is logged under: its configured pattern, or null
+/// for a built-in shape.
+pub const KnownValue = Value;
+
+/// The redacted values of a first pass, matched in one linear scan per text
+/// (Aho-Corasick over the value bytes).
+pub const KnownSet = struct {
+    values: []const KnownValue,
+    /// Child of `(node << 8) | byte`.
+    edges: std.AutoHashMapUnmanaged(u64, u32),
+    fail: []const u32,
+    /// The longest value that ends at each node (directly or through its
+    /// failure links), as an index into `values`.
+    out: []const ?u32,
+
+    /// True for a collected value worth redacting everywhere: long enough to
+    /// be specific, a single line, and not overlapping a redaction marker
+    /// (a value that holds `[`, `]`, `<` or `>`, or that a marker holds, could
+    /// match across or inside one).
+    fn eligible(text: []const u8) bool {
+        if (text.len < known_min_len or text.len > known_max_len) return false;
+        if (std.mem.findAny(u8, text, "[]<>\r\n") != null) return false;
+        return std.mem.find(u8, marker, text) == null and std.mem.find(u8, path_marker, text) == null;
+    }
+
+    pub fn build(arena: std.mem.Allocator, collected: []const KnownValue) std.mem.Allocator.Error!KnownSet {
+        var values: std.ArrayList(KnownValue) = .empty;
+        var edges: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        var bytes: std.ArrayList(u8) = .empty; // the byte that leads to each node
+        var first_child: std.ArrayList(?u32) = .empty;
+        var next_sibling: std.ArrayList(?u32) = .empty;
+        var own: std.ArrayList(?u32) = .empty;
+        try bytes.append(arena, 0);
+        try first_child.append(arena, null);
+        try next_sibling.append(arena, null);
+        try own.append(arena, null);
+        for (collected) |value| {
+            if (!eligible(value.text)) continue;
+            var node: u32 = 0;
+            for (value.text) |c| {
+                const key = (@as(u64, node) << 8) | c;
+                if (edges.get(key)) |child| {
+                    node = child;
+                    continue;
+                }
+                const child: u32 = @intCast(bytes.items.len);
+                try bytes.append(arena, c);
+                try first_child.append(arena, null);
+                try next_sibling.append(arena, first_child.items[node]);
+                first_child.items[node] = child;
+                try own.append(arena, null);
+                try edges.put(arena, key, child);
+                node = child;
+            }
+            if (own.items[node] == null) {
+                own.items[node] = @intCast(values.items.len);
+                try values.append(arena, value);
+            }
+        }
+
+        const n = bytes.items.len;
+        const fail = try arena.alloc(u32, n);
+        const out = try arena.alloc(?u32, n);
+        fail[0] = 0;
+        out[0] = null;
+        // Breadth-first, so a node's failure target is final before its children.
+        var queue: std.ArrayList(u32) = .empty;
+        var child_it = first_child.items[0];
+        while (child_it) |child| : (child_it = next_sibling.items[child]) {
+            fail[child] = 0;
+            out[child] = own.items[child];
+            try queue.append(arena, child);
+        }
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const node = queue.items[head];
+            var it = first_child.items[node];
+            while (it) |child| : (it = next_sibling.items[child]) {
+                const c = bytes.items[child];
+                var f = fail[node];
+                const target: u32 = while (true) {
+                    if (edges.get((@as(u64, f) << 8) | c)) |t| break t;
+                    if (f == 0) break 0;
+                    f = fail[f];
+                };
+                fail[child] = target;
+                out[child] = own.items[child] orelse out[target];
+                try queue.append(arena, child);
+            }
+        }
+        return .{ .values = values.items, .edges = edges, .fail = fail, .out = out };
+    }
+
+    pub fn isEmpty(self: KnownSet) bool {
+        return self.values.len == 0;
+    }
+
+    /// `text` with every occurrence of a known value replaced by `marker`
+    /// (overlapping occurrences merged), and the values that matched.
+    pub fn apply(self: KnownSet, arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!struct { text: []const u8, matched: []const KnownValue } {
+        if (self.isEmpty()) return .{ .text = text, .matched = &.{} };
+        var spans: std.ArrayList(Span) = .empty;
+        var matched: std.ArrayList(KnownValue) = .empty;
+        var state: u32 = 0;
+        for (text, 0..) |c, i| {
+            while (true) {
+                if (self.edges.get((@as(u64, state) << 8) | c)) |next| {
+                    state = next;
+                    break;
+                }
+                if (state == 0) break;
+                state = self.fail[state];
+            }
+            const hit = self.out[state] orelse continue;
+            const value = self.values[hit];
+            try matched.append(arena, value);
+            var span: Span = .{ .start = i + 1 - value.text.len, .end = i + 1 };
+            // Spans arrive in order of their end; merge every earlier one this
+            // span overlaps.
+            while (spans.items.len > 0 and spans.items[spans.items.len - 1].end >= span.start) {
+                const top = spans.pop().?;
+                span.start = @min(span.start, top.start);
+            }
+            try spans.append(arena, span);
+        }
+        if (spans.items.len == 0) return .{ .text = text, .matched = &.{} };
+        var outb: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        for (spans.items) |span| {
+            try outb.appendSlice(arena, text[at..span.start]);
+            try outb.appendSlice(arena, marker);
+            at = span.end;
+        }
+        try outb.appendSlice(arena, text[at..]);
+        return .{ .text = try outb.toOwnedSlice(arena), .matched = matched.items };
+    }
+};
+
+/// When `arg` is one command-line flag (`--token`, `-api-key`: one or two dashes,
+/// a letter, key bytes, no `=`) whose name contains a configured label, the
+/// first such pattern: the next argument is the flag's value and is redacted
+/// whole. Fails closed like `redact`.
+pub fn flagLabel(arena: std.mem.Allocator, arg: []const u8, patterns: []const []const u8) Error!?[]const u8 {
+    if (!isFlagAt(arg, 0)) return null;
+    for (arg) |c| if (!isKeyByte(c)) return null;
+    for (patterns) |p| {
+        if (matchesInKey(try compilePattern(arena, p), arg)) return p;
+    }
+    return null;
 }
