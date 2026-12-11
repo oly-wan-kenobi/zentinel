@@ -388,6 +388,11 @@ change between minor versions; breaking changes are called out here.
   rewrites exactly the listed duration forms (an integer or decimal count of
   `ns`, `us` or `ms`, or a decimal count of seconds, as a whole word) and
   leaves timestamps, whole seconds and versions alone.
+- **`doctest --case ./docs/x.md:3` did not find the case.** The file part of
+  a `file:line[:label]` selector was compared byte for byte with the
+  normalized document path, so a ref spelled the way `--file` accepts it
+  (`./docs/x.md`, `docs//x.md`) was "case not found". It is now normalized
+  the same way first.
 
 ### Added
 

@@ -702,3 +702,23 @@ test "the documentation path is normalized to one spelling" {
     try expectEqualStrings("/abs/x.md", try dc.normalizeDocPath(a, "/abs//x.md"));
     try expectEqualStrings("../x.md", try dc.normalizeDocPath(a, "../x.md"));
 }
+
+test "regression: a --case source ref selects the case however its file part is spelled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rec = Recorder{ .out = ok("") };
+    var plans = Plans{};
+    const src = "```bash cli\nzentinel version\n```\n\n```bash cli case:second\nzentinel version\n```\n";
+    const doc = [_]dc.Doc{.{ .file = "docs/x.md", .source = src }};
+    // `--file ./docs/x.md` and `docs/x.md` name one document, so the case's
+    // own `source_ref` (docs/x.md:5:second) must be reachable through the
+    // same spellings. The file part was compared byte for byte, so
+    // `./docs/x.md:5` was "case not found".
+    for ([_][]const u8{ "./docs/x.md:5", "docs//x.md:5", "docs/./x.md:5:second" }) |ref| {
+        const out = try dc.runDocs(a, .{ .format = .json, .case_ref = ref }, &doc, obs(), depsOf(&rec, &plans));
+        try expectEqual(@as(u64, 1), out.report.summary.total);
+        try expectEqualStrings("docs/x.md:5:second", out.report.cases[0].source_ref);
+    }
+    try std.testing.expectError(error.CaseNotFound, dc.runDocs(a, .{ .case_ref = "./docs/x.md:3" }, &doc, obs(), depsOf(&rec, &plans)));
+}

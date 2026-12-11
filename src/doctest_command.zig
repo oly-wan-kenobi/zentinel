@@ -261,7 +261,7 @@ fn runPass(
         if (options.case_ref) |ref| {
             // The selector names exactly one case: look for it document by
             // document and run nothing from a document that does not hold it.
-            const picked = selectByRef(extracted, ref) catch |err| switch (err) {
+            const picked = selectByRef(arena, extracted, ref) catch |err| switch (err) {
                 error.CaseNotFound => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -661,7 +661,9 @@ const Selected = struct {
 /// rejected (CaseNotFound) rather than silently ignored, so `file:line:other`
 /// cannot resolve to the case labeled differently at that line. An invalid
 /// doctest is selectable the same way, so a focused run still reports it.
-fn selectByRef(extracted: extractor.Extracted, ref: []const u8) RunError!Selected {
+/// The ref's file part is normalized like a `--file` path (normalizeDocPath),
+/// so `./docs/x.md:3` selects the case whose ref is `docs/x.md:3`.
+fn selectByRef(arena: std.mem.Allocator, extracted: extractor.Extracted, ref: []const u8) RunError!Selected {
     if (std.mem.startsWith(u8, ref, "dt_")) {
         for (extracted.cases) |c| {
             if (std.mem.eql(u8, c.id, ref)) return .{ .valid = c };
@@ -671,7 +673,8 @@ fn selectByRef(extracted: extractor.Extracted, ref: []const u8) RunError!Selecte
         }
         return error.CaseNotFound;
     }
-    const want = case_mod.parseRef(ref) orelse return error.CaseNotFound;
+    var want = case_mod.parseRef(ref) orelse return error.CaseNotFound;
+    want.file = try normalizeDocPath(arena, want.file);
     for (extracted.cases) |c| {
         if (refSelects(want, c)) return .{ .valid = c };
     }
