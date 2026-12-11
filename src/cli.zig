@@ -14,18 +14,21 @@ const exec = @import("zentinel_exec");
 const config_path = zentinel.config_default_path;
 const read_limit = std.Io.Limit.limited(1 << 20);
 
-/// Upper bound for ONE project source file read into memory. Deliberately far
-/// above `read_limit` (which sizes config and manifest reads): generated tables
-/// and amalgamated sources of several MiB are ordinary Zig, and a file that
-/// `check` accepts must not abort `run`/`list-mutants`. The bound only keeps a
-/// pathological input from exhausting memory.
+/// Upper bound for ONE project source file read into memory, inclusive: a file
+/// of exactly 64 MiB is read. Deliberately far above `read_limit` (which sizes
+/// config and manifest reads): generated tables and amalgamated sources of
+/// several MiB are ordinary Zig, and a file that `check` accepts must not abort
+/// `run`/`list-mutants`. The bound only keeps a pathological input from
+/// exhausting memory.
 const source_read_limit_bytes: usize = 64 << 20;
-const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes);
+/// `readFileAlloc` fails once its limit is reached, not only when it is
+/// exceeded, so the reader's limit sits one byte above the inclusive bound.
+const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes + 1);
 
 /// Print `ZNTL_BACKEND_PARSE_ERROR` for the first source file the backend
 /// refused, with the location and label of its first diagnostic. A file nested
-/// deeper than the backend's limit gets the limit spelled out: unlike a syntax
-/// error, that is a file Zig itself may still accept.
+/// deeper than one of the backend's limits gets the limit spelled out: unlike a
+/// syntax error, that is a file Zig itself may still accept.
 fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_command.FileSource, stderr: *std.Io.Writer) !void {
     const failure = (try zentinel.run_command.firstBackendParseFailure(gpa, files)) orelse {
         try stderr.writeAll("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse one or more source files\n");
@@ -34,6 +37,8 @@ fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_c
     try stderr.print("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse source file {s}:{d}:{d}: {s}", .{ failure.path, failure.line, failure.column, failure.message });
     if (std.mem.eql(u8, failure.message, "nesting_too_deep")) {
         try stderr.print(" (brackets nested deeper than {d} levels; list the file under `project.exclude` to skip it)", .{zentinel.ast_backend.max_nesting_depth});
+    } else if (std.mem.eql(u8, failure.message, "expression_too_deep")) {
+        try stderr.print(" (an expression or operator chain deeper than {d} levels; list the file under `project.exclude` to skip it)", .{zentinel.ast_backend.max_expression_depth});
     }
     try stderr.writeAll("\n");
 }
@@ -1401,7 +1406,8 @@ fn resolveScopeFiles(
 /// diagnostic and return null (the caller exits 2) when a directory that may
 /// hold eligible files cannot be read. Directories the config excludes, or that
 /// no include pattern reaches, are never opened, so an unreadable tree outside
-/// the source set does not fail the command.
+/// the source set does not fail the command. Each symlink and non-UTF-8 path
+/// discovery leaves out is named in a note.
 fn discoverSources(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1410,14 +1416,23 @@ fn discoverSources(
     stderr: *std.Io.Writer,
 ) !?[][]const u8 {
     var failure: zentinel.project_model.WalkFailure = .{};
-    return zentinel.project_model.discoverDetailed(gpa, io, root_dir, cfg.include, cfg.exclude, &failure) catch |err| switch (err) {
+    const found = zentinel.project_model.discoverReporting(gpa, io, root_dir, cfg.include, cfg.exclude, &failure) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WalkFailed => {
-            const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else failure.path;
+            const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else try zentinel.project_model.displayPath(gpa, failure.path);
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read directory {s}: {s}\n", .{ where, @errorName(failure.cause) });
             return null;
         },
     };
+    for (found.skipped) |skip| {
+        const shown = try zentinel.project_model.displayPath(gpa, skip.path);
+        switch (skip.reason) {
+            .symlink => try stderr.print("note: skipped symlink {s}: source discovery does not follow symbolic links\n", .{shown}),
+            .not_utf8 => try stderr.print("note: skipped {s}: the path is not valid UTF-8\n", .{shown}),
+        }
+    }
+    if (found.skipped.len > 0) try stderr.flush();
+    return found.files;
 }
 
 /// `zentinel run`: load config, validate Zig, discover eligible source files

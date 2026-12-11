@@ -237,3 +237,27 @@ test "regression: a cleanup expression ending in `}` still swallows the statemen
         try expectEqual(@as(usize, 0), tree.errors.len);
     }
 }
+
+test "regression: an errdefer whose body holds only a comment is not mutated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `errdefer { // nothing }` is already an empty errdefer: replacing it with
+    // `errdefer {}` changed nothing and could only survive.
+    var parsed = try ast_backend.parse(std.testing.allocator, "p.zig",
+        \\pub fn f(x: anyerror!u8) !u8 {
+        \\    errdefer {
+        \\        // nothing to clean up yet
+        \\    }
+        \\    errdefer {} // trailing
+        \\    errdefer { // one
+        \\        // two
+        \\    }
+        \\    return x;
+        \\}
+        \\
+    );
+    defer parsed.deinit();
+    try expectEqual(@as(usize, 0), (try collect(a, parsed)).len);
+}

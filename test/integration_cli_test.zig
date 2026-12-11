@@ -1643,3 +1643,60 @@ test "regression: project.root, sibling and test command errors name the config 
     try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
     try expectContains(out.stderr, "ci/zentinel.toml:5: report.output_dir must stay within the project root (a path component is a symlink): outlink/r [report.output_dir]");
 }
+
+/// `pub fn f` returning `q + a + ... + a` with `terms` operands after an
+/// `orelse` (whose candidate the AstGen filter lowers), and `pub fn g` with an
+/// `else if` chain of `branches` links.
+fn longChainSource(a: std.mem.Allocator, terms: usize, branches: usize) ![]const u8 {
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "pub fn f(a: u32, y: ?u32) u32 {\n    const q = y orelse a;\n    return q");
+    for (0..terms) |_| try src.appendSlice(a, " + a");
+    try src.appendSlice(a, ";\n}\n\npub fn g(x: u32) u32 {\n    return if (x == 0) 0");
+    for (1..branches) |i| try src.print(a, " else if (x == {d}) {d}", .{ i, i });
+    try src.appendSlice(a, " else 1;\n}\n");
+    return src.items;
+}
+
+test "regression: a long operator chain or else-if chain is listed, not a segfault; one past the limit is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a,
+        \\[project]
+        \\name = "cli"
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub", "optional_orelse_unreachable"]
+        \\
+        \\[test]
+        \\commands = ["true"]
+        \\
+    );
+    // `zig ast-check` accepts both chains. The AstGen filter (and the parser,
+    // for the else-if chain in a Debug build) recursed once per link on the
+    // main thread's stack and died on SIGSEGV.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/chain.zig", .data = try longChainSource(a, 6000, 5000) });
+    const listed = try zentinel(a, tmp.dir, &.{"list-mutants"});
+    try expectOk(listed);
+    // calc.zig's one `+`, the chain's 6,000 and the `orelse`.
+    try expectContains(listed.stdout, "\n6002 mutants\n");
+    const zir = try zentinel(a, tmp.dir, &.{ "list-mutants", "--backend", "zir" });
+    try expectOk(zir);
+    try expectContains(zir.stdout, "\n6001 mutants\n");
+
+    // Past the expression depth limit the file is refused with a location and
+    // the limit, before anything recursive runs.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/chain.zig", .data = try longChainSource(a, 40_000, 2) });
+    for ([_][]const []const u8{
+        &.{"list-mutants"},
+        &.{"run"},
+        &.{ "list-mutants", "--backend", "zir" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_BACKEND_PARSE_ERROR");
+        try expectContains(out.stderr, "could not parse source file src/chain.zig:3:5: expression_too_deep (an expression or operator chain deeper than 32768 levels;");
+        try expectContains(out.stderr, "project.exclude");
+    }
+}

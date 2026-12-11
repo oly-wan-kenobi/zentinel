@@ -73,7 +73,7 @@ fn collectCatch(
     const end = tree.tokenStart(last) + @as(u32, @intCast(tree.tokenSlice(last).len));
     if (ast_backend.inTestBody(test_ranges, start)) return;
     const original = tree.source[start..end];
-    if (mutant.equivalentToCanonical(original, "unreachable")) return; // already catch unreachable (any spelling)
+    if (ast_backend.tokensSpell(tree, first, last, "unreachable")) return; // already catch unreachable (any spelling)
     const start_pos = li.locate(start) orelse return;
     const end_pos = li.locate(end) orelse return;
     try collector.add(.{
@@ -86,7 +86,7 @@ fn collectCatch(
         .file = file,
         .span = .{ .byte_start = start, .byte_end = end, .line_start = start_pos.line, .column_start = start_pos.column, .line_end = end_pos.line, .column_end = end_pos.column },
         .original = original,
-        .replacement = "unreachable",
+        .replacement = try ast_backend.separatedExpression(collector.allocator, tree.source, start, end, "unreachable"),
         .expected_compile = .may_fail,
         .equivalent_risks = &catch_risks,
     });
@@ -126,8 +126,8 @@ fn collectErrdefer(
     const end = tree.tokenStart(last) + @as(u32, @intCast(tree.tokenSlice(last).len));
     if (ast_backend.inTestBody(test_ranges, start)) return;
     const original = tree.source[start..end];
+    if (ast_backend.tokensSpell(tree, kw, last, "errdefer {}")) return; // already an empty errdefer (any spelling)
     const replacement = "errdefer {}";
-    if (mutant.equivalentToCanonical(original, replacement)) return; // already an empty errdefer (any spelling)
     const start_pos = li.locate(start) orelse return;
     const end_pos = li.locate(end) orelse return;
     try collector.add(.{

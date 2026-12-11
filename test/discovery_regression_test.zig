@@ -154,3 +154,107 @@ test "user-supplied scope paths are canonicalised and NUL-separated git output i
     try expectEqualStrings("src/q\"uote.zig", paths[2]);
     try expectEqual(@as(usize, 0), (try pm.splitNulPaths(a, "")).len);
 }
+
+// Symlinked `.zig` files and directories were skipped without a word, so code
+// behind a link went unmutated silently. They are still not followed, but each
+// one that would otherwise be eligible is reported for the CLI to name.
+test "regression: a symlinked source file or source directory is reported as skipped" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privileges
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/real");
+    try tmp.dir.createDirPath(io, "src/gen");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/real/a.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "n\n" });
+    try tmp.dir.symLink(io, "real/a.zig", "src/link.zig", .{});
+    try tmp.dir.symLink(io, "real", "src/linked_dir", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "missing.zig", "src/dangling.zig", .{});
+    // Not reported: not a source, excluded, or outside every include pattern.
+    try tmp.dir.symLink(io, "../notes.txt", "src/notes.txt", .{});
+    try tmp.dir.symLink(io, "../real/a.zig", "src/gen/skip.zig", .{});
+    try tmp.dir.symLink(io, "src/real", "outside", .{ .is_directory = true });
+
+    const include = [_][]const u8{"src/**/*.zig"};
+    const exclude = [_][]const u8{"src/gen"};
+    var failure: pm.WalkFailure = .{};
+    const found = try pm.discoverReporting(a, io, tmp.dir, &include, &exclude, &failure);
+    try expectEqual(@as(usize, 1), found.files.len);
+    try expectEqualStrings("src/real/a.zig", found.files[0]);
+    try expectEqual(@as(usize, 3), found.skipped.len);
+    try expectEqualStrings("src/dangling.zig", found.skipped[0].path);
+    try expectEqualStrings("src/link.zig", found.skipped[1].path);
+    try expectEqualStrings("src/linked_dir", found.skipped[2].path);
+    for (found.skipped) |skip| try expectEqual(pm.Skipped.Reason.symlink, skip.reason);
+}
+
+// Mutant ids, reports and cache keys carry paths as UTF-8 text; a file name
+// that is not valid UTF-8 was discovered anyway and broke every report that
+// named it. It is skipped and reported instead.
+test "regression: a source path that is not valid UTF-8 is skipped and reported" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // names are WTF-16 there
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/ok.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/caf\xc3\xa9.zig", .data = "pub const x = 1;\n" });
+    // A file system that only stores UTF-8 names (APFS) refuses these.
+    tmp.dir.writeFile(io, .{ .sub_path = "src/caf\xe9.zig", .data = "pub const x = 1;\n" }) catch return error.SkipZigTest;
+    try tmp.dir.createDirPath(io, "src/d\xff");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/d\xff/inner.zig", .data = "pub const x = 1;\n" });
+
+    const include = [_][]const u8{"src/**/*.zig"};
+    var failure: pm.WalkFailure = .{};
+    const found = try pm.discoverReporting(a, io, tmp.dir, &include, &.{}, &failure);
+    try expectEqual(@as(usize, 2), found.files.len);
+    try expectEqualStrings("src/caf\xc3\xa9.zig", found.files[0]);
+    try expectEqualStrings("src/ok.zig", found.files[1]);
+    try expectEqual(@as(usize, 2), found.skipped.len);
+    try expectEqualStrings("src/caf\xe9.zig", found.skipped[0].path);
+    try expectEqualStrings("src/d\xff", found.skipped[1].path);
+    for (found.skipped) |skip| try expectEqual(pm.Skipped.Reason.not_utf8, skip.reason);
+
+    // The CLI names them escaped; valid UTF-8 is shown as is.
+    try expectEqualStrings("src/caf\\xe9.zig", try pm.displayPath(a, found.skipped[0].path));
+    try expectEqualStrings("src/d\\xff", try pm.displayPath(a, found.skipped[1].path));
+    try expectEqualStrings("src/caf\xc3\xa9.zig", try pm.displayPath(a, found.files[0]));
+}
+
+// Some file systems (XFS without `ftype`, some FUSE mounts) report every
+// directory entry as DT_UNKNOWN. Discovery kept only entries reported as files
+// or directories, so on such a mount it found no sources at all.
+test "regression: a directory entry of unknown type is classified with lstat" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privileges
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.symLink(io, "file.zig", "link.zig", .{});
+
+    const cases = [_]struct { name: [:0]const u8, kind: ?std.Io.File.Kind }{
+        .{ .name = "file.zig", .kind = .file },
+        .{ .name = "dir", .kind = .directory },
+        .{ .name = "link.zig", .kind = .sym_link },
+        .{ .name = "gone.zig", .kind = null },
+    };
+    for (cases) |case| {
+        const entry: std.Io.Dir.Walker.Entry = .{ .dir = tmp.dir, .basename = case.name, .path = case.name, .kind = .unknown };
+        try expectEqual(case.kind, try pm.entryKind(io, entry));
+    }
+    // A reported kind is taken as is.
+    const reported: std.Io.Dir.Walker.Entry = .{ .dir = tmp.dir, .basename = "dir", .path = "dir", .kind = .file };
+    try expectEqual(@as(?std.Io.File.Kind, .file), try pm.entryKind(io, reported));
+}

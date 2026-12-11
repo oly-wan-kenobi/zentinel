@@ -51,7 +51,7 @@ INTERNAL
 | `ZNTL_DIFF_SCOPE_EMPTY` | Diff scope | Diff scope matched no eligible source files; the run proceeds with 0 mutants. Advisory note, not a failure. |
 | `ZNTL_SOURCE_READ_FAILED` | Source | A source path could not be read, escapes the project root, or is larger than the 64 MiB per-file source limit; or a directory that may hold eligible sources could not be read during discovery. |
 | `ZNTL_PROJECT_NO_SOURCES` | Project model | `project.include`/`project.exclude` select no source file: `run` fails with exit code `2` before the baseline. |
-| `ZNTL_BACKEND_PARSE_ERROR` | Backend | Source could not be parsed or tokenized, or nests brackets deeper than the backend's limit of 256 levels (`nesting_too_deep`). The message names the first failing file with the line and column of its first diagnostic: `could not parse source file <path>:<line>:<column>: <label>`. |
+| `ZNTL_BACKEND_PARSE_ERROR` | Backend | Source could not be parsed or tokenized, nests brackets deeper than the backend's limit of 256 levels (`nesting_too_deep`), or holds an expression or operator chain deeper than its limit of 32768 levels (`expression_too_deep`). The message names the first failing file with the line and column of its first diagnostic: `could not parse source file <path>:<line>:<column>: <label>`. |
 | `ZNTL_BACKEND_SOURCE_MAPPING_FAILED` | Backend | _(reserved — not yet emitted)_ Backend candidate lacks exact source mapping. |
 | `ZNTL_MUTATOR_INVALID_CANDIDATE` | Mutator | Mutator generated a candidate violating its spec. |
 | `ZNTL_SANDBOX_CREATE_FAILED` | Sandbox | Mutation workspace could not be created. For the unmutated workspace copy the baseline runs in, this stops the run with exit code `4`. |

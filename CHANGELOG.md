@@ -79,6 +79,27 @@ change between minor versions; breaking changes are called out here.
   workspace copy. Existing cache entries are re-keyed automatically and miss
   once.
 
+- **`logical_and_or` swaps one operator, not a chain.** Exchanging `and` and
+  `or` as text regrouped their neighbours: `a and b and c` became
+  `a or b and c`, which Zig reads as `a or (b and c)`. The replacement now
+  adds parentheses where the swapped operator would bind differently
+  (`(a or b) and c`, `a or (b or c)`), so those mutants' span, `original`,
+  `replacement` and durable id change. Mutants of an operator that needs no
+  parentheses are unchanged.
+- **A fallback or handler glued to `orelse`/`catch` is replaced by
+  `(unreachable)`.** In code that never went through `zig fmt`,
+  `(x)orelse(0)` became `(x)orelseunreachable`, one identifier, and the
+  mutant was a parse error reported as `compile_error`; `(x)catch|e| ...` was
+  dropped by the AstGen filter. These mutants now read
+  `(x)orelse(unreachable)` and `(x)catch(unreachable)`, with a new
+  replacement and id.
+- **`boolean_literal` no longer swaps a prong of a bool `switch` or an asm
+  clobber flag.** In a `switch` listing both `true` and `false`, the swap
+  repeated the other prong and always failed with "duplicate switch value";
+  a clobber flag (`::: .{ .memory = true }`) is a compiler hint no test can
+  observe. Neither is generated any more; the ids of the remaining mutants do
+  not change.
+
 ### Fixed
 
 - **A command ends when its direct process exits.** A descendant that kept
@@ -138,6 +159,40 @@ change between minor versions; breaking changes are called out here.
   hid the other step's compile error, so a mutant that did not compile was
   counted as killed when the passing step came first or the script ran every
   step. Compile evidence outside every test binary's output now decides.
+- **A long operator chain no longer crashes zentinel.** The parser,
+  AstRlAnnotate and AstGen recurse once per level of an expression, so a few
+  thousand `+`, `and`, `orelse` or `else if` links, all of which
+  `zig ast-check` accepts, ended `run` and `list-mutants` (and the ZIR
+  backend) with a segmentation fault. Parsing and lowering now run on a
+  thread whose stack is sized from a token-level bound on the file's
+  expression depth, and a file whose bound exceeds 32768 levels (past where
+  `zig ast-check` itself overflows) is refused with `ZNTL_BACKEND_PARSE_ERROR`
+  (`expression_too_deep`, exit `2`) instead of being parsed.
+- **The AstGen filter no longer re-lowers the whole file per candidate.**
+  Generation cost (checked candidates x file size): 42 s for a 1.25 MB file
+  with 2,000 `orelse` fallbacks, almost 8 minutes in a Debug build. A
+  candidate is now checked by lowering only its enclosing top-level
+  declaration, with the file lowered once. The filter keeps and drops
+  exactly the same candidates as before (an identical `list-mutants --format
+  json` over the Zig standard library), and that file takes 0.1 s.
+- **A body holding only a comment is not re-mutated into itself.**
+  `errdefer { // nothing }` and `orelse unreachable // why` were compared to
+  the replacement with whitespace stripped but comments kept, so they yielded
+  a mutant that changed nothing. Sites are now compared token by token.
+- **A source file of exactly 64 MiB is read.** The documented limit is "at
+  most 64 MiB", but the reader failed once it reached the limit.
+- **Arithmetic mutants carry their equivalent risks.** `arithmetic_add_sub`
+  and `arithmetic_mul_div` left `equivalent_risks` empty although
+  docs/MUTATOR_SPEC.md lists them (`a + 0`, `a * 1`, ...); both backends now
+  fill them.
+- **Discovery names what it skips.** A symlinked `.zig` file or directory was
+  skipped without a word; each one that would otherwise be eligible is now
+  named in a stderr note (links are still not followed). A file or directory
+  whose path is not valid UTF-8 broke every report naming it; it is now
+  skipped with a note showing the path escaped. A directory entry whose type
+  the file system does not report (XFS without `ftype`, some FUSE mounts) was
+  dropped, so such a mount had no sources at all; it is now classified with
+  `lstat`.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended
@@ -683,6 +738,12 @@ change between minor versions; breaking changes are called out here.
 
 ### Added
 
+- An `integer_literal_boundary` mutant that, for integer operands, is the
+  `comparison_boundary` swap of the same comparison (`j < 10 -> j < 11`
+  versus `j < 10 -> j <= 10`) carries the `equivalent_risks` entry
+  `same as the comparison_boundary swap of this comparison for integer
+  operands`. Both mutants stay: the AST backend cannot tell an integer
+  operand from a float, where they differ.
 - **`skip:<os>` on a doctest fence** (`windows`, `macos` or `linux`): an
   example that cannot run on one platform is reported `skipped` there, with a
   `ZNTL_DOCTEST_SKIPPED_ON_PLATFORM` diagnostic naming the token, and runs
@@ -712,6 +773,12 @@ change between minor versions; breaking changes are called out here.
 
 ### Changed
 
+- docs/MUTATOR_SPEC.md now describes `integer_literal_boundary` as it
+  behaves: it mutates plain decimal literals that are operands of a
+  comparison. The spec also listed slice bounds, ranges and lengths, which
+  were never mutated; changing those by one mostly fails in semantic
+  analysis, where the AstGen filter cannot see it, and `for` range ends are
+  covered by `loop_boundary`.
 - The pinned Zig version is declared once (`zig_version.supported_version`),
   and the numeric version check, config default and validation, `init`
   template, and backend identity strings are derived from it at compile time.

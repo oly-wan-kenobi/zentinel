@@ -159,3 +159,44 @@ test "a parenthesized orelse unreachable is not re-mutated" {
     const c = try collectOptional(a, parsed);
     for (c) |m| try expect(!std.mem.eql(u8, m.operator, "optional_orelse_unreachable"));
 }
+
+test "regression: a fallback glued to `orelse` is replaced by `(unreachable)`, so the mutant parses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `(x)orelse(0)` -> `(x)orelseunreachable` was a parse error (and
+    // `(x)orelse unreachable` would be one too: whitespace on one side only).
+    const src = "pub fn f(x: ?u8) u8 {\n    return (x)orelse(0);\n}\n";
+    var parsed = try ast_backend.parse(std.testing.allocator, "p.zig", src);
+    defer parsed.deinit();
+    const c = try collectOptional(a, parsed);
+    try expectEqual(@as(usize, 1), c.len);
+    try expectEqualStrings("(0)", c[0].original);
+    try expectEqualStrings("(unreachable)", c[0].replacement);
+    const mutated = try zentinel.sandbox.apply(a, src, c[0]);
+    try expectEqualStrings("pub fn f(x: ?u8) u8 {\n    return (x)orelse(unreachable);\n}\n", mutated);
+    try expect(try zentinel.astgen_filter.sourcePasses(a, mutated));
+    // A fallback with room around it keeps the plain replacement.
+    var spaced = try ast_backend.parse(std.testing.allocator, "p.zig", "pub fn f(x: ?u8) u8 {\n    return x orelse 0;\n}\n");
+    defer spaced.deinit();
+    try expectEqualStrings("unreachable", (try collectOptional(a, spaced))[0].replacement);
+}
+
+test "regression: a fallback that is `unreachable` behind a comment is not re-mutated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Comments are not code: `( // why\n unreachable)` already is `unreachable`,
+    // and replacing it changed nothing (a guaranteed survivor).
+    var parsed = try ast_backend.parse(std.testing.allocator, "p.zig",
+        \\pub fn g(x: ?u8) u8 {
+        \\    return x orelse ( // why
+        \\        unreachable);
+        \\}
+        \\
+    );
+    defer parsed.deinit();
+    try expectEqual(@as(usize, 0), (try collectOptional(a, parsed)).len);
+}

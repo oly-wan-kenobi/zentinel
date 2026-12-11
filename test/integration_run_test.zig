@@ -2043,6 +2043,84 @@ test "regression: a valid source file larger than 1 MiB is mutated, not rejected
     try expectEqualStrings("survived", try onlyMutantStatus(run.report));
 }
 
+// The per-file source limit is "at most 64 MiB" (CONFIG_SPEC), but the reader
+// failed once it *reached* the limit, so a file of exactly 64 MiB was rejected.
+test "regression: a source file of exactly 64 MiB is read; one byte more is rejected" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+
+    // One mutable function, then a single comment line padding the file to
+    // exactly 64 MiB (a comment keeps parsing cheap).
+    const limit: usize = 64 << 20;
+    const head = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n// ";
+    const big = try a.alloc(u8, limit + 1);
+    @memcpy(big[0..head.len], head);
+    @memset(big[head.len..], 'x');
+    big[limit - 1] = '\n';
+    big[limit] = '\n';
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data = big[0..limit] });
+    const listed = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "list-mutants" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectEqualStrings("", listed.stderr);
+    try expectExit(listed, 0);
+    try expect(std.mem.endsWith(u8, listed.stdout, " arithmetic_add_sub src/calc.zig:2:14 + -> -\n1 mutants\n"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data = big });
+    const over = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "list-mutants" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(over, 2);
+    try expect(std.mem.find(u8, over.stderr, "error[ZNTL_SOURCE_READ_FAILED]: source file src/calc.zig is larger than the 64 MiB limit") != null);
+}
+
+// Discovery skipped symlinked sources silently, and took a file name that is
+// not valid UTF-8 into ids and reports that must be UTF-8 text. Both are left
+// out, and each is named in a note.
+test "regression: list-mutants names each symlink and non-UTF-8 path discovery skips" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script, symlinks
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    try tmp.dir.symLink(io, "calc.zig", "src/alias.zig", .{});
+    // A file system that only stores UTF-8 names (APFS) refuses this one.
+    tmp.dir.writeFile(io, .{ .sub_path = "src/caf\xe9.zig", .data = "pub fn f(a: i32) i32 {\n    return a + 1;\n}\n" }) catch return error.SkipZigTest;
+
+    const listed = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "list-mutants" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(listed, 0);
+    try expectEqualStrings(
+        "note: skipped symlink src/alias.zig: source discovery does not follow symbolic links\n" ++
+            "note: skipped src/caf\\xe9.zig: the path is not valid UTF-8\n",
+        listed.stderr,
+    );
+    try expect(std.mem.endsWith(u8, listed.stdout, "\n1 mutants\n"));
+    try expect(std.mem.find(u8, listed.stdout, "src/calc.zig") != null);
+}
+
 // With `.zig-cache` pointing out of the project no workspace may be created
 // (and nothing deleted) through it. The run stops before the baseline; it used
 // to continue, classify every mutant `invalid`, and exit 0.

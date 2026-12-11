@@ -10,6 +10,12 @@
 // tuple-like `container_field_*` whose `type_expr` is the `true`/`false`
 // identifier -- mutating it would emit `enum { false, false }`, a guaranteed
 // `duplicate enum member name` compile_error rather than a real boolean swap.
+// Two more forbidden contexts (docs/MUTATOR_SPEC.md): a `true`/`false` switch
+// prong item in a switch that lists both literals (`false => a, true => b`),
+// whose swap always fails semantic analysis with "duplicate switch value"; and
+// the clobber list of inline assembly (`::: .{ .memory = true }`), a compiler
+// hint rather than a value the program computes, whose swap no test can
+// observe.
 // Pure: emits candidates through the shared collector.
 const std = @import("std");
 const ast_backend = @import("../ast_backend.zig");
@@ -61,6 +67,71 @@ fn nodeInList(nodes: []const std.zig.Ast.Node.Index, node: std.zig.Ast.Node.Inde
     return false;
 }
 
+fn literalText(tree: std.zig.Ast, node: std.zig.Ast.Node.Index) ?[]const u8 {
+    if (tree.nodeTag(node) != .identifier) return null;
+    const text = tree.tokenSlice(tree.nodeMainToken(node));
+    return if (replacementFor(text) != null) text else null;
+}
+
+/// Where a literal is not a mutable boolean value: the prong items of switches
+/// that list both `true` and `false` (a swap duplicates the other prong), and
+/// the token ranges of inline-assembly clobber lists. Usually empty.
+const Forbidden = struct {
+    prong_items: std.AutoHashMapUnmanaged(std.zig.Ast.Node.Index, void) = .empty,
+    clobbers: std.ArrayList([2]std.zig.Ast.TokenIndex) = .empty,
+
+    fn compute(alloc: std.mem.Allocator, tree: std.zig.Ast) std.mem.Allocator.Error!Forbidden {
+        var out: Forbidden = .{};
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+            switch (tag) {
+                .@"switch", .switch_comma => {
+                    const sw = tree.fullSwitch(node).?;
+                    var has_true = false;
+                    var has_false = false;
+                    for (sw.ast.cases) |case| {
+                        for (tree.fullSwitchCase(case).?.ast.values) |item| {
+                            const text = literalText(tree, item) orelse continue;
+                            if (text[0] == 't') has_true = true else has_false = true;
+                        }
+                    }
+                    if (!(has_true and has_false)) continue;
+                    for (sw.ast.cases) |case| {
+                        for (tree.fullSwitchCase(case).?.ast.values) |item| {
+                            if (literalText(tree, item) != null) try out.prong_items.put(alloc, item, {});
+                        }
+                    }
+                },
+                .asm_simple, .@"asm" => {
+                    const clobbers = tree.fullAsm(node).?.ast.clobbers.unwrap() orelse continue;
+                    try out.clobbers.append(alloc, .{ tree.firstToken(clobbers), tree.lastToken(clobbers) });
+                },
+                else => {},
+            }
+        }
+        // Clobber lists never overlap: sorted by start, a binary search finds
+        // the one that could hold a token.
+        std.mem.sort([2]std.zig.Ast.TokenIndex, out.clobbers.items, {}, struct {
+            fn lessThan(_: void, x: [2]std.zig.Ast.TokenIndex, y: [2]std.zig.Ast.TokenIndex) bool {
+                return x[0] < y[0];
+            }
+        }.lessThan);
+        return out;
+    }
+
+    fn contains(self: Forbidden, node: std.zig.Ast.Node.Index, token: std.zig.Ast.TokenIndex) bool {
+        if (self.prong_items.contains(node)) return true;
+        const ranges = self.clobbers.items;
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid][0] <= token) lo = mid + 1 else hi = mid;
+        }
+        return lo > 0 and token <= ranges[lo - 1][1];
+    }
+};
+
 pub fn collect(
     collector: *ast_backend.Collector,
     parsed: ast_backend.Parsed,
@@ -70,6 +141,7 @@ pub fn collect(
     // Precompute the forbidden field-name nodes ONCE (rare; usually empty) so the
     // per-literal skip check below is O(1) amortized instead of O(n) per literal.
     const field_name_nodes = try containerFieldNameNodes(collector.allocator, parsed.tree);
+    const forbidden = try Forbidden.compute(collector.allocator, parsed.tree);
     const node_tags = parsed.tree.nodes.items(.tag);
     const li = try source_map.LineIndex.init(collector.allocator, parsed.tree.source);
     for (node_tags, 0..) |tag, i| {
@@ -84,6 +156,7 @@ pub fn collect(
         // the name would emit a guaranteed `duplicate enum member` compile_error,
         // not a real boolean swap.
         if (nodeInList(field_name_nodes, node)) continue;
+        if (forbidden.contains(node, tok)) continue;
         const end = start + @as(u32, @intCast(text.len));
         const start_pos = li.locate(start) orelse continue;
         const end_pos = li.locate(end) orelse continue;

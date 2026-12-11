@@ -15,6 +15,9 @@ All mutators must:
 - avoid mutating generated files unless explicitly included
 - include a stable operator name in reports
 - include `expected_compile` as `compiles`, `may_fail`, or `must_fail`
+- include the operator's Equivalent risks row below as the mutant's `equivalent_risks`
+- skip a site whose tokens already spell the replacement: comments, whitespace and parentheses around the whole site do not count, so `orelse (unreachable)`, `orelse unreachable // why` and `errdefer { // nothing to undo }` are not mutated; such a mutant would change nothing
+- keep an expression replacement a separate token: where it would run into an adjacent keyword or name, as in unformatted `(x)orelse(0)`, it is wrapped in parentheses (`(x)orelse(unreachable)`). A space would not do, because Zig rejects a binary operator with whitespace on one side only
 
 All mutators must not:
 
@@ -60,7 +63,7 @@ For config expansion, `phase2` means stable Phase 2 operators only. Preview Phas
 | `comptime_branch_flip` | 2 | preview | Flip compile-time boolean branch. |
 | `comptime_value_boundary` | 2 | preview | Mutate integer comptime constants by `+1` or `-1`. |
 | `safety_unreachable_to_return` | 2 | preview | Replace selected `unreachable` with configured return/panic equivalent. |
-| `integer_literal_boundary` | 2 | stable | Mutate integer literals used as bounds by `+1` or `-1`. |
+| `integer_literal_boundary` | 2 | stable | Mutate integer literal operands of comparisons by `+1` or `-1`. |
 | `loop_boundary` | 2 | stable | Mutate loop range bounds and while comparisons. |
 
 ## Phase 1 Stable Operators
@@ -167,12 +170,40 @@ fn lt(a: i32, b: i32) bool {
 | Field | Contract |
 | --- | --- |
 | Before | `a and b`, `a or b` |
-| After | `a or b`, `a and b` |
+| After | `a or b`, `a and b`, with parentheses where precedence needs them (below). |
 | Allowed contexts | Boolean `and`/`or` keyword operations with short-circuit semantics. |
 | Forbidden contexts | Bitwise `&` and `\|`; non-boolean operands; code inside tests by default. |
 | Equivalent risks | One operand constant; guards where later code makes branches equivalent; tests not covering short-circuit side effects. |
 | Compile expectation | `compiles`. |
 | Fixture requirements | Include short-circuit side-effect fixture and pure boolean fixture. |
+
+`and` binds tighter than `or`, and both are left-associative, so exchanging one keyword inside a chain can regroup its neighbours: `a and b and c` is `(a and b) and c`, and swapping its first `and` as text gives `a or b and c`, which is `a or (b and c)`. A mutant changes only the one operator node, so the replacement adds parentheses wherever the swapped operator would otherwise bind differently (docs/ZIG_SEMANTICS.md, "Source Formatting"):
+
+- an `and` that becomes `or` is wrapped when it is an operand of another `and`, or the right operand of an `or`;
+- an `or` that becomes `and` wraps a left operand that is an `or`, and a right operand that is an `and` or an `or`.
+
+```text
+a and b and c  ->  (a or b) and c     the first `and`
+a or b and c   ->  a or (b or c)      the `and`
+a or b and c   ->  a and (b and c)    the `or`
+a or b or c    ->  (a or b) and c     the second `or`
+```
+
+The mutant's span then runs from the first inserted parenthesis to the last, so its `original` and `replacement` show the regrouped text (`a or b or` -> `(a or b) and`); without parentheses the span is the keyword alone.
+
+Executable contract:
+
+```zig before
+fn all(a: bool, b: bool, c: bool) bool {
+    return a and b and c;
+}
+```
+
+```zig after
+fn all(a: bool, b: bool, c: bool) bool {
+    return (a or b) and c;
+}
+```
 
 ### `boolean_literal`
 
@@ -181,7 +212,7 @@ fn lt(a: i32, b: i32) bool {
 | Before | `true`, `false` |
 | After | `false`, `true` |
 | Allowed contexts | Boolean literal expressions in production source. |
-| Forbidden contexts | Literals in tests by default; config examples; comments; strings; field names. |
+| Forbidden contexts | Literals in tests by default; config examples; comments; strings; field names; the `true` and `false` prong items of a `switch` that lists both (the swap repeats the other prong, which semantic analysis always rejects as a duplicate switch value); the clobber list of inline assembly (`::: .{ .memory = true }`), a hint to the compiler that no test can observe, so those literals are skipped rather than emitted with an equivalent risk. |
 | Equivalent risks | Literal used in dead code; literal overwritten before observation. |
 | Compile expectation | `compiles`. |
 | Fixture requirements | Include return literal, branch condition literal, and struct field default literal. |
@@ -350,13 +381,15 @@ fn flag() bool {
 
 | Field | Contract |
 | --- | --- |
-| Before | Integer literal used in a branch, range, slice, or length check. |
-| After | Literal incremented or decremented by one. |
-| Allowed contexts | Literals in runtime or comptime expressions where local mutation is meaningful. |
-| Forbidden contexts | Version numbers; error codes; enum tags; ABI constants; bit widths; alignments by default. |
+| Before | Plain decimal integer literal that is an operand of a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), as in `if (n < 10)` or `len == 0`. |
+| After | Literal incremented or decremented by one; a boundary that would leave the non-negative range (`0 - 1`) is not emitted. |
+| Allowed contexts | Literal operands of comparisons in runtime or comptime expressions. |
+| Forbidden contexts | Every literal that is not a comparison operand: slice and index bounds, range ends, array lengths, version numbers, error codes, enum tags, ABI constants, bit widths, alignments; hexadecimal, octal, binary, and underscore-separated literals. |
 | Equivalent risks | Boundary values untested; literal is not semantically a boundary. |
 | Compile expectation | `may_fail` for type range overflow. |
 | Fixture requirements | Include `0`, `1`, max-like constants, and rejected alignment examples. |
+
+Only comparison operands are mutated. A slice bound, range end, or array length changed by one often fails only in semantic analysis (a slice out of bounds of an array, a duplicate switch range, an array type that no longer matches its initializer), which the AstGen filter cannot see, so most such mutants would be `compile_error` results rather than test evidence; the end of a `for` range is already covered by `loop_boundary`.
 
 ### `loop_boundary`
 
@@ -394,6 +427,8 @@ When more than one operator could match the same source span, exactly one candid
 
 Physical-edit deduplication is the authoritative backstop; an operator MAY additionally restrict its contexts to avoid a redundant collection, but is not required to. The two mechanisms are distinct: context ownership decides which candidate is *collected*, while deduplication decides which of several already-collected same-edit candidates is *retained* (the alphabetically earlier operator name).
 
+Overlapping mutants with different edits are both kept. For an ordered comparison with an integer literal operand, one of the two `integer_literal_boundary` mutants is, for integer operands, the `comparison_boundary` swap of the same comparison: `j < 10 -> j < 11` behaves as `j < 10 -> j <= 10`. The edits differ, so deduplication keeps both, and the AST backend cannot tell an integer operand from a float, where the two differ. The literal mutant therefore stays and carries one more `equivalent_risks` entry, `same as the comparison_boundary swap of this comparison for integer operands`. The flagged boundary is `+1` for `x < N`, `x >= N`, `N <= x` and `N > x`, and `-1` for `x <= N`, `x > N`, `N < x` and `N >= x`; `==` and `!=` have none.
+
 ## Compile-Error Classification
 
 Compile errors are valid deterministic outcomes. A compile-error mutant is:
@@ -418,15 +453,18 @@ pub fn pick(a: ?u8, fallback: u8) u8 {
 
 Such a mutant can only ever be a `compile_error`, so it is not generated. For each candidate of these three operators whose replaced text names something, zentinel applies the candidate in memory and lowers the mutated file with the embedded `std.zig.AstGen` of the pinned Zig (the check `zig ast-check` performs); a candidate whose file no longer lowers is dropped. The rule is deterministic, uses no `zig` process, and is identical for `run` and `list-mutants`.
 
+AstGen lowers each top-level declaration on its own, and what one declaration can see of the rest of the file is the set of top-level names. So once the unmutated file is known to lower, a candidate is checked by lowering only its enclosing top-level declaration, mutated, beside a one-line stand-in (`const name = 0;`) for each other top-level declaration it names; the verdict is the one lowering the whole mutated file would give. Where that reduced form of the unmutated declaration does not lower, the candidate is checked against the whole mutated file. Either way the cost per candidate is the size of its declaration, not of the file.
+
 - Only these three operators are checked. The other stable operators exchange one operator or literal for another and cannot orphan a name.
 - A file that does not lower even unmutated keeps all its candidates: the failure is then not evidence about the mutation.
+- A file over the AST backend's depth limits (docs/AST_BACKEND.md) is not lowered; `run` and `list-mutants` refuse it with `ZNTL_BACKEND_PARSE_ERROR` anyway.
 - Only AstGen-level rejections are filtered. A mutant that fails later, in semantic analysis (a type error, for example), is still generated and reported as `compile_error`.
 
 This does not make `expected_compile` decide existence: the label stays a reporting hint, and the filter acts only on the compiler front end's actual verdict for the mutated file.
 
 ## Equivalent Mutants
 
-zentinel does not automatically remove mutants solely because they may be equivalent. Equivalent risk is reported as metadata and can be used by AI explanation flows.
+zentinel does not automatically remove mutants solely because they may be equivalent. Equivalent risk is reported as metadata (`equivalent_risks`: the operator's Equivalent risks row, plus the overlap entry described in "Operator Overlap and Precedence") and can be used by AI explanation flows.
 
 Future deterministic equivalent filters must be:
 

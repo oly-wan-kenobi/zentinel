@@ -275,3 +275,172 @@ test "regression: run and list-mutants drop the same uncompilable candidates" {
     try expectEqualStrings(listing[0].id, outcome.report.mutants[0].id);
     try expectEqual(@as(u32, 6), outcome.report.mutants[0].span.line_start);
 }
+
+// --- Per-declaration checking -------------------------------------------------
+
+/// Every candidate of the three checked operators in `source`, unfiltered.
+fn rawChecked(a: std.mem.Allocator, source: []const u8) ![]mutant.Mutant {
+    // Not deinitialized: candidates point into the parsed source, and `a` is an
+    // arena that outlives them.
+    const parsed = try zentinel.ast_backend.parse(a, "src/a.zig", source);
+    try expect(parsed.ok());
+    const test_ranges = try zentinel.ast_backend.testDeclRanges(parsed, a);
+    var collector = zentinel.ast_backend.Collector.init(a);
+    try zentinel.mutators.optional.collect(&collector, parsed, "src/a.zig", test_ranges);
+    try zentinel.mutators.error_path.collect(&collector, parsed, "src/a.zig", test_ranges);
+    var out: std.ArrayList(mutant.Mutant) = .empty;
+    for (try collector.finish()) |c| {
+        if (astgen_filter.isCheckedOperator(c.operator)) try out.append(a, c);
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// The filter's documented verdict, computed the slow way: lower the whole
+/// mutated file.
+fn keptByWholeFile(a: std.mem.Allocator, source: []const u8, c: mutant.Mutant) !bool {
+    if (!(try astgen_filter.namesSomething(a, c.original))) return true;
+    if (!(try astgen_filter.sourcePasses(a, source))) return true;
+    return astgen_filter.sourcePasses(a, try applied(a, source, c));
+}
+
+// The filter checked a candidate by re-lowering the whole mutated file, so a
+// large file cost (checked candidates x file size). It now lowers only the
+// candidate's top-level declaration beside stand-ins for the names it uses;
+// the verdict must be exactly the whole-file one, including where a stand-in
+// could matter (a top-level name used only by the mutated text, shadowing,
+// fields, nested containers, `comptime` and `test` blocks).
+test "regression: checking one declaration keeps and drops exactly what lowering the whole file does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source =
+        \\//! A file-level doc comment.
+        \\const std = @import("std");
+        \\const limit: u8 = 9;
+        \\var counter: u8 = 0;
+        \\fallback_field: u8 = 3,
+        \\other: u8,
+        \\
+        \\/// Only use of the parameter: dropped.
+        \\pub fn param(a: ?u8, fallback: u8) u8 {
+        \\    return a orelse fallback;
+        \\}
+        \\
+        \\/// A top-level name used only in the fallback: an unused top-level
+        \\/// declaration is fine, so this is kept.
+        \\pub fn topLevel(a: ?u8) u8 {
+        \\    return a orelse limit;
+        \\}
+        \\
+        \\pub fn usesVar(a: ?u8) u8 {
+        \\    return a orelse counter;
+        \\}
+        \\
+        \\pub fn later(a: ?u8) u8 {
+        \\    return a orelse helper();
+        \\}
+        \\
+        \\fn helper() u8 {
+        \\    return 1;
+        \\}
+        \\
+        \\pub fn capture(x: anyerror!u8) u8 {
+        \\    return x catch |e| switch (e) {
+        \\        error.OutOfMemory => 1,
+        \\        else => 2,
+        \\    };
+        \\}
+        \\
+        \\pub fn label(x: anyerror!u8) u8 {
+        \\    return blk: {
+        \\        const v = x catch break :blk 0;
+        \\        break :blk v;
+        \\    };
+        \\}
+        \\
+        \\pub fn local(a: ?u8) u8 {
+        \\    const d: u8 = 4;
+        \\    return a orelse d;
+        \\}
+        \\
+        \\pub fn cleanup(gpa: std.mem.Allocator) ![]u8 {
+        \\    const buf = try gpa.alloc(u8, 4);
+        \\    errdefer gpa.free(buf);
+        \\    if (buf.len == 0) return error.Empty;
+        \\    return buf;
+        \\}
+        \\
+        \\pub fn onlyMutation(x: anyerror!void) !void {
+        \\    var n: u8 = 0;
+        \\    errdefer n += 1;
+        \\    try x;
+        \\}
+        \\
+        \\pub const Nested = struct {
+        \\    value: ?u8,
+        \\    pub fn get(self: Nested, fallback: u8) u8 {
+        \\        return self.value orelse fallback;
+        \\    }
+        \\    pub fn first(self: Nested) u8 {
+        \\        return self.value orelse limit;
+        \\    }
+        \\};
+        \\
+        \\comptime {
+        \\    const maybe: ?u8 = null;
+        \\    _ = maybe orelse limit;
+        \\}
+        \\
+        \\pub fn shadowFree(a: ?u8) u8 {
+        \\    const @"limit2" = limit;
+        \\    return a orelse @"limit2";
+        \\}
+        \\
+        \\test "uses param" {
+        \\    _ = param(null, 1);
+        \\}
+        \\
+    ;
+    const raw = try rawChecked(a, source);
+    try expect(raw.len >= 12);
+    var want: std.ArrayList([]const u8) = .empty;
+    var dropped: usize = 0;
+    for (raw) |c| {
+        if (try keptByWholeFile(a, source, c)) try want.append(a, c.id) else dropped += 1;
+    }
+    // The fixture exercises both verdicts.
+    try expect(dropped >= 4 and want.items.len >= 4);
+
+    const files = [_]lm.FileSource{.{ .path = "src/a.zig", .source = source }};
+    const got = try astgen_filter.dropUncompilable(a, raw, &files);
+    try expectEqual(want.items.len, got.len);
+    for (want.items, got) |id, c| try expectEqualStrings(id, c.id);
+}
+
+test "regression: filter cost does not grow with file size times candidates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 400 fallbacks that are the only use of a parameter, beside a table of
+    // about 300 KB. Lowering the whole file per candidate took well over ten
+    // seconds here in a Debug build; one declaration at a time takes a small
+    // fraction of one.
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "pub const table = [_]u32{\n");
+    for (0..24_000) |i| try src.print(a, "    {d},\n", .{i});
+    try src.appendSlice(a, "};\n");
+    for (0..400) |i| try src.print(a, "pub fn pick{d}(a: ?u8, w: u8) u8 {{\n    return a orelse w;\n}}\n", .{i});
+    try expect(src.items.len > 250_000);
+
+    const raw = try rawChecked(a, src.items);
+    try expectEqual(@as(usize, 400), raw.len);
+    const files = [_]lm.FileSource{.{ .path = "src/a.zig", .source = src.items }};
+    const io = std.testing.io;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    const kept = try astgen_filter.dropUncompilable(a, raw, &files);
+    const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+    try expectEqual(@as(usize, 0), kept.len);
+    try expect(elapsed_ns < 5 * std.time.ns_per_s);
+}
