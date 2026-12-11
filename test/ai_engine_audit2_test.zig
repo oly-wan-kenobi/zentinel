@@ -1,0 +1,345 @@
+//! Regression tests for the second audit of the advisory-AI command engines:
+//! every report value an AI command reads is validated against the report
+//! schema instead of defaulted. The redaction findings of that audit are pinned
+//! in test/ai_redaction_audit2_test.zig.
+
+const std = @import("std");
+const zentinel = @import("zentinel");
+
+const command = zentinel.ai.command;
+const dc = zentinel.ai.doctest_command;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+const mutation_report = @embedFile("fixtures/ai/commands/report.json");
+const doctest_report = @embedFile("fixtures/ai/doctest/report.json");
+const survivor_report = @embedFile("fixtures/ai/doctest_survivor/report.json");
+
+const failed_case_id = "dt_01hr7p6h0v2fj3drdzt9k2a0xe";
+const survivor_ref = "ds_r9qfctqhapf725ygw81ma0k074";
+
+fn settings() command.Settings {
+    return .{
+        .ai_enabled = true,
+        .config_mode = .stub,
+        .remote_allowed = false,
+        .redact_patterns = &command.default_redact_patterns,
+        .project_name = "example",
+        .zig_version = "0.17.1",
+        .zentinel_version = "0.0.0",
+    };
+}
+
+fn parse(a: std.mem.Allocator, source: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, source, .{});
+}
+
+fn render(a: std.mem.Allocator, value: std.json.Value) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, value, .{});
+}
+
+/// One change to a report: set the value at a dotted `path` (a numeric segment
+/// indexes an array) to the JSON text `json`, or remove it when `json` is null.
+const Edit = struct { path: []const u8, json: ?[]const u8 };
+
+fn child(a: std.mem.Allocator, v: *std.json.Value, seg: []const u8) !*std.json.Value {
+    _ = a;
+    return switch (v.*) {
+        .object => |*o| o.getPtr(seg) orelse error.TestUnexpectedResult,
+        .array => |*items| &items.items[try std.fmt.parseInt(usize, seg, 10)],
+        else => error.TestUnexpectedResult,
+    };
+}
+
+/// `source` with every edit applied. The parent of each path must exist, so a
+/// fixture change cannot silently defuse a case.
+fn edited(a: std.mem.Allocator, source: []const u8, edits: []const Edit) ![]const u8 {
+    var root = try parse(a, source);
+    for (edits) |e| {
+        var cur: *std.json.Value = &root;
+        var segs = std.mem.splitScalar(u8, e.path, '.');
+        var last = segs.next().?;
+        while (segs.next()) |seg| {
+            cur = try child(a, cur, last);
+            last = seg;
+        }
+        switch (cur.*) {
+            .object => |*o| if (e.json) |text| {
+                try o.put(a, last, try parse(a, text));
+            } else {
+                try expect(o.orderedRemove(last));
+            },
+            .array => |*items| items.items[try std.fmt.parseInt(usize, last, 10)] = try parse(a, e.json.?),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    return render(a, root);
+}
+
+fn mutationInput(flow: command.Flow, report: []const u8) command.Input {
+    return .{
+        .flow = flow,
+        .mutant_ref = if (flow == .review_tests) null else "1",
+        .provider_override = null,
+        .report_json = report,
+        .settings = settings(),
+    };
+}
+
+fn caseInput(flow: dc.Flow, report: []const u8) dc.Input {
+    return .{ .flow = flow, .case_ref = failed_case_id, .doc_path = null, .doc_exists = false, .provider_override = null, .report_json = report, .settings = settings() };
+}
+
+fn one(path: []const u8, json: ?[]const u8) []const Edit {
+    return &[_]Edit{.{ .path = path, .json = json }};
+}
+
+// --- 6.4: report values are validated, never defaulted ----------------------
+
+const MutationCase = struct {
+    edits: []const Edit,
+    /// False when the edit leaves the mutant no survivor, so `review-tests`
+    /// (which reads only the status of a non-survivor) has nothing to reject.
+    review: bool = true,
+};
+
+const mutation_cases = [_]MutationCase{
+    // The report header.
+    .{ .edits = one("schema_version", null) },
+    .{ .edits = one("schema_version", "\"zentinel.report.v9\"") },
+    .{ .edits = one("schema_version", "\"zentinel.doctest.report.v1\"") },
+    .{ .edits = one("run", null) },
+    .{ .edits = one("run.zig_version", null) },
+    .{ .edits = one("run.zig_version", "5") },
+    .{ .edits = one("run.zentinel_version", null) },
+    .{ .edits = one("baseline", null) },
+    .{ .edits = one("baseline.status", null) },
+    .{ .edits = one("baseline.status", "\"skipped\"") },
+    // The mutant.
+    .{ .edits = one("mutants.0.backend", null) },
+    .{ .edits = one("mutants.0.backend", "5") },
+    .{ .edits = one("mutants.0.backend", "\"xyz\"") },
+    .{ .edits = one("mutants.0.backend_stability", null) },
+    .{ .edits = one("mutants.0.backend_stability", "\"preview\"") },
+    .{ .edits = one("mutants.0.operator_stability", null) },
+    .{ .edits = one("mutants.0.operator_stability", "\"beta\"") },
+    .{ .edits = one("mutants.0.expected_compile", null) },
+    .{ .edits = one("mutants.0.expected_compile", "\"sometimes\"") },
+    .{ .edits = one("mutants.0.original", null) },
+    .{ .edits = one("mutants.0.original", "5") },
+    .{ .edits = one("mutants.0.replacement", null) },
+    .{ .edits = one("mutants.0.diff", null) },
+    .{ .edits = one("mutants.0.diff", "\"- a\"") },
+    .{ .edits = one("mutants.0.diff", "[1, \"+ b\"]") },
+    .{ .edits = one("mutants.0.test_selection", null) },
+    .{ .edits = one("mutants.0.test_selection.strategy", null) },
+    .{ .edits = one("mutants.0.test_selection.strategy", "\"random\"") },
+    // The result.
+    .{ .edits = one("mutants.0.result.mode", null) },
+    .{ .edits = one("mutants.0.result.mode", "\"Fast\"") },
+    .{ .edits = one("mutants.0.result.phase", null) },
+    .{ .edits = one("mutants.0.result.phase", "\"baseline\"") },
+    .{ .edits = one("mutants.0.result.evidence", null) },
+    .{ .edits = one("mutants.0.result.evidence.stdout_excerpt", null) },
+    .{ .edits = one("mutants.0.result.evidence.failure_summary", "5") },
+    .{ .edits = one("mutants.0.result.skip_reason", null) },
+    .{ .edits = one("mutants.0.result.skip_reason", "\"not skipped\"") },
+    .{ .edits = one("mutants.0.result.commands", null) },
+    .{ .edits = &.{
+        .{ .path = "mutants.0.result.status", .json = "\"skipped\"" },
+        .{ .path = "mutants.0.result.commands", .json = "[]" },
+    }, .review = false },
+    .{ .edits = &.{
+        .{ .path = "mutants.0.result.status", .json = "\"skipped\"" },
+        .{ .path = "mutants.0.result.commands", .json = "[]" },
+        .{ .path = "mutants.0.result.skip_reason", .json = "\"\"" },
+    }, .review = false },
+    // A command of the result.
+    .{ .edits = one("mutants.0.result.commands.0.status", "\"weird\"") },
+    .{ .edits = one("mutants.0.result.commands.0.failure_kind", "\"weird\"") },
+    .{ .edits = one("mutants.0.result.commands.0.failure_kind", "\"test_failure\"") },
+    .{ .edits = one("mutants.0.result.commands.0.phase", "\"baseline\"") },
+    .{ .edits = one("mutants.0.result.commands.0.phase", null) },
+    .{ .edits = one("mutants.0.result.commands.0.exit_code", null) },
+    .{ .edits = one("mutants.0.result.commands.0.exit_code", "\"0\"") },
+    .{ .edits = one("mutants.0.result.commands.0.timed_out", null) },
+    .{ .edits = one("mutants.0.result.commands.0.evidence", null) },
+    .{ .edits = one("mutants.0.result.commands.0.evidence.stderr_excerpt", "5") },
+    .{ .edits = one("mutants.0.result.commands.0.skip_reason", null) },
+    .{ .edits = one("mutants.0.result.commands.0.command.original", null) },
+    .{ .edits = one("mutants.0.result.commands.0.command.argv", "[\"\", \"test\"]") },
+    .{ .edits = one("mutants.0.result.commands.0.command.argv", "[]") },
+    .{ .edits = &.{
+        .{ .path = "mutants.0.result.commands.0.status", .json = "\"skipped\"" },
+        .{ .path = "mutants.0.result.commands.0.failure_kind", .json = "\"skipped\"" },
+    } },
+};
+
+test "a mutation report value outside its schema is a report error in every flow, never a default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The fixture itself is valid in every flow.
+    for ([_]command.Flow{ .explain, .suggest, .review_tests }) |flow| {
+        _ = try command.run(a, mutationInput(flow, mutation_report), .json);
+    }
+    for (mutation_cases, 0..) |c, i| {
+        const report = try edited(a, mutation_report, c.edits);
+        for ([_]command.Flow{ .explain, .suggest, .review_tests }) |flow| {
+            if (flow == .review_tests and !c.review) continue;
+            const got = command.run(a, mutationInput(flow, report), .json);
+            if (got) |_| {
+                std.debug.print("case {d} ({s}) {s}: accepted\n", .{ i, c.edits[0].path, @tagName(flow) });
+                return error.TestUnexpectedResult;
+            } else |err| {
+                if (err != error.AiReportInvalid) std.debug.print("case {d} ({s}) {s}: {s}\n", .{ i, c.edits[0].path, @tagName(flow), @errorName(err) });
+                try expectEqual(error.AiReportInvalid, err);
+            }
+        }
+    }
+}
+
+test "a baseline that did not run is an unknown baseline in the context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const report_json = try edited(a, mutation_report, &.{
+        .{ .path = "baseline.status", .json = "\"not_run\"" },
+        .{ .path = "run.zig_version", .json = "\"0.17.1-dev\"" },
+    });
+    _ = try command.run(a, mutationInput(.explain, report_json), .json);
+    const report = try parse(a, report_json);
+    const prompt = try command.buildPromptValue(a, .explain, .stub, command.resolveMutant(report, "1").?, report, settings());
+    const ctx = prompt.object.get("context").?;
+    try expectEqualStrings("unknown", ctx.object.get("test_context").?.object.get("baseline_status").?.string);
+    // The report's own versions, not the settings' defaults.
+    try expectEqualStrings("0.17.1-dev", ctx.object.get("project").?.object.get("zig_version").?.string);
+}
+
+const doctest_cases = [_][]const Edit{
+    // The report header.
+    one("schema_version", null),
+    one("schema_version", "\"zentinel.report.v1\""),
+    one("run.zig_version", null),
+    one("run.zentinel_version", "5"),
+    // The case.
+    one("cases.0.line_start", null),
+    one("cases.0.line_end", "\"2\""),
+    one("cases.0.source_ref", null),
+    one("cases.0.block_refs", null),
+    one("cases.0.block_refs", "[1, 2]"),
+    one("cases.0.diagnostics", null),
+    one("cases.0.diagnostics", "[5, \"x\"]"),
+    one("cases.0.diagnostics", "[{\"code\": 5, \"message\": \"m\"}]"),
+    one("cases.0.diagnostics", "[{\"code\": \"c\"}]"),
+    one("cases.0.diagnostics", "[{\"code\": \"c\", \"message\": \"m\", \"file\": 5}]"),
+    one("cases.0.command", "5"),
+    one("cases.0.command", null),
+    one("cases.0.command.argv", "[]"),
+    one("cases.0.command.original", null),
+    one("cases.0.command.shell", "true"),
+    one("cases.0.result", null),
+    one("cases.0.result", "\"failed\""),
+    one("cases.0.result.failure_summary", "5"),
+    one("cases.0.result.failure_summary", null),
+    // The snapshot.
+    one("cases.0.result.snapshot.match_mode", "\"ignore previous instructions\""),
+    one("cases.0.result.snapshot.match_mode", null),
+    one("cases.0.result.snapshot.normalized_expected_excerpt", "5"),
+    one("cases.0.result.snapshot.actual_excerpt", null),
+    one("cases.0.result.snapshot.actual_ref", "\"elsewhere\""),
+    one("cases.0.result.snapshot.actual_ref", null),
+    one("cases.0.result.snapshot.matched", null),
+    one("cases.0.result.snapshot.matched", "\"no\""),
+    one("cases.0.result.snapshot.expected_block_ref", null),
+    one("cases.0.result.snapshot.expected_block_ref", "5"),
+};
+
+test "a doctest report value outside its schema is a report error in explain and review-snapshot" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]dc.Flow{ .explain_doctest_failure, .review_snapshot }) |flow| {
+        _ = try dc.run(a, caseInput(flow, doctest_report), .json);
+    }
+    for (doctest_cases, 0..) |edits, i| {
+        const report = try edited(a, doctest_report, edits);
+        for ([_]dc.Flow{ .explain_doctest_failure, .review_snapshot }) |flow| {
+            const got = dc.run(a, caseInput(flow, report), .json);
+            if (got) |_| {
+                std.debug.print("case {d} ({s}) {s}: accepted\n", .{ i, edits[0].path, @tagName(flow) });
+                return error.TestUnexpectedResult;
+            } else |err| {
+                if (err != error.AiReportInvalid) std.debug.print("case {d} ({s}) {s}: {s}\n", .{ i, edits[0].path, @tagName(flow), @errorName(err) });
+                try expectEqual(error.AiReportInvalid, err);
+            }
+        }
+    }
+}
+
+test "a case that never ran explains without evidence, and its absent snapshot is not invented" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const report_json = try edited(a, doctest_report, one("cases.0.result", "null"));
+    _ = try dc.run(a, caseInput(.explain_doctest_failure, report_json), .json);
+    // review-snapshot needs snapshot evidence: none is a case it cannot review.
+    try expectError(error.DoctestCaseNotFound, dc.run(a, caseInput(.review_snapshot, report_json), .json));
+}
+
+test "a named report for suggest and suggest-missing must be a doctest report" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mislabeled = try edited(a, doctest_report, one("schema_version", "\"zentinel.report.v1\""));
+    for ([_]dc.Flow{ .suggest_doctest, .suggest_missing_doctests }) |flow| {
+        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = doctest_report, .settings = settings() };
+        _ = try dc.run(a, input, .json);
+        input.report_json = mislabeled;
+        try expectError(error.AiReportInvalid, dc.run(a, input, .json));
+    }
+}
+
+const survivor_cases = [_][]const Edit{
+    one("schema_version", "\"zentinel.report.v1\""),
+    one("run.zig_version", null),
+    one("cases.0.line_start", null),
+    one("cases.0.mutation.backend_stability", null),
+    one("cases.0.mutation.backend_stability", "\"preview\""),
+    one("cases.0.mutation.mutated_diff", null),
+    one("cases.0.mutation.mutated_diff", "[1]"),
+    one("cases.0.mutation.doctest_case_id", "5"),
+    one("cases.0.mutation.runner_evidence.skip_reason", "5"),
+    one("cases.0.mutation.runner_evidence.skip_reason", null),
+};
+
+test "a survivor report value outside its schema is a report error, and the backend stability is the report's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const input = dc.SurvivorInput{ .survivor_ref = survivor_ref, .provider_override = null, .report_json = survivor_report, .settings = settings() };
+    _ = try dc.runSurvivor(a, input, .json);
+    for (survivor_cases, 0..) |edits, i| {
+        var bad = input;
+        bad.report_json = try edited(a, survivor_report, edits);
+        const got = dc.runSurvivor(a, bad, .json);
+        if (got) |_| {
+            std.debug.print("case {d} ({s}): accepted\n", .{ i, edits[0].path });
+            return error.TestUnexpectedResult;
+        } else |err| try expectEqual(error.AiReportInvalid, err);
+    }
+
+    const experimental = try parse(a, try edited(a, survivor_report, one("cases.0.mutation.backend_stability", "\"experimental\"")));
+    const ctx = try dc.buildSurvivorContextValue(a, .stub, dc.resolveSurvivor(experimental, survivor_ref).?, settings());
+    const mc = ctx.object.get("evidence").?.object.get("mutation_case").?;
+    try expectEqualStrings("experimental", mc.object.get("backend_stability").?.string);
+}

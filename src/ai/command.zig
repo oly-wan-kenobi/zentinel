@@ -231,10 +231,6 @@ fn s(v: ?std.json.Value) []const u8 {
     };
     return "";
 }
-fn sOr(v: ?std.json.Value, d: []const u8) []const u8 {
-    const t = s(v);
-    return if (t.len == 0) d else t;
-}
 fn optString(v: ?std.json.Value) ?[]const u8 {
     if (v) |x| return switch (x) {
         .string => |t| t,
@@ -253,6 +249,45 @@ fn requiredBool(v: ?std.json.Value) Failure!bool {
 
 fn requiredString(v: ?std.json.Value) Failure![]const u8 {
     return optString(v) orelse error.AiReportInvalid;
+}
+
+/// A report string that must be one of the values its schema enum lists.
+fn requiredEnum(v: ?std.json.Value, set: []const []const u8) Failure![]const u8 {
+    const text = try requiredString(v);
+    if (!inSet(text, set)) return error.AiReportInvalid;
+    return text;
+}
+
+/// A required report object.
+fn requiredObject(v: ?std.json.Value) Failure!std.json.Value {
+    const x = v orelse return error.AiReportInvalid;
+    if (objOf(x) == null) return error.AiReportInvalid;
+    return x;
+}
+
+/// A required report array of strings (`diff`, `equivalent_risks`). An element
+/// of another type is an invalid report, never read as "".
+fn requiredStrArray(arena: std.mem.Allocator, v: ?std.json.Value) (Failure || error{OutOfMemory})![]const []const u8 {
+    const items = arrOf(v) orelse return error.AiReportInvalid;
+    const buf = try arena.alloc([]const u8, items.len);
+    for (items, 0..) |it, idx| buf[idx] = switch (it) {
+        .string => |t| t,
+        else => return error.AiReportInvalid,
+    };
+    return buf;
+}
+
+/// A report `skip_reason`: a non-empty string when its status is `skipped`,
+/// `null` otherwise, and present either way (schemas/report.v1.schema.json).
+fn reportSkipReason(skipped: bool, v: ?std.json.Value) Failure!?[]const u8 {
+    const x = v orelse return error.AiReportInvalid;
+    if (skipped) {
+        const text = optString(x) orelse return error.AiReportInvalid;
+        if (text.len == 0) return error.AiReportInvalid;
+        return text;
+    }
+    if (x != .null) return error.AiReportInvalid;
+    return null;
 }
 
 /// A report field that is an integer or absent/null. A present value of any
@@ -352,33 +387,118 @@ pub fn resolveMutant(report: std.json.Value, ref: []const u8) ?std.json.Value {
     return found;
 }
 
+// The report enums an AI command reads (schemas/report.v1.schema.json).
+const report_schema_version = "zentinel.report.v1";
 const result_statuses = [_][]const u8{ "killed", "survived", "compile_error", "compiler_crash", "timeout", "skipped", "invalid" };
+const baseline_statuses = [_][]const u8{ "passed", "failed", "not_run" };
+const backends = [_][]const u8{ "ast", "zir" };
+const backend_stabilities = [_][]const u8{ "stable", "experimental" };
+const operator_stabilities = [_][]const u8{ "stable", "preview", "experimental" };
+const expected_compiles = [_][]const u8{ "compiles", "may_fail", "must_fail" };
+const build_modes = [_][]const u8{ "Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall" };
+const command_statuses = [_][]const u8{ "passed", "failed", "compiler_crash", "timeout", "skipped" };
+const failure_kinds = [_][]const u8{ "none", "compile_error", "test_failure", "compiler_crash", "timeout", "skipped" };
+const selection_strategies = [_][]const u8{ "all", "same_file", "same_file_then_package", "impact_graph" };
+
+/// Check the report-level fields an AI command reads: the report's
+/// `schema_version` (a doctest report, or a future version, is not a mutation
+/// report), the versions the context names, and the baseline status. A missing
+/// or foreign value is an invalid report, never replaced by a default.
+pub fn checkReportHeader(report: std.json.Value) Failure!void {
+    if (!eqStr(try requiredString(get(report, "schema_version")), report_schema_version)) return error.AiReportInvalid;
+    const run_info = try requiredObject(get(report, "run"));
+    _ = try requiredString(get(run_info, "zig_version"));
+    _ = try requiredString(get(run_info, "zentinel_version"));
+    _ = try baselineStatusFor(report);
+}
 
 /// The deterministic result status of a report mutant, or `AiReportInvalid` when
 /// the mutant has no `result` object or its status is outside the report enum.
 fn mutantStatus(mutant: std.json.Value) Failure![]const u8 {
-    const result = get(mutant, "result") orelse return error.AiReportInvalid;
-    if (objOf(result) == null) return error.AiReportInvalid;
-    const status = optString(get(result, "status")) orelse return error.AiReportInvalid;
-    if (!inSet(status, &result_statuses)) return error.AiReportInvalid;
-    return status;
+    const result = try requiredObject(get(mutant, "result"));
+    return requiredEnum(get(result, "status"), &result_statuses);
 }
 
-/// Check the report fields an advisory answer echoes for one mutant: a durable
-/// id matching the schema pattern, a result status from the report enum, and a
-/// non-empty `file` and `operator` free of control characters. A real report
-/// always satisfies this; a hand-edited or foreign `--input-report` that does
-/// not is rejected as an invalid report before anything is rendered, so emitted
-/// advisory JSON always validates against its published schema.
+/// The `failure_kind` values the report schema pairs with a command status.
+fn failureKindFits(status: []const u8, kind: []const u8) bool {
+    if (eqStr(status, "passed")) return eqStr(kind, "none");
+    if (eqStr(status, "failed")) return eqStr(kind, "compile_error") or eqStr(kind, "test_failure");
+    return eqStr(status, kind); // compiler_crash, timeout, skipped
+}
+
+/// A report `evidence` object: its two excerpts and its summary are strings.
+fn checkEvidence(v: ?std.json.Value) Failure!void {
+    const ev = try requiredObject(v);
+    inline for (.{ "stdout_excerpt", "stderr_excerpt", "failure_summary" }) |key| {
+        _ = try requiredString(get(ev, key));
+    }
+}
+
+/// Check one `result.commands[]` entry against the report schema: a structured
+/// command whose `argv[0]` is a non-empty string, the `mutant` phase, a status
+/// and a failure kind from their enums that the schema pairs, an integer or
+/// null exit code, and the evidence and skip reason every command carries.
+fn checkCommandResult(item: std.json.Value) Failure!void {
+    _ = try requiredObject(item);
+    const cmd = try requiredObject(get(item, "command"));
+    _ = try requiredString(get(cmd, "original"));
+    const argv = arrOf(get(cmd, "argv")) orelse return error.AiReportInvalid;
+    if (argv.len == 0) return error.AiReportInvalid;
+    for (argv) |arg| if (arg != .string) return error.AiReportInvalid;
+    if (argv[0].string.len == 0) return error.AiReportInvalid;
+    _ = try requiredString(get(cmd, "cwd"));
+    _ = try requiredEnum(get(cmd, "environment_policy"), &.{"minimal"});
+    if (try requiredBool(get(cmd, "shell"))) return error.AiReportInvalid;
+    _ = try requiredEnum(get(item, "phase"), &.{"mutant"});
+    const status = try requiredEnum(get(item, "status"), &command_statuses);
+    const kind = try requiredEnum(get(item, "failure_kind"), &failure_kinds);
+    if (!failureKindFits(status, kind)) return error.AiReportInvalid;
+    _ = try optIntStrict(get(item, "exit_code") orelse return error.AiReportInvalid);
+    _ = try requiredBool(get(item, "timed_out"));
+    try checkEvidence(get(item, "evidence"));
+    _ = try reportSkipReason(eqStr(status, "skipped"), get(item, "skip_reason"));
+}
+
+/// Check every report field an advisory answer or its context reads for one
+/// mutant, against schemas/report.v1.schema.json: a durable id matching the
+/// schema pattern; a display id; the backend, stabilities and expected-compile
+/// value from their enums; a non-empty `file` and `operator` free of control
+/// characters; the original, replacement and diff lines as strings; the span;
+/// the result's status, mode, phase, evidence, skip reason and every command;
+/// and the test-selection strategy. A real report always satisfies this; a
+/// hand-edited or foreign `--input-report` that does not is rejected as an
+/// invalid report before anything is built from it, so no value is defaulted
+/// and no schema violation reaches the context gate.
 fn checkMutantShape(mutant: std.json.Value) Failure!void {
     if (objOf(mutant) == null) return error.AiReportInvalid;
     const id = optString(get(mutant, "id")) orelse return error.AiReportInvalid;
     if (!validMutantId(id)) return error.AiReportInvalid;
-    _ = try mutantStatus(mutant);
+    _ = try reportOrdinal(get(mutant, "display_id"));
     inline for (.{ "file", "operator" }) |key| {
         const text = optString(get(mutant, key)) orelse return error.AiReportInvalid;
         if (text.len == 0 or hasControlChars(text, false)) return error.AiReportInvalid;
     }
+    _ = try requiredEnum(get(mutant, "backend"), &backends);
+    _ = try requiredEnum(get(mutant, "backend_stability"), &backend_stabilities);
+    _ = try requiredEnum(get(mutant, "operator_stability"), &operator_stabilities);
+    _ = try requiredEnum(get(mutant, "expected_compile"), &expected_compiles);
+    _ = try requiredString(get(mutant, "original"));
+    _ = try requiredString(get(mutant, "replacement"));
+    const diff = arrOf(get(mutant, "diff")) orelse return error.AiReportInvalid;
+    for (diff) |line| if (line != .string) return error.AiReportInvalid;
+    _ = try readSpan(get(mutant, "span"));
+
+    const status = try mutantStatus(mutant);
+    const result = get(mutant, "result").?;
+    _ = try requiredEnum(get(result, "mode"), &build_modes);
+    _ = try requiredEnum(get(result, "phase"), &.{"mutant"});
+    try checkEvidence(get(result, "evidence"));
+    _ = try reportSkipReason(eqStr(status, "skipped"), get(result, "skip_reason"));
+    const commands = arrOf(get(result, "commands")) orelse return error.AiReportInvalid;
+    for (commands) |item| try checkCommandResult(item);
+
+    const selection = try requiredObject(get(mutant, "test_selection"));
+    _ = try requiredEnum(get(selection, "strategy"), &selection_strategies);
 }
 
 fn firstSurvivor(report: std.json.Value) ?std.json.Value {
@@ -424,17 +544,8 @@ fn readSpan(v: ?std.json.Value) Failure!context.Span {
     };
 }
 
-fn readStrArray(arena: std.mem.Allocator, v: ?std.json.Value) ![]const []const u8 {
-    const items = arrOf(v) orelse return &.{};
-    const buf = try arena.alloc([]const u8, items.len);
-    for (items, 0..) |it, idx| buf[idx] = switch (it) {
-        .string => |t| t,
-        else => "",
-    };
-    return buf;
-}
-
-fn redactedEvidence(arena: std.mem.Allocator, ev: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) redaction.Error!context.Evidence {
+fn redactedEvidence(arena: std.mem.Allocator, ev: ?std.json.Value, patterns: []const []const u8, log: *context.RedactionLog) (redaction.Error || Failure)!context.Evidence {
+    try checkEvidence(ev);
     return .{
         .stdout_excerpt = try context.redactAndCapLogged(arena, s(getO(ev, "stdout_excerpt")), patterns, context.excerpt_limit, log),
         .stderr_excerpt = try context.redactAndCapLogged(arena, s(getO(ev, "stderr_excerpt")), patterns, context.excerpt_limit, log),
@@ -462,7 +573,10 @@ fn commandResultFromReport(
     patterns: []const []const u8,
     log: *context.RedactionLog,
 ) (redaction.Error || Failure)!context.CommandResult {
-    const cmd = get(value, "command") orelse return error.AiReportInvalid;
+    // Every field is checked against the report schema first, so a status or a
+    // failure kind outside its enum is a report error, not a context one.
+    try checkCommandResult(value);
+    const cmd = get(value, "command").?;
     const original = try context.redactField(arena, try requiredString(get(cmd, "original")), patterns, log);
     const argv = try redactedArgv(arena, getO(cmd, "argv"), patterns, log);
     const cwd = try context.redactTokenField(arena, try requiredString(get(cmd, "cwd")), patterns, log);
@@ -489,7 +603,7 @@ fn commandResultFromReport(
         .failure_kind = failure_kind,
         .duration_ms_normalized = "<duration>",
         .evidence = try redactedEvidence(arena, get(value, "evidence"), patterns, log),
-        .skip_reason = if (optString(get(value, "skip_reason"))) |sr| try context.redactField(arena, sr, patterns, log) else null,
+        .skip_reason = if (try reportSkipReason(eqStr(status, "skipped"), get(value, "skip_reason"))) |sr| try context.redactField(arena, sr, patterns, log) else null,
     };
 }
 
@@ -499,14 +613,13 @@ fn commandsFromResult(
     patterns: []const []const u8,
     log: *context.RedactionLog,
 ) (redaction.Error || Failure)![]const context.CommandResult {
-    if (arrOf(get(result, "commands"))) |items| {
-        if (items.len > 0) {
-            const out = try arena.alloc(context.CommandResult, items.len);
-            for (items, 0..) |item, i| {
-                out[i] = try commandResultFromReport(arena, item, patterns, log);
-            }
-            return out;
+    const items = arrOf(get(result, "commands")) orelse return error.AiReportInvalid;
+    if (items.len > 0) {
+        const out = try arena.alloc(context.CommandResult, items.len);
+        for (items, 0..) |item, i| {
+            out[i] = try commandResultFromReport(arena, item, patterns, log);
         }
+        return out;
     }
     // A non-running mutant (invalid/skipped) legitimately executed no command, so
     // a real report serializes `"commands": []`. Return an empty command set so
@@ -519,11 +632,13 @@ fn commandsFromResult(
     return error.AiReportInvalid;
 }
 
-fn baselineStatusFor(report: std.json.Value) []const u8 {
-    const st = s(getO(get(report, "baseline"), "status"));
-    if (eqStr(st, "passed")) return "passed";
-    if (eqStr(st, "failed")) return "failed";
-    return "unknown";
+/// The context's `baseline_status` for the report's baseline: `passed` and
+/// `failed` as recorded, `unknown` for a baseline that did not run (`not_run`).
+/// Any other value is not in the report enum and is an invalid report.
+fn baselineStatusFor(report: std.json.Value) Failure![]const u8 {
+    const baseline = try requiredObject(get(report, "baseline"));
+    const status = try requiredEnum(get(baseline, "status"), &baseline_statuses);
+    return if (eqStr(status, "not_run")) "unknown" else status;
 }
 fn categoryForOperator(operator: []const u8) []const u8 {
     if (contains(operator, "comparison") or contains(operator, "boundary")) return "boundary";
@@ -572,8 +687,11 @@ fn buildContextWith(
     settings: Settings,
     log_ptr: *context.RedactionLog,
 ) (Failure || redaction.Error)!context.Context {
-    const result = get(mutant, "result") orelse return error.AiReportInvalid;
-    const rstatus = s(get(result, "status"));
+    // Every value below is read as the report schema types it; a missing or
+    // foreign value is an invalid report, never replaced by a default.
+    try checkMutantShape(mutant);
+    const result = get(mutant, "result").?;
+    const rstatus = try mutantStatus(mutant);
     const patterns = settings.redact_patterns;
     const log = log_ptr;
 
@@ -583,16 +701,16 @@ fn buildContextWith(
     // computed before the context literal because redactions_applied appears
     // earlier in the struct and must reflect every field's redactions.
     const result_evidence = try redactedEvidence(arena, get(result, "evidence"), patterns, log);
-    const m_file = try context.redactTokenField(arena, s(get(mutant, "file")), patterns, log);
-    const m_original = try context.redactField(arena, s(get(mutant, "original")), patterns, log);
-    const m_replacement = try context.redactField(arena, s(get(mutant, "replacement")), patterns, log);
+    const m_file = try context.redactTokenField(arena, try requiredString(get(mutant, "file")), patterns, log);
+    const m_original = try context.redactField(arena, try requiredString(get(mutant, "original")), patterns, log);
+    const m_replacement = try context.redactField(arena, try requiredString(get(mutant, "replacement")), patterns, log);
     // The mutant id and operator are free-form report strings under full control
     // of an untrusted `--input-report`, so they pass through the same redaction as
     // every other field rather than reaching the provider verbatim. A
     // legitimate id/operator carries no path or secret, so it is unchanged.
-    const m_id = try context.redactField(arena, s(get(mutant, "id")), patterns, log);
-    const m_operator = try context.redactField(arena, s(get(mutant, "operator")), patterns, log);
-    const m_diff = try context.redactStrArray(arena, try readStrArray(arena, get(mutant, "diff")), patterns, log);
+    const m_id = try context.redactField(arena, try requiredString(get(mutant, "id")), patterns, log);
+    const m_operator = try context.redactField(arena, try requiredString(get(mutant, "operator")), patterns, log);
+    const m_diff = try context.redactStrArray(arena, try requiredStrArray(arena, get(mutant, "diff")), patterns, log);
     const project_name = try context.redactField(arena, settings.project_name, patterns, log);
 
     // Per-command status/failure_kind come straight from each command object in
@@ -600,22 +718,23 @@ fn buildContextWith(
     // is needed here; a non-running mutant legitimately has an empty command set.
     const commands = try commandsFromResult(arena, result, patterns, log);
 
+    try checkReportHeader(report);
     const run_info = get(report, "run");
     const selection = get(mutant, "test_selection");
-    const project_zig = try context.redactField(arena, sOr(getO(run_info, "zig_version"), settings.zig_version), patterns, log);
-    const project_zentinel = try context.redactField(arena, sOr(getO(run_info, "zentinel_version"), settings.zentinel_version), patterns, log);
+    const project_zig = try context.redactField(arena, try requiredString(getO(run_info, "zig_version")), patterns, log);
+    const project_zentinel = try context.redactField(arena, try requiredString(getO(run_info, "zentinel_version")), patterns, log);
     // The selection strategy is a free-form string on the read side of an untrusted
     // `--input-report` (parsed as a raw JSON string, not the typed Strategy enum),
     // so it passes through the same logged redaction as every other field rather
     // than reaching the provider verbatim. A legitimate strategy carries no
     // path or secret, so it is unchanged. Computed here (not inline in the literal)
     // so its redactions land in `log` before privacy.redactions_applied reads it.
-    const selection_reason = try context.redactField(arena, sOr(getO(selection, "strategy"), "same_file_then_package"), patterns, log);
+    const selection_reason = try context.redactField(arena, try requiredEnum(getO(selection, "strategy"), &selection_strategies), patterns, log);
     // Redacted here, before the literal, for the same reason: privacy sits first
     // in the context, so a redaction made while building a later field would be
     // missing from redactions_applied.
-    const result_skip_reason: ?[]const u8 = if (eqStr(rstatus, "skipped"))
-        try context.redactField(arena, sOr(get(result, "skip_reason"), "result skipped"), patterns, log)
+    const result_skip_reason: ?[]const u8 = if (try reportSkipReason(eqStr(rstatus, "skipped"), get(result, "skip_reason"))) |sr|
+        try context.redactField(arena, sr, patterns, log)
     else
         null;
 
@@ -638,20 +757,20 @@ fn buildContextWith(
         .mutant = .{
             .id = m_id,
             .display_id = try reportOrdinal(get(mutant, "display_id")),
-            .backend = sOr(get(mutant, "backend"), "ast"),
-            .backend_stability = sOr(get(mutant, "backend_stability"), "stable"),
+            .backend = try requiredEnum(get(mutant, "backend"), &backends),
+            .backend_stability = try requiredEnum(get(mutant, "backend_stability"), &backend_stabilities),
             .operator = m_operator,
-            .operator_stability = sOr(get(mutant, "operator_stability"), "stable"),
+            .operator_stability = try requiredEnum(get(mutant, "operator_stability"), &operator_stabilities),
             .file = m_file,
             .span = try readSpan(get(mutant, "span")),
             .original = m_original,
             .replacement = m_replacement,
             .diff = m_diff,
-            .expected_compile = sOr(get(mutant, "expected_compile"), "compiles"),
+            .expected_compile = try requiredEnum(get(mutant, "expected_compile"), &expected_compiles),
         },
         .result = .{
             .status = rstatus,
-            .mode = sOr(get(result, "mode"), "Debug"),
+            .mode = try requiredEnum(get(result, "mode"), &build_modes),
             .commands = commands,
             .phase = "mutant",
             .duration_ms_normalized = "<duration>",
@@ -672,7 +791,7 @@ fn buildContextWith(
         .test_context = .{
             .selection_reason = selection_reason,
             .selected_tests = &.{},
-            .baseline_status = baselineStatusFor(report),
+            .baseline_status = try baselineStatusFor(report),
             .same_file_tests_excluded_from_mutation = true,
         },
         .operator = .{
@@ -1523,6 +1642,7 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
 
     const bytes = try reportBytes(input.report_json, input.report_problem);
     const report = try parseReport(arena, bytes, "mutants");
+    try checkReportHeader(report);
 
     // Resolve the target and check the report fields an answer echoes BEFORE
     // anything is built from them: a malformed report is a report error.

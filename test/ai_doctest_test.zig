@@ -146,6 +146,7 @@ test "doctest AI context redacts diagnostics[].code" {
         \\  "block_refs": ["docs/SECRET.md:1:case"],
         \\  "kind": "cli",
         \\  "status": "failed",
+        \\  "command": null,
         \\  "result": { "snapshot": null, "failure_summary": "boom" },
         \\  "diagnostics": [
         \\    { "code": "sk-ant-api03-CODEFIELDabcdefghijklmnop", "message": "m", "file": null, "line": null, "column": null }
@@ -196,10 +197,13 @@ test "review_snapshot AI context redacts snapshot refs, not only excerpts" {
         \\      "normalized_actual_excerpt": "got /Users/oli/private/out.txt",
         \\      "match_mode": "contains",
         \\      "expected_block_ref": "/Users/oli/private/docs.md:3:ghp_snapshotrefabcdefghijklmnopqrstuvwx",
-        \\      "actual_ref": "/Users/oli/private/out-ghp_snapshotrefabcdefghijklmnopqrstuvwx.txt",
+        \\      "actual_ref": "stdout",
         \\      "matched": false
-        \\    }
-        \\  }
+        \\    },
+        \\    "failure_summary": ""
+        \\  },
+        \\  "command": null,
+        \\  "diagnostics": []
         \\}
     );
 
@@ -209,6 +213,13 @@ test "review_snapshot AI context redacts snapshot refs, not only excerpts" {
     try expect(std.mem.find(u8, bytes, "/Users/oli") == null);
     try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
     try expect(std.mem.find(u8, bytes, "<path>") != null);
+
+    // `actual_ref` is a closed report enum, so a path or a secret there is an
+    // invalid report rather than a value to redact. (This test used to put one
+    // there and expect it redacted.)
+    const snapshot = case.object.getPtr("result").?.object.getPtr("snapshot").?;
+    try snapshot.object.put(arena, "actual_ref", .{ .string = "/Users/oli/private/out-ghp_snapshotrefabcdefghijklmnopqrstuvwx.txt" });
+    try expectError(error.AiReportInvalid, dc.buildContextValue(arena, .review_snapshot, .stub, .{ .case = case }, stubSettings()));
 }
 
 test "doctest survivor context rejects reports missing runner evidence" {
@@ -229,6 +240,7 @@ test "doctest survivor context rejects reports missing runner evidence" {
         \\    "doctest_case_id": "dt_11111111111111111111111111",
         \\    "mutant_id": "m_11111111111111111111111111",
         \\    "operator": "arithmetic_add_sub",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["-a + b", "+a - b"],
         \\    "survivor_ref": "ds_11111111111111111111111111"
         \\  }
@@ -255,6 +267,7 @@ test "doctest survivor context rejects partial runner command evidence" {
         \\    "doctest_case_id": "dt_11111111111111111111111111",
         \\    "mutant_id": "m_11111111111111111111111111",
         \\    "operator": "arithmetic_add_sub",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["-a + b", "+a - b"],
         \\    "survivor_ref": "ds_11111111111111111111111111",
         \\    "runner_evidence": {

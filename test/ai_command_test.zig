@@ -41,6 +41,9 @@ test "explain rejects an out-of-range report integer instead of panicking" {
     // out-of-range display_id; the narrowing happens while building the context.
     const malicious =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
         \\      "id": "m_overflow",
@@ -48,7 +51,26 @@ test "explain rejects an out-of-range report integer instead of panicking" {
         \\      "operator": "arithmetic_add_sub",
         \\      "file": "src/x.zig",
         \\      "span": { "byte_start": 0, "byte_end": 1, "line_start": 4294967297, "column_start": 1, "line_end": 1, "column_end": 2 },
-        \\      "result": { "status": "survived", "mode": "Debug", "evidence": {} }
+        \\      "backend": "ast",
+        \\      "backend_stability": "stable",
+        \\      "operator_stability": "stable",
+        \\      "original": "+",
+        \\      "replacement": "-",
+        \\      "diff": [],
+        \\      "expected_compile": "compiles",
+        \\      "result": {
+        \\        "status": "survived", "mode": "Debug", "phase": "mutant", "skip_reason": null,
+        \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+        \\        "commands": [
+        \\          {
+        \\            "command": { "original": "zig test src/x.zig", "argv": ["zig", "test", "src/x.zig"], "cwd": ".", "environment_policy": "minimal", "shell": false },
+        \\            "phase": "mutant", "status": "passed", "exit_code": 0, "timed_out": false, "failure_kind": "none", "duration_ms": 0,
+        \\            "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" }, "skip_reason": null
+        \\          }
+        \\        ]
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -73,6 +95,9 @@ test "explain rejects a non-integer report integer instead of treating it as zer
     // display_id is a string where an integer is required.
     const malicious =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
         \\      "id": "m_badtype",
@@ -80,7 +105,26 @@ test "explain rejects a non-integer report integer instead of treating it as zer
         \\      "operator": "arithmetic_add_sub",
         \\      "file": "src/x.zig",
         \\      "span": { "byte_start": 0, "byte_end": 1, "line_start": 1, "column_start": 1, "line_end": 1, "column_end": 2 },
-        \\      "result": { "status": "survived", "mode": "Debug", "evidence": {} }
+        \\      "backend": "ast",
+        \\      "backend_stability": "stable",
+        \\      "operator_stability": "stable",
+        \\      "original": "+",
+        \\      "replacement": "-",
+        \\      "diff": [],
+        \\      "expected_compile": "compiles",
+        \\      "result": {
+        \\        "status": "survived", "mode": "Debug", "phase": "mutant", "skip_reason": null,
+        \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+        \\        "commands": [
+        \\          {
+        \\            "command": { "original": "zig test src/x.zig", "argv": ["zig", "test", "src/x.zig"], "cwd": ".", "environment_policy": "minimal", "shell": false },
+        \\            "phase": "mutant", "status": "passed", "exit_code": 0, "timed_out": false, "failure_kind": "none", "duration_ms": 0,
+        \\            "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" }, "skip_reason": null
+        \\          }
+        \\        ]
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -107,6 +151,9 @@ test "review-tests rejects a secret-shaped report id instead of echoing it into 
     // validate against schemas/ai.review_tests.response.v1.schema.json.)
     const leaky =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
         \\      "id": "m_ghp_abcdefghijklmnopqrstuvwxyz0123",
@@ -137,8 +184,12 @@ test "review-tests rejects a secret-shaped report id instead of echoing it into 
         \\            "skip_reason": null
         \\          }
         \\        ],
-        \\        "evidence": {}
-        \\      }
+        \\        "phase": "mutant",
+        \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+        \\        "skip_reason": null
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -185,6 +236,9 @@ const github_secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
 
 const leaky_report =
     \\{
+    \\  "schema_version": "zentinel.report.v1",
+    \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+    \\  "baseline": { "status": "passed", "commands": [] },
     \\  "mutants": [
     \\    {
     \\      "id": "m_leak",
@@ -221,8 +275,12 @@ const leaky_report =
     \\            "skip_reason": null
     \\          }
     \\        ],
-    \\        "evidence": {}
-    \\      }
+    \\        "phase": "mutant",
+    \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+    \\        "skip_reason": null
+    \\      },
+    \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+    \\      "advisory": { "equivalent_risks": [], "ai": null }
     \\    }
     \\  ]
     \\}
@@ -280,7 +338,9 @@ test "ai.source_context_lines flows into the context window before_lines/after_l
 // surviving secret in the output came specifically through id/operator.
 const id_operator_leak_report =
     \\{
+    \\  "schema_version": "zentinel.report.v1",
     \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+    \\  "baseline": { "status": "passed", "commands": [] },
     \\  "mutants": [
     \\    {
     \\      "id": "/Users/victim/.aws/credentials",
@@ -305,8 +365,12 @@ const id_operator_leak_report =
     \\            "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" }, "skip_reason": null
     \\          }
     \\        ],
-    \\        "evidence": {}
-    \\      }
+    \\        "phase": "mutant",
+    \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+    \\        "skip_reason": null
+    \\      },
+    \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+    \\      "advisory": { "equivalent_risks": [], "ai": null }
     \\    }
     \\  ]
     \\}
@@ -320,17 +384,12 @@ test "explain redacts secrets in the report mutant id and operator" {
     const report = try std.json.parseFromSliceLeaky(std.json.Value, a, id_operator_leak_report, .{});
     const mutant = report.object.get("mutants").?.array.items[0];
 
-    // (1) The prompt context serialized to the provider must not carry the raw
-    //     absolute path (from id) or the secret token (from operator).
-    const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, report, stubSettings());
-    const ctx_json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
-    try expect(std.mem.find(u8, ctx_json, "/Users/victim") == null);
-    try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
-
-    // (2) A path is not a mutant id (`^m_[A-Za-z0-9]+$`): the command rejects the
-    //     report as invalid instead of rendering an advisory about it. (This test
-    //     used to expect a rendered answer carrying a redacted id, which did not
-    //     validate against the context schema.)
+    // (1) A path is not a mutant id (`^m_[A-Za-z0-9]+$`): no context is built
+    //     from it, and the command rejects the report as invalid instead of
+    //     rendering an advisory about it. (This test used to expect a context
+    //     with the id redacted, and before that a rendered answer carrying it;
+    //     neither validated against the published schemas.)
+    try expectError(error.AiReportInvalid, command.buildPromptValue(a, .explain, .stub, mutant, report, stubSettings()));
     var input = command.Input{
         .flow = .explain,
         .mutant_ref = "1",
@@ -340,22 +399,29 @@ test "explain redacts secrets in the report mutant id and operator" {
     };
     try expectError(error.AiReportInvalid, command.run(a, input, .json));
 
-    // (3) With a well-formed id, the deterministic stub advisory rendered to
-    //     stdout must not leak the secret-shaped operator it echoes.
+    // (2) With a well-formed id, neither the context nor the stub advisory
+    //     rendered to stdout leaks the secret-shaped operator it echoes.
     input.report_json = try std.mem.replaceOwned(u8, a, id_operator_leak_report, "/Users/victim/.aws/credentials", "m_leak");
+    const fixed = try std.json.parseFromSliceLeaky(std.json.Value, a, input.report_json.?, .{});
+    const prompt = try command.buildPromptValue(a, .explain, .stub, fixed.object.get("mutants").?.array.items[0], fixed, stubSettings());
+    const ctx_json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
+    try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
     const outcome = try command.run(a, input, .json);
     try expect(std.mem.find(u8, outcome.body, "m_leak") != null);
     try expect(std.mem.find(u8, outcome.body, "sk-ant-api03-LEAKEDSECRET01234567") == null);
 }
 
 // A report whose ONLY poisoned field is test_selection.strategy — an absolute
-// path glued to an Anthropic-key-shaped secret. On the read side of an untrusted
-// `--input-report`, strategy is parsed as a raw JSON string (not the typed
-// Strategy enum), so any surviving secret in the context.test_context.selection_reason
-// came specifically through that field.
+// path glued to an Anthropic-key-shaped secret. The strategy is a closed report
+// enum, so the value is rejected with the report instead of being redacted into
+// context.test_context.selection_reason. (This test used to expect a redacted
+// free-form strategy in the context; a value outside the enum is an invalid
+// report, docs/CLI_SPEC.md.)
 const selection_leak_report =
     \\{
+    \\  "schema_version": "zentinel.report.v1",
     \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+    \\  "baseline": { "status": "passed", "commands": [] },
     \\  "mutants": [
     \\    {
     \\      "id": "m_sel",
@@ -381,37 +447,25 @@ const selection_leak_report =
     \\            "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" }, "skip_reason": null
     \\          }
     \\        ],
-    \\        "evidence": {}
+    \\        "phase": "mutant",
+    \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+    \\        "skip_reason": null
     \\      }
     \\    }
     \\  ]
     \\}
 ;
 
-test "explain context redacts secrets in test_selection.strategy (selection_reason)" {
+test "explain context rejects a test_selection.strategy outside its enum instead of sending it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const report = try std.json.parseFromSliceLeaky(std.json.Value, a, selection_leak_report, .{});
     const mutant = report.object.get("mutants").?.array.items[0];
-    const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, report, stubSettings());
-
-    // The selection_reason field carries the redacted, not the raw, strategy:
-    // the absolute path collapses to <path> and the secret to [REDACTED].
-    const ctx = prompt.object.get("context").?;
-    const selection_reason = ctx.object.get("test_context").?.object.get("selection_reason").?.string;
-    try std.testing.expectEqualStrings("<path> [REDACTED]", selection_reason);
-
-    // Neither the raw path nor the raw secret survives anywhere in the context,
-    // and redactions_applied records both scrubs (the privacy contract must not
-    // claim the leak did not happen).
-    const ctx_json = try std.json.Stringify.valueAlloc(a, prompt, .{ .whitespace = .indent_2 });
-    try expect(std.mem.find(u8, ctx_json, "/Users/victim") == null);
-    try expect(std.mem.find(u8, ctx_json, "sk-ant-api03-LEAKEDSECRET01234567") == null);
-    try expect(std.mem.find(u8, ctx_json, "\"redactions_applied\": []") == null);
-    try expect(std.mem.find(u8, ctx_json, "absolute_path") != null);
-    try expect(std.mem.find(u8, ctx_json, "secret_value") != null);
+    try expectError(error.AiReportInvalid, command.buildPromptValue(a, .explain, .stub, mutant, report, stubSettings()));
+    const input = command.Input{ .flow = .explain, .mutant_ref = "1", .provider_override = null, .report_json = selection_leak_report, .settings = stubSettings() };
+    try expectError(error.AiReportInvalid, command.run(a, input, .json));
 }
 
 test "explain context preserves report command arrays instead of fabricating zig build test" {
@@ -421,8 +475,9 @@ test "explain context preserves report command arrays instead of fabricating zig
 
     const command_report =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
         \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
-        \\  "baseline": { "status": "passed" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
         \\      "id": "m_cmd",
@@ -463,7 +518,9 @@ test "explain context preserves report command arrays instead of fabricating zig
         \\        "duration_ms": 12,
         \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
         \\        "skip_reason": null
-        \\      }
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -485,11 +542,12 @@ test "explain rejects mutants without structured command evidence instead of fab
 
     const missing_command_report =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
         \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
-        \\  "baseline": { "status": "passed" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
-        \\      "id": "m_missing_cmd",
+        \\      "id": "m_missingcmd",
         \\      "display_id": 1,
         \\      "operator": "arithmetic_add_sub",
         \\      "backend": "ast",
@@ -506,7 +564,9 @@ test "explain rejects mutants without structured command evidence instead of fab
         \\        "mode": "Debug",
         \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
         \\        "skip_reason": null
-        \\      }
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -523,11 +583,12 @@ test "explain rejects partial command result evidence instead of defaulting fiel
 
     const partial_command_report =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
         \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
-        \\  "baseline": { "status": "passed" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
-        \\      "id": "m_partial_cmd",
+        \\      "id": "m_partialcmd",
         \\      "display_id": 1,
         \\      "operator": "arithmetic_add_sub",
         \\      "backend": "ast",
@@ -554,7 +615,9 @@ test "explain rejects partial command result evidence instead of defaulting fiel
         \\          }
         \\        ],
         \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" }
-        \\      }
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -575,8 +638,9 @@ test "explain on an invalid (empty-commands) mutant builds context instead of re
     // misleading AiReportNotFound.
     const invalid_mutant_report =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
         \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
-        \\  "baseline": { "status": "passed" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
         \\      "id": "m_invalid",
@@ -595,9 +659,12 @@ test "explain on an invalid (empty-commands) mutant builds context instead of re
         \\        "status": "invalid",
         \\        "mode": "Debug",
         \\        "commands": [],
+        \\        "phase": "mutant",
         \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "sandbox: patch out of range" },
         \\        "skip_reason": null
-        \\      }
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -619,11 +686,12 @@ test "explain context redacts project metadata before it reaches the prompt" {
     const project_secret = "ghp_projectmetadataabcdefghijklmnopqr";
     const report_with_project_metadata =
         \\{
+        \\  "schema_version": "zentinel.report.v1",
         \\  "run": { "zig_version": "/Users/dev/zig-ghp_projectmetadataabcdefghijklmnopqr/0.17.1", "zentinel_version": "0.0.0-ghp_projectmetadataabcdefghijklmnopqr" },
-        \\  "baseline": { "status": "passed" },
+        \\  "baseline": { "status": "passed", "commands": [] },
         \\  "mutants": [
         \\    {
-        \\      "id": "m_project_meta",
+        \\      "id": "m_projectmeta",
         \\      "display_id": 1,
         \\      "operator": "arithmetic_add_sub",
         \\      "backend": "ast",
@@ -657,9 +725,12 @@ test "explain context redacts project metadata before it reaches the prompt" {
         \\            "skip_reason": null
         \\          }
         \\        ],
+        \\        "phase": "mutant",
         \\        "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
         \\        "skip_reason": null
-        \\      }
+        \\      },
+        \\      "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\      "advisory": { "equivalent_risks": [], "ai": null }
         \\    }
         \\  ]
         \\}
@@ -708,15 +779,21 @@ test "doctest explain rejects an out-of-range case line instead of panicking" {
     // doctest context (optU32 over line_start).
     const malicious =
         \\{
+        \\  "schema_version": "zentinel.doctest.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
         \\  "cases": [
         \\    {
         \\      "id": "dt_overflow",
         \\      "file": "docs/CLI.md",
         \\      "line_start": 4294967297,
         \\      "line_end": 4294967300,
+        \\      "source_ref": "docs/CLI.md:4294967297",
+        \\      "block_refs": [],
         \\      "kind": "cli",
         \\      "status": "failed",
-        \\      "result": { "failure_summary": "boom" }
+        \\      "command": null,
+        \\      "diagnostics": [],
+        \\      "result": { "failure_summary": "boom", "snapshot": null }
         \\    }
         \\  ]
         \\}
@@ -746,9 +823,11 @@ test "doctest survivor context redacts absolute paths and secret tokens in every
         \\  "line_start": 1,
         \\  "line_end": 2,
         \\  "mutation": {
+        \\    "doctest_case_id": "dt_1",
         \\    "survivor_ref": "ds_1",
         \\    "mutant_id": "m_1",
         \\    "operator": "arithmetic_add_sub",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["-const k = \"ghp_abcdefghijklmnopqrstuvwxyz0123\";", "+const k = \"x\";"],
         \\    "runner_evidence": {
         \\      "status": "survived",

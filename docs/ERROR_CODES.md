@@ -69,7 +69,7 @@ INTERNAL
 | `ZNTL_AI_REPORT_NOT_FOUND` | AI | AI command requires a deterministic report path that does not exist. |
 | `ZNTL_AI_REPORT_UNREADABLE` | AI | The selected report path exists but could not be read (for example a directory or a permission error). |
 | `ZNTL_AI_REPORT_TOO_LARGE` | AI | The selected report exceeds the advisory AI report size limit (256 MiB). |
-| `ZNTL_AI_REPORT_INVALID` | AI | The selected report was read but is not a well-formed zentinel report: not JSON, missing the `mutants` / `cases` list, or carrying a field the command needs with a missing value, a wrong type, a value outside its enum, a non-conforming ID, or control characters. |
+| `ZNTL_AI_REPORT_INVALID` | AI | The selected report was read but is not a well-formed zentinel report of the kind the command reads: not JSON, a `schema_version` other than `zentinel.report.v1` (mutation commands) or `zentinel.doctest.report.v1` (doctest commands), missing the `mutants` / `cases` list, or carrying a field the command needs with a missing value, a wrong type, a value outside its enum, a value the report schema does not pair with another, a non-conforming ID, or control characters. Never defaulted, and never reported as `ZNTL_AI_CONTEXT_INVALID`. |
 | `ZNTL_AI_TARGET_NOT_FOUND` | AI | AI command target, such as a mutant ref, does not resolve to exactly one entry in the selected report. |
 | `ZNTL_AI_CONTEXT_INVALID` | AI | The context packet zentinel built from the report failed its own validation gate (for example an absolute path survived redaction); nothing is sent to a provider. |
 | `ZNTL_AI_RESPONSE_INVALID` | AI | Provider response failed schema or safety validation. Never used for a problem with the report or the context. |

@@ -272,7 +272,7 @@ The `commands` array mirrors mutant command results from the canonical report sc
 }
 ```
 
-Allowed `baseline_status` values are `passed`, `failed`, and `unknown`. Report v1 does not allow skipped baselines, so AI context must not emit `skipped` for baseline status.
+Allowed `baseline_status` values are `passed`, `failed`, and `unknown`. `passed` and `failed` copy the report's `baseline.status`; `unknown` stands for a baseline that did not run (`not_run`). Report v1 does not allow skipped baselines, so AI context must not emit `skipped` for baseline status, and a report whose baseline status is anything else is `ZNTL_AI_REPORT_INVALID`.
 
 ## Operator Context
 
@@ -341,6 +341,8 @@ Each match is replaced by a fixed marker (`<path>` for a normalized path, `[REDA
 A shorter fragment after an omission line, or the rest of a value whose configured label was omitted, carries no recognizable shape and is kept.
 
 The context validation gate re-checks the result and fails closed: a context in which any string still holds an absolute path is rejected (`absolute_path`), the command fails with `ZNTL_AI_CONTEXT_INVALID`, and nothing is sent to a provider. The gate is as strict as the published schemas: `mutant.id` must match `^m_[A-Za-z0-9]+$` (a redaction placeholder is not an ID), doctest `status` values must be in their enum, and line and column numbers must be integers of at least `1`. A report that cannot satisfy these (a non-conforming ID, a status outside the enum, a mistyped number) is rejected up front with `ZNTL_AI_REPORT_INVALID` rather than having the offending value echoed, defaulted, or redacted into a placeholder.
+
+Every report value the context is built from is checked against the report schema before anything is built, so `ZNTL_AI_CONTEXT_INVALID` is left for a problem in the context itself. The report must be the kind the command reads (`schema_version` `zentinel.report.v1` for the mutation commands, `zentinel.doctest.report.v1` for the doctest commands), and `run.zig_version` and `run.zentinel_version` are strings the context copies. For a mutation report, the `baseline.status` must be `passed`, `failed`, or `not_run` (which the context records as `unknown`); and the selected mutant (every survivor for `review-tests`) must carry its `backend`, `backend_stability`, `operator_stability`, `expected_compile`, result `mode` and `phase`, every command's `phase`, `status` and `failure_kind`, and its `test_selection.strategy` from their enums, a `failure_kind` the schema pairs with its command's `status`, a string `original` and `replacement`, `diff` lines that are strings, evidence objects whose excerpts and summary are strings, an integer or `null` `exit_code`, a non-empty `argv[0]`, and a `skip_reason` that is a non-empty string exactly when its status is `skipped` and `null` otherwise. A doctest case is checked the same way (`docs/DOCTEST_AI_INTEGRATION.md`). A missing or foreign value is `ZNTL_AI_REPORT_INVALID`; it is never replaced by a default such as `ast`, `stable`, `compiles`, `Debug`, or the build's own versions.
 
 The value filter is a targeted credential matcher for the shapes above, not a general-purpose data-loss-prevention engine; configured patterns and the fail-closed contract remain the primary control. A configured pattern is not a way to mask an arbitrary word wherever it appears: it redacts assigned values only.
 

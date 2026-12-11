@@ -339,6 +339,20 @@ change between minor versions; breaking changes are called out here.
   is redacted whatever patterns are configured, and a context is built in two
   passes so a value redacted in one field is redacted wherever else it
   appears, including the report fields the stub echoes.
+- **AI commands validate every report value they read instead of
+  defaulting it.** A mutant with no `backend`, `mode`, `expected_compile`,
+  `operator_stability`, evidence, exit code, diff or test selection, a skipped
+  result with no `skip_reason`, a missing baseline, and a report with no or a
+  foreign `schema_version` were explained with made-up values (`ast`, `Debug`,
+  `compiles`, `stable`, `result skipped`, the build's own versions); a
+  command `status`, `failure_kind` or `phase`, a `mode` or a `backend` outside
+  its enum and an empty `argv[0]` failed as `ZNTL_AI_CONTEXT_INVALID`. A
+  doctest case's mistyped `diagnostics`, `failure_summary` or `block_refs`
+  were read as empty, a mutation report was accepted as a doctest report, a
+  snapshot `match_mode` outside its enum was copied into the prompt, a
+  mistyped snapshot passed `doctest explain` but not `review-snapshot`, and a
+  survivor's `backend_stability` was always `stable`. Each is now
+  `ZNTL_AI_REPORT_INVALID`, in every command that reads the value.
 
 ### Added
 

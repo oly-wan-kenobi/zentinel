@@ -42,15 +42,20 @@ test "A1: explain stub redacts a secret-shaped report case id before rendering" 
     // secret-shaped token; the explain stub echoes the id into both the summary
     // and evidence_refs[0].ref.
     const report = try arena.print(
-        \\{{ "cases": [ {{
+        \\{{ "schema_version": "zentinel.doctest.report.v1",
+        \\  "run": {{ "zig_version": "0.17.1", "zentinel_version": "0.0.0" }},
+        \\  "cases": [ {{
         \\  "id": "{s}",
         \\  "file": "docs/CLI_SPEC.md",
         \\  "line_start": 10,
         \\  "line_end": 12,
         \\  "source_ref": "docs/CLI_SPEC.md:10:help",
+        \\  "block_refs": [],
         \\  "kind": "cli",
         \\  "status": "failed",
-        \\  "result": {{ "failure_summary": "mismatch" }}
+        \\  "command": null,
+        \\  "diagnostics": [],
+        \\  "result": {{ "failure_summary": "mismatch", "snapshot": null }}
         \\}} ] }}
     , .{secret_token});
 
@@ -206,7 +211,9 @@ test "A4: doctest context populates doctest.block_refs from the report case" {
         \\  "block_refs": [ "docs/CLI_SPEC.md:10:expected", "docs/CLI_SPEC.md:14:actual" ],
         \\  "kind": "cli",
         \\  "status": "failed",
-        \\  "result": { "failure_summary": "mismatch" }
+        \\  "command": null,
+        \\  "diagnostics": [],
+        \\  "result": { "failure_summary": "mismatch", "snapshot": null }
         \\} ] }
     );
     const case = dc.resolveCase(report, "dt_block_ref_case").?;
@@ -236,7 +243,9 @@ test "A4: block_refs are redacted (a secret-shaped block ref does not leak)" {
         \\  "block_refs": [ "{s}" ],
         \\  "kind": "cli",
         \\  "status": "failed",
-        \\  "result": {{ "failure_summary": "mismatch" }}
+        \\  "command": null,
+        \\  "diagnostics": [],
+        \\  "result": {{ "failure_summary": "mismatch", "snapshot": null }}
         \\}} ] }}
     , .{secret_token});
     const report = parseValue(arena, report_json);
