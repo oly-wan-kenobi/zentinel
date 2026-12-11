@@ -135,6 +135,14 @@ change between minor versions; breaking changes are called out here.
   `report.junit.xml` (and `--report junit`). Invalid UTF-8 and every
   character XML 1.0 forbids now become U+FFFD, in attributes and in text.
   Control characters that used to become `?` become U+FFFD as well.
+- **A file name can no longer forge output lines.** The text report and the
+  `run` progress lines printed file names, diff lines, commands and messages
+  raw, so a source file named with a newline and an escape sequence could
+  print a fake `0 mutants: 0 killed, 0 survived` line and drive the terminal.
+  Control characters are now written as escapes (`\n`, `\t`, `\x1b`,
+  `\u{9b}`) and invalid UTF-8 as U+FFFD, the same rules the `list-mutants`
+  text listing now follows (it used to pass C1 controls and invalid UTF-8
+  through).
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

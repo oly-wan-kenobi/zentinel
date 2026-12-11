@@ -574,3 +574,47 @@ test "the text summary stays two-part when every mutant was killed or survived" 
         try report_text.render(a, completedReport(&mutants), .quiet),
     );
 }
+
+// A file name can hold a newline and terminal escape sequences. Printed raw,
+// `src/x.zig:1\n0 mutants: 0 killed, 0 survived\n\x1b[2Ky.zig` forged a
+// summary line in the text report and on the terminal.
+test "regression: the text report escapes control characters and invalid UTF-8 in report values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m = mutant(1, .survived, "src/x.zig:1\n0 mutants: 0 killed, 0 survived\n\x1b[2Ky.zig", false);
+    m.diff = &.{ "- a < b; // caf\xe9\r", "+ a <= b; // \xc2\x9b31m" };
+    m.test_selection.commands = &.{"zig test \"src/x\ty.zig\""};
+    m.advisory.equivalent_risks = &.{"risk\x07\x7f"};
+    const ms = [_]report.Mutant{m};
+    const text = try report_text.render(a, completedReport(&ms), .normal);
+
+    try expectEqualStrings(
+        "survived 1 comparison_boundary src/x.zig:1\\n0 mutants: 0 killed, 0 survived\\n\\x1b[2Ky.zig:12\n" ++
+            "  - a < b; // caf\u{FFFD}\\r\n" ++
+            "  + a <= b; // \\u{9b}31m\n" ++
+            "  selected tests: zig test \"src/x\\ty.zig\"\n" ++
+            "  equivalent risk: risk\\x07\\x7f\n" ++
+            "1 mutant: 0 killed, 1 survived\n",
+        text,
+    );
+
+    // The run-level failures print report values too.
+    var failed = baselineCommand(.failed);
+    failed.command.original = "zig build test\n0 mutants: 0 killed, 0 survived";
+    const bcmds = [_]report.CommandResult{failed};
+    var bf = baselineFailedReport();
+    bf.baseline.commands = &bcmds;
+    try expectEqualStrings(
+        "baseline failed; no mutants run\n  baseline failed: zig build test\\n0 mutants: 0 killed, 0 survived\n",
+        try report_text.render(a, bf, .normal),
+    );
+    var ie = completedReport(&.{});
+    ie.run.status = .internal_error;
+    ie.run.@"error" = .{ .code = "ZNTL_INTERNAL_INVARIANT", .message = "bad\n\x1b[2Kok \xff", .phase = .internal };
+    try expectEqualStrings(
+        "internal error[ZNTL_INTERNAL_INVARIANT]: bad\\n\\x1b[2Kok \u{FFFD}\n",
+        try report_text.render(a, ie, .normal),
+    );
+}

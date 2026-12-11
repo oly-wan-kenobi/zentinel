@@ -17,7 +17,7 @@ JSON is the canonical report format.
 
 ## Text Encoding
 
-Every report zentinel writes is valid UTF-8: `report.json`, the JSONL report, the JUnit report and the `list-mutants --format json` listing. Strings that come from the project can hold any bytes: a file name, source text in `original`, `replacement` and `diff`, a configured command, captured output. Each byte that is not part of a valid UTF-8 sequence (a stray or truncated byte, an overlong encoding, an encoded surrogate) is written as one U+FFFD REPLACEMENT CHARACTER, and valid text is written unchanged. The replacement is deterministic and applies to every string field, so a JSON string is never written as an array of numbers. It changes only what is written: the durable mutant `id` is still derived from the original bytes.
+Every report zentinel writes is valid UTF-8: `report.json`, the JSONL report, the JUnit report, the text report and the `list-mutants` listing in both formats. Strings that come from the project can hold any bytes: a file name, source text in `original`, `replacement` and `diff`, a configured command, captured output. Each byte that is not part of a valid UTF-8 sequence (a stray or truncated byte, an overlong encoding, an encoded surrogate) is written as one U+FFFD REPLACEMENT CHARACTER, and valid text is written unchanged. The replacement is deterministic and applies to every string field, so a JSON string is never written as an array of numbers. It changes only what is written: the durable mutant `id` is still derived from the original bytes.
 
 The JUnit report is also well-formed XML 1.0 whatever the data holds. Besides the replacement above, every character XML 1.0 does not allow becomes U+FFFD: the C0 control characters other than tab, line feed and carriage return, and U+FFFE and U+FFFF. DEL (U+007F) becomes U+FFFD too. This applies to attribute values and element text alike. `&`, `<`, `>`, `"` and `'` are written as entity references, and in attribute values tab, line feed and carriage return are written as character references (`&#9;`, `&#10;`, `&#13;`) so that a parser reads them back unchanged.
 
@@ -302,6 +302,16 @@ The summary line always states `killed` and `survived`, then names every other s
 ```
 
 Avoid making percentage score the headline.
+
+Values from the report data are written so that each stays on its line and none can drive a terminal: a file name, an operator, a `diff` line, a selected command, an equivalent risk, a baseline command, a run error code and message. In each:
+
+- line feed, carriage return and tab are written as `\n`, `\r` and `\t`;
+- every other C0 control character and DEL is written as `\xNN` (two lowercase hex digits, `\x1b` for ESC);
+- a C1 control character (U+0080 to U+009F) is written as `\u{NN}` (`\u{9b}`);
+- each byte that is not part of a valid UTF-8 sequence is written as U+FFFD (Text Encoding);
+- everything else is written unchanged.
+
+So a file named `src/x.zig:1<LF>0 mutants: 0 killed, 0 survived` is shown as `src/x.zig:1\n0 mutants: 0 killed, 0 survived` and cannot forge a summary line. The `run` progress lines and the `list-mutants` text listing use the same escaping (`docs/CLI_SPEC.md`). The JSON and JUnit reports keep these characters, encoded only as their formats require (Text Encoding).
 
 ## JUnit Output
 

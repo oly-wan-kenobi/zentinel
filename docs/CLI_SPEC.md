@@ -237,7 +237,7 @@ Each value-taking option may be given at most once; a repeat fails with exit cod
 
 `--operator <name>` must name an operator the selection can produce. An unknown name, a preview operator (documented in `docs/MUTATOR_SPEC.md` but not emitted yet) and a stable operator that `[mutators] enabled` does not include all fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`; none of them is reported as `0 mutants` with exit code `0`. The same rule applies to `run --operator`.
 
-The text listing is one line per mutant followed by the count line. Line breaks and other control bytes in a file name, an original or a replacement are written as escapes (`\n`, `\r`, `\t`, `\xNN`), so a multi-line original (an `errdefer` block) cannot break the line-oriented format. `--format json` carries the exact bytes.
+The text listing is one line per mutant followed by the count line. Line breaks and other control characters in a file name, an original or a replacement are written as escapes (`\n`, `\r`, `\t`, `\xNN`, `\u{NN}` for a C1 control), and bytes that are not valid UTF-8 as U+FFFD, exactly as in the text report (`docs/REPORT_FORMAT.md`, Text Output Style), so a multi-line original (an `errdefer` block) cannot break the line-oriented format. `--format json` carries the exact text, with only bytes that are not valid UTF-8 replaced by U+FFFD (`docs/REPORT_FORMAT.md`, Text Encoding).
 
 Source discovery opens only directories that can hold an eligible file: a directory `project.exclude` covers, or that no `project.include` pattern reaches, is never read. A directory that may hold eligible sources and cannot be read fails `list-mutants` and `run` with exit code `2` and `ZNTL_SOURCE_READ_FAILED` naming it; it is never skipped silently.
 
@@ -286,7 +286,7 @@ The fields are the completion counter over the total mutant count, the mutant's 
 - go to stderr only; stdout stays reserved for the selected `--report` rendering, byte-for-byte unchanged by progress;
 - are emitted in completion order — under `--jobs > 1` the counter reflects whichever mutant finished, while report ordering stays deterministic and index-addressed;
 - are suppressed by `--quiet`;
-- are plain text: no ANSI, no spinner, no terminal-width or TTY behavior;
+- are plain text: no ANSI, no spinner, no terminal-width or TTY behavior. The operator and the file name are escaped like the text report's values (`docs/REPORT_FORMAT.md`, Text Output Style), so a file name holding a newline or an escape sequence stays on its line and cannot drive the terminal;
 - are advisory output, never part of any report, exit code, or `--output` artifact.
 
 `run` always uses the stable AST backend and does **not** accept `--backend`: `zentinel run --backend <...>` is rejected deterministically with exit code `2` and a clear message that `--backend` is `list-mutants`-only (it is not a silently ignored no-op). The experimental ZIR backend never participates in a run.

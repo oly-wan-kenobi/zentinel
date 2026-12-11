@@ -285,3 +285,30 @@ test "regression: the text listing stays one line per mutant when the original s
     const json = try lm.renderJson(a, candidates);
     try expect(std.mem.find(u8, json, "\"original\": \"errdefer {\\n        gpa.free(buf);\\n    }\"") != null);
 }
+
+// The listing escaped C0 control bytes but wrote a C1 control (a one-byte CSI
+// to some terminals) and bytes that are not UTF-8 raw.
+test "regression: the text listing writes C1 controls as escapes and invalid UTF-8 as U+FFFD" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const candidate = zentinel.mutant.Mutant{
+        .id = "m_0000000000000000000000000a",
+        .backend = .ast,
+        .backend_version = "ast",
+        .backend_stability = .stable,
+        .operator = "optional_orelse_unreachable",
+        .operator_stability = .stable,
+        .file = "src/caf\xe9.zig",
+        .span = .{ .byte_start = 1, .byte_end = 2, .line_start = 3, .column_start = 4, .line_end = 3, .column_end = 5 },
+        .original = "\"\xc2\x9b2J\x1b\"",
+        .replacement = "unreachable",
+        .expected_compile = .compiles,
+    };
+    const text = try lm.renderText(a, &.{candidate});
+    try expectEqualStrings(
+        "m_0000000000000000000000000a optional_orelse_unreachable src/caf\u{FFFD}.zig:3:4 \"\\u{9b}2J\\x1b\" -> unreachable\n1 mutants\n",
+        text,
+    );
+}

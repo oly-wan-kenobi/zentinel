@@ -1067,12 +1067,15 @@ const ProgressSink = struct {
         while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer self.locked.store(false, .release);
         // Progress is advisory; a write failure must never affect the run.
-        self.stderr.print("[{d}/{d}] {s} {s} {s}:{d}\n", .{
+        // The operator and file name are escaped like the text report's
+        // values, so a file name cannot forge a line or drive the terminal.
+        const escaped = zentinel.report_text.escaped;
+        self.stderr.print("[{d}/{d}] {s} {f} {f}:{d}\n", .{
             completed,
             total,
             @tagName(event.status),
-            event.operator,
-            event.file,
+            escaped(event.operator),
+            escaped(event.file),
             event.line,
         }) catch return;
         self.stderr.flush() catch return;

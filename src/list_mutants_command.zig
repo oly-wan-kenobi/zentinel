@@ -19,6 +19,7 @@ const loop_boundary = @import("mutators/loop_boundary.zig");
 const run_command = @import("run_command.zig");
 const astgen_filter = @import("astgen_filter.zig");
 const report = @import("report.zig");
+const report_text = @import("report_text.zig");
 
 /// One eligible source file and its bytes (shared with the run command).
 pub const FileSource = run_command.FileSource;
@@ -153,45 +154,22 @@ pub fn generate(
     return mutant.sortAndDedupe(arena, compilable);
 }
 
-/// `text` with every control byte written as an escape (`\n`, `\r`, `\t`,
-/// `\xNN`), so it occupies exactly one line. Text without control bytes is
-/// returned unchanged.
-fn oneLine(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    var needs_escape = false;
-    for (text) |c| {
-        if (c < 0x20 or c == 0x7f) needs_escape = true;
-    }
-    if (!needs_escape) return text;
-    var out: std.ArrayList(u8) = .empty;
-    for (text) |c| {
-        switch (c) {
-            '\n' => try out.appendSlice(arena, "\\n"),
-            '\r' => try out.appendSlice(arena, "\\r"),
-            '\t' => try out.appendSlice(arena, "\\t"),
-            else => if (c < 0x20 or c == 0x7f) {
-                try out.print(arena, "\\x{x:0>2}", .{c});
-            } else {
-                try out.append(arena, c);
-            },
-        }
-    }
-    return out.toOwnedSlice(arena);
-}
-
 /// Compact, deterministic text listing: exactly one line per candidate plus a
 /// count line. A multi-line `original` (an `errdefer { ... }` block) is shown
-/// with its line breaks escaped; the JSON listing carries the exact text.
+/// with its line breaks escaped, like every control character and invalid
+/// UTF-8 (`report_text.escaped`); the JSON listing carries the exact text.
 pub fn renderText(arena: std.mem.Allocator, candidates: []const mutant.Mutant) std.mem.Allocator.Error![]u8 {
+    const escaped = report_text.escaped;
     var out: std.ArrayList(u8) = .empty;
     for (candidates) |m| {
-        try out.print(arena, "{s} {s} {s}:{d}:{d} {s} -> {s}\n", .{
+        try out.print(arena, "{s} {s} {f}:{d}:{d} {f} -> {f}\n", .{
             m.id,
             m.operator,
-            try oneLine(arena, m.file),
+            escaped(m.file),
             m.span.line_start,
             m.span.column_start,
-            try oneLine(arena, m.original),
-            try oneLine(arena, m.replacement),
+            escaped(m.original),
+            escaped(m.replacement),
         });
     }
     try out.print(arena, "{d} mutants\n", .{candidates.len});

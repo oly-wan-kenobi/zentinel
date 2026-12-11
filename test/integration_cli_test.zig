@@ -903,6 +903,48 @@ test "regression: stdout and stderr redirected to one file keep each other's out
     try expectContains(both, "1 mutant: 0 killed, 1 survived\n");
 }
 
+// A source file name is project data: printed raw, a name holding a newline and
+// an escape sequence forged a summary line on stderr and in the text report.
+test "regression: progress lines and the text report escape a file name's control characters" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/x.zig:1\n0 mutants: 0 killed, 0 survived\n\x1b[2Ky.zig",
+        .data = "pub fn less(a: i32, b: i32) bool {\n    return a < b;\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "cli"
+        \\include = ["src/**"]
+        \\
+        \\[mutators]
+        \\enabled = ["comparison_boundary"]
+        \\
+        \\[test]
+        \\commands = ["true"]
+        \\selection = "all"
+        \\
+    });
+
+    const out = try zentinel(a, tmp.dir, &.{"run"});
+    try expectOk(out);
+    const shown = "src/x.zig:1\\n0 mutants: 0 killed, 0 survived\\n\\x1b[2Ky.zig:2";
+    try expectEqualStrings(try std.fmt.allocPrint(a, "[1/1] survived comparison_boundary {s}\n", .{shown}), out.stderr);
+    try expectContains(out.stdout, try std.fmt.allocPrint(a, "survived 1 comparison_boundary {s}\n", .{shown}));
+    // No raw escape byte, and no line that starts like a summary but the real one.
+    try expect(std.mem.findScalar(u8, out.stdout, 0x1b) == null);
+    try expectAbsent(out.stdout, "\n0 mutants: ");
+    try expect(std.mem.endsWith(u8, out.stdout, "\n1 mutant: 0 killed, 1 survived\n"));
+    const text_artifact = try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.txt", a, read_limit);
+    try expectEqualStrings(out.stdout, text_artifact);
+}
+
 test "regression: run names an unknown option and rejects an unusable --output before running" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
