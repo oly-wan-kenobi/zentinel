@@ -181,7 +181,7 @@ fn runCheck(
     return result.exit_code;
 }
 
-/// Phase 0 commands (help/version-policy/init/unknown/not-implemented) plus the
+/// Phase 0 commands (help/version-policy/init/unknown) plus the
 /// invalid-option diagnostics owned by the frozen `dispatch`.
 fn runPassthrough(
     gpa: std.mem.Allocator,

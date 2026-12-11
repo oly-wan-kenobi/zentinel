@@ -111,6 +111,10 @@ change between minor versions; breaking changes are called out here.
   load as before.
 - `docs/CONFIG_SPEC.md` no longer tells users to write NUL or ESC in a string
   as an escape: the subset has no escape for them.
+- `docs/ERROR_CODES.md` marks `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` reserved:
+  every command zentinel recognizes is implemented, so nothing returns it. The
+  error-code parity test now also fails when a reserved code appears in `src/`,
+  which is how this one passed as emitted.
 - **A large `zentinel.toml` no longer takes minutes to load.** Every key and
   table header was compared with every earlier one to find duplicates, so a
   file of 30,000 keys took over half a minute before being rejected. The

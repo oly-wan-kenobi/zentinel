@@ -657,14 +657,12 @@ pub const default_config =
 pub const ErrorCode = enum {
     none,
     cli_unknown_command,
-    cli_command_not_implemented,
     cli_invalid_option,
 
     pub fn token(self: ErrorCode) []const u8 {
         return switch (self) {
             .none => "",
             .cli_unknown_command => "ZNTL_CLI_UNKNOWN_COMMAND",
-            .cli_command_not_implemented => "ZNTL_CLI_COMMAND_NOT_IMPLEMENTED",
             .cli_invalid_option => "ZNTL_CLI_INVALID_OPTION",
         };
     }

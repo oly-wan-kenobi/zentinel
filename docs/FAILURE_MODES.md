@@ -266,9 +266,9 @@ Each failure mode has:
 **F-037. Known CLI command not implemented**
 - *Phase.* CLI.
 - *Expected outcome.* A recognized roadmap command that is not implemented in the current phase fails as a usage error and names that it is not yet available.
-- *Code/status.* `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED`.
+- *Code/status.* `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` (reserved: every command zentinel recognizes is implemented, so no current path reaches this mode; see docs/ERROR_CODES.md).
 - *Invariants stressed.* I-014.
-- *Required test surface.* CLI shell dispatch test for a known future command.
+- *Required test surface.* CLI shell dispatch test for a known future command, once one exists; until then `test/error_code_parity_test.zig` pins that the code stays reserved and unused.
 
 **F-038. Invalid CLI option**
 - *Phase.* CLI.

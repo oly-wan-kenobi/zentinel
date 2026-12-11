@@ -35,7 +35,7 @@ INTERNAL
 | Code | Phase | Meaning |
 | --- | --- | --- |
 | `ZNTL_CLI_UNKNOWN_COMMAND` | CLI | Command is not recognized. |
-| `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | Command is recognized from the roadmap but not implemented in the current phase. |
+| `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | _(reserved — not yet emitted)_ Command is recognized from the roadmap but not implemented in the current phase. Every command zentinel recognizes is implemented, so no command returns it. |
 | `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value, or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`). |
 | `ZNTL_CONFIG_NOT_FOUND` | Config | Config path does not exist. |
 | `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, or it is larger than the 1 MiB config limit), or `init` could not write `zentinel.toml`. |
@@ -87,8 +87,9 @@ INTERNAL
 Codes marked _(reserved — not yet emitted)_ are defined in the taxonomy for
 forward compatibility but are not stamped by any current code path. Every other
 code is emitted somewhere in `src/`. `test/error_code_parity_test.zig` enforces
-this two-way contract: every emitted `ZNTL_…` literal must have a row here, and
-every non-reserved row must be emitted, so the table cannot drift from the code.
+this two-way contract: every emitted `ZNTL_…` literal must have a row here,
+every non-reserved row must be emitted, and a reserved code must not appear in
+`src/` at all, so the table cannot drift from the code.
 
 ## Diagnostic Shape
 
