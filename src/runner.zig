@@ -114,9 +114,21 @@ pub const RawOutcome = struct {
 pub const Executor = struct {
     ctx: *anyopaque,
     runFn: *const fn (ctx: *anyopaque, argv: []const []const u8) RawOutcome,
+    /// Gives back the captured output of an outcome `runFn` returned. Called by
+    /// every caller of `run` once the outcome has been classified: only the
+    /// bounded excerpts outlive classification, so a run's memory does not grow
+    /// with the number of commands it executes (up to 1 MiB per stream each).
+    /// Null for an executor whose outcomes own nothing (test mocks).
+    releaseFn: ?*const fn (ctx: *anyopaque, raw: RawOutcome) void = null,
 
     pub fn run(self: Executor, argv: []const []const u8) RawOutcome {
         return self.runFn(self.ctx, argv);
+    }
+
+    /// Release `raw`'s captured output; `raw.stdout`/`raw.stderr` are invalid
+    /// afterwards.
+    pub fn release(self: Executor, raw: RawOutcome) void {
+        if (self.releaseFn) |f| f(self.ctx, raw);
     }
 };
 
@@ -673,6 +685,7 @@ pub fn runBaselineModes(
             };
             const argv = try safety_modes.argvForMode(arena, base_argv, mode);
             const raw = executor.run(argv);
+            defer executor.release(raw);
             const result = try classifyCommand(arena, .baseline, original, argv, cwd, raw);
             try results.append(arena, result);
             // Fail-fast: a non-passing baseline command blocks the whole run, so the

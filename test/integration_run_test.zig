@@ -2149,3 +2149,75 @@ test "regression: a baseline command that cannot be started is named and fails t
     try expect(std.mem.find(u8, run.stderr, "error[ZNTL_RUNNER_COMMAND_FAILED]: baseline command `zentinel-no-such-test-runner run` could not be run") != null);
     try expect(std.mem.find(u8, run.stderr, "compiler") == null);
 }
+
+// Each test command's full captured output (up to 1 MiB per stream) used to be
+// allocated in the run's never-freed arena, so a run's memory grew with every
+// command it executed: 60 mutants writing 3 MB of stderr each peaked at about
+// 260 MB, against about 25 MB now that the output is released once the
+// command is classified and only its bounded excerpts are kept.
+test "regression: a run's peak memory does not grow with the output of every command it executes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell test command
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mutant_count = 60;
+    var source: std.ArrayList(u8) = .empty;
+    for (0..mutant_count) |i| try source.print(a, "pub fn g{d}(a: i32, b: i32) i32 {{\n    return a + b;\n}}\n\n", .{i});
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = source.items });
+    // Every command writes 3 MB to stderr; a mutant (`a - b`) then fails it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.sh", .data =
+        \\head -c 3000000 /dev/zero | tr '\0' 'x' | fold -w 100 >&2
+        \\if grep -q 'a - b' calc.zig; then exit 1; fi
+        \\exit 0
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "loud"
+        \\include = ["calc.zig"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh t.sh"]
+        \\selection = "all"
+        \\timeout_ms = 60000
+        \\
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try exePath(a), "run", "--jobs", "4", "--no-cache", "--quiet", "--report", "json", "--output", "report.json" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .request_resource_usage_statistics = true,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try expectEqual(@as(u8, 0), code),
+        else => return error.BinaryCrashed,
+    }
+
+    // Every mutant really ran its command (nothing came from a cache).
+    const report_bytes = try tmp.dir.readFileAlloc(io, "report.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, report_bytes, .{});
+    const summary = report.object.get("summary").?.object;
+    try expectEqual(@as(i64, mutant_count), summary.get("total").?.integer);
+    try expectEqual(@as(i64, mutant_count), summary.get("killed").?.integer);
+
+    // The peak covers zentinel and the commands it reaped. 60 commands' worth
+    // of retained output is far above the bound; the run's real working set
+    // (4 parallel commands' capture buffers plus the zig version probe) is far
+    // below it.
+    const max_rss = child.resource_usage_statistics.getMaxRss() orelse return error.SkipZigTest;
+    if (max_rss >= 128 * 1024 * 1024) {
+        std.debug.print("integration: peak RSS {d} bytes\n", .{max_rss});
+        return error.PeakMemoryGrewWithOutput;
+    }
+}

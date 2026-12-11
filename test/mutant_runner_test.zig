@@ -249,3 +249,78 @@ test "regression: a mutant whose test command cannot be started is invalid, not 
     try expectEqual(@as(usize, 1), res.commands.len);
     try expectEqual(report.CommandStatus.failed, res.commands[0].status);
 }
+
+/// An executor whose outcomes own their captured output, as the real one's do:
+/// each run copies its programmed output into the testing allocator and only
+/// `release` frees it. A run whose output is never released leaks (the testing
+/// allocator fails the test), and an excerpt still pointing into released
+/// output would read poisoned memory.
+const OwningMock = struct {
+    outcomes: []const runner.RawOutcome,
+    runs: usize = 0,
+    releases: usize = 0,
+
+    fn run(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+        _ = argv;
+        const self: *OwningMock = @ptrCast(@alignCast(ctx));
+        var o = self.outcomes[self.runs];
+        self.runs += 1;
+        o.stdout = std.testing.allocator.dupe(u8, o.stdout) catch @panic("out of memory");
+        o.stderr = std.testing.allocator.dupe(u8, o.stderr) catch @panic("out of memory");
+        return o;
+    }
+    fn release(ctx: *anyopaque, raw: runner.RawOutcome) void {
+        const self: *OwningMock = @ptrCast(@alignCast(ctx));
+        self.releases += 1;
+        std.testing.allocator.free(raw.stdout);
+        std.testing.allocator.free(raw.stderr);
+    }
+    fn exec(self: *OwningMock) runner.Executor {
+        return .{ .ctx = self, .runFn = OwningMock.run, .releaseFn = OwningMock.release };
+    }
+};
+
+// Each mutant command's full output (up to 1 MiB per stream) used to stay
+// allocated for the whole run; only the bounded excerpts need to outlive
+// classification. Covers every way out of the command loop.
+test "regression: every mutant command's captured output is released once it is classified" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try readTarget(a);
+    const commands: []const []const u8 = &.{ "zig build test", "zig test src/main.zig" };
+
+    // Every command runs (the mutant survives).
+    const both_pass = [_]runner.RawOutcome{
+        .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "1 passed\n", .stderr = "log 1\n" },
+        .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "2 passed\n", .stderr = "log 2\n" },
+    };
+    var survived = OwningMock{ .outcomes = &both_pass };
+    const res = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, commands, "<project>", survived.exec(), .Debug);
+    try expectEqual(report.ResultStatus.survived, res.status);
+    try expectEqual(@as(usize, 2), survived.runs);
+    try expectEqual(@as(usize, 2), survived.releases);
+    // The evidence is the report's own copy, intact after the release.
+    try expectEqualStrings("2 passed\n", res.commands[1].evidence.stdout_excerpt);
+
+    // The first command decides the mutant; the second is skipped, not run.
+    const kills = [_]runner.RawOutcome{
+        .{ .exit_code = 1, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "out\n", .stderr = "expected 5, found -1\n" },
+    };
+    var killed = OwningMock{ .outcomes = &kills };
+    const k = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, commands, "<project>", killed.exec(), .Debug);
+    try expectEqual(report.ResultStatus.killed, k.status);
+    try expectEqual(@as(usize, 1), killed.runs);
+    try expectEqual(@as(usize, 1), killed.releases);
+    try expectEqualStrings("expected 5, found -1\n", k.commands[0].evidence.stderr_excerpt);
+
+    // A command that could not be started ends the mutant as invalid.
+    const not_started = [_]runner.RawOutcome{
+        .{ .exit_code = null, .timed_out = false, .crashed = false, .spawn_error = "SystemResources", .duration_ms = 0, .stdout = "partial\n", .stderr = "partial\n" },
+    };
+    var invalid = OwningMock{ .outcomes = &not_started };
+    const inv = try mutant_runner.run(a, plusMutant(src, "+"), src, .created, commands, "<project>", invalid.exec(), .Debug);
+    try expectEqual(report.ResultStatus.invalid, inv.status);
+    try expectEqual(@as(usize, 1), invalid.runs);
+    try expectEqual(@as(usize, 1), invalid.releases);
+}

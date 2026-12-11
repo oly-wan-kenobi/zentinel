@@ -103,6 +103,11 @@ change between minor versions; breaking changes are called out here.
   summary and the last frames of a panic. An excerpt of a longer stream now
   keeps its beginning and its end, with one `[zentinel: N bytes omitted]` line
   for the middle, still within 4096 bytes.
+- **A run's memory no longer grows with every command's output.** Each test
+  command's captured output (up to 1 MiB per stream) stayed in memory until
+  the run ended, so 60 mutants whose tests wrote 3 MB of stderr each peaked
+  at about 260 MB. The capture is now freed once the command is classified
+  and only its 4096-byte excerpts are kept; the same run peaks at about 25 MB.
 - **A crash of the code under test kills the mutant.** A safety panic in a
   program run by `zig run`, or in a test binary run directly, ended the direct
   child with a signal, and every such ending was reported as

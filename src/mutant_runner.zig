@@ -164,6 +164,7 @@ pub fn runSpecs(
         // argv is recorded so the report is truthful about what actually ran.
         const argv = try safety_modes.argvForMode(arena, spec.argv, mode);
         const raw = executor.run(argv);
+        defer executor.release(raw);
         const cr = try runner.classifyCommand(arena, .mutant, spec.original, argv, cwd, raw);
         try results.append(arena, cr);
         // A command that could not be run produced no evidence about the

@@ -27,6 +27,7 @@ The runner must:
 - run each command as the leader of its own process group, and on timeout or teardown terminate the whole group, gracefully (see [Process Teardown](#process-teardown)), so descendants (`zig` -> build runner -> test binary) never outlive the command
 - forward an interrupt (SIGINT, SIGTERM, SIGHUP) delivered to zentinel to every running command's process group before exiting, since a separate process group no longer receives the terminal's Ctrl-C
 - bound captured stdout and stderr without failing the command: each stream is drained to its end, at most 1 MiB of it is held in memory (its start and its end, cut on line boundaries), and the dropped middle is replaced by one `[zentinel: <n> bytes of output omitted]` line; the command's real exit status still decides its result
+- hold a command's captured output only until the command is classified: once its result and its bounded excerpts exist, the capture is freed, so a run's memory does not grow with the number of commands it executes or with how much each one writes
 - record commands in reports
 - not pass secret environment variables to AI prompts
 
@@ -150,7 +151,7 @@ This is implemented, not aspirational: the run command builds the allowlist with
 
 ## Output Bounds
 
-Command output excerpts are bounded to 4096 bytes per stream. The bound applies independently to normalized stdout and stderr excerpts before report writing or AI context construction. A longer stream's excerpt keeps its beginning and its end with one `[zentinel: N bytes omitted]` line between them, all within the bound (`docs/REPORT_FORMAT.md`, Command Evidence). Full unbounded command output must not be persisted in report v1 or sent to AI providers.
+Command output excerpts are bounded to 4096 bytes per stream. The bound applies independently to normalized stdout and stderr excerpts before report writing or AI context construction. A longer stream's excerpt keeps its beginning and its end with one `[zentinel: N bytes omitted]` line between them, all within the bound (`docs/REPORT_FORMAT.md`, Command Evidence). Full unbounded command output must not be persisted in report v1 or sent to AI providers. The capture itself (at most 1 MiB per stream) is freed as soon as the command is classified, so only the excerpts stay in memory for the rest of the run: a run's peak memory depends on how many commands run at once (`--jobs`), not on how many it runs in total.
 
 ## AI Security Boundary
 
@@ -179,6 +180,7 @@ Future tasks must add tests for:
 - on Linux, a descendant that left its command's process group is ended once no command runs
 - output beyond the capture bound truncates the capture and never changes the command's status
 - output excerpts are bounded
+- a command's captured output is released once it is classified, so a run's peak memory does not grow with every command's output
 - secret-like environment content is not included in AI context
 - original source tree remains unchanged after mutant execution
 - the baseline runs in an unmutated workspace copy and leaves no test side effects in the project root

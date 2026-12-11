@@ -551,9 +551,26 @@ fn elapsedMs(io: std.Io, start_ms: i64) u64 {
     return @intCast(@max(0, now_ms - start_ms));
 }
 
+/// Where `execProcess` keeps a command's captured output: an allocator that
+/// returns memory (unlike the run arena behind `rt.gpa`) and is safe to use from
+/// the parallel workers. The output lives until `releaseOutput`, called once the
+/// outcome is classified (`runner.Executor.release`).
+const output_allocator = std.heap.smp_allocator;
+
+/// `runner.Executor.releaseFn` for every executor backed by `execProcess`.
+fn releaseOutput(ctx: *anyopaque, raw: zentinel.runner.RawOutcome) void {
+    _ = ctx;
+    freeOutput(raw);
+}
+
+fn freeOutput(raw: zentinel.runner.RawOutcome) void {
+    output_allocator.free(raw.stdout);
+    output_allocator.free(raw.stderr);
+}
+
 fn execProcess(rt: *RunCtx, argv: []const []const u8, cwd: std.process.Child.Cwd) zentinel.runner.RawOutcome {
     const start_ms = std.Io.Timestamp.now(rt.io, .real).toMilliseconds();
-    const result = exec.run(rt.gpa, rt.io, .{
+    const result = exec.run(output_allocator, rt.io, .{
         .argv = argv,
         .cwd = cwd,
         .stdout_limit = run_output_limit,
@@ -647,6 +664,7 @@ fn explainWorkspaceOnlyFailure(
     stderr: *std.Io.Writer,
 ) !void {
     const in_root = execProcess(rt, failed.command.argv, .{ .dir = rt.root_dir });
+    defer freeOutput(in_root);
     const passes_in_root = !in_root.timed_out and !in_root.crashed and in_root.exit_code != null and in_root.exit_code.? == 0;
     if (!passes_in_root) return;
     try stderr.print(
@@ -821,7 +839,7 @@ fn mutantRunSpecsFn(
         };
     }
     var wctx = WorkspaceCtx{ .rt = rt, .dir = ws.dir };
-    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn };
+    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn, .releaseFn = releaseOutput };
     return zentinel.mutant_runner.runSpecs(rt.gpa, m, source, .created, commands, rt.root_label, executor, mode) catch return oomInvalidResult(m, mode);
 }
 
@@ -862,7 +880,7 @@ fn mutantRunModesFn(
         };
     }
     var wctx = WorkspaceCtx{ .rt = rt, .dir = ws.dir };
-    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn };
+    const executor = zentinel.runner.Executor{ .ctx = &wctx, .runFn = workspaceRunFn, .releaseFn = releaseOutput };
     for (modes, 0..) |mode, k| {
         const narrowed = zentinel.mutant_runner.runSpecs(rt.gpa, m, source, .created, specs, rt.root_label, executor, mode) catch {
             out[k] = .invalid;
@@ -1423,7 +1441,7 @@ fn runRun(
     // here, before the deterministic run creates any workspace, so an aborted
     // run's full-tree copies cannot accumulate under the cache namespace.
     sweepStaleRunWorkspaces(io, root_dir, rt.run_id);
-    const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
+    const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn, .releaseFn = releaseOutput };
     const mutant_executor = zentinel.run_command.MutantRunner{ .ctx = &rt, .runFn = mutantRunFn, .runSpecsFn = mutantRunSpecsFn, .runModesFn = mutantRunModesFn };
 
     // Per-mutant progress on stderr as results complete; `--quiet` suppresses

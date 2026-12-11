@@ -230,6 +230,70 @@ test "commands execute in config order as parsed argv without a shell" {
     for (res.commands) |c| try expectEqual(false, c.command.shell);
 }
 
+/// An executor whose outcomes own their captured output, as the real one's do:
+/// each run copies its programmed output into the testing allocator and only
+/// `release` frees it. A run whose output is never released leaks (the testing
+/// allocator fails the test), a second release double-frees, and an excerpt
+/// still pointing into released output would read poisoned memory.
+const OwningMock = struct {
+    outcomes: []const runner.RawOutcome,
+    runs: usize = 0,
+    releases: usize = 0,
+
+    fn run(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+        _ = argv;
+        const self: *OwningMock = @ptrCast(@alignCast(ctx));
+        var o = self.outcomes[self.runs];
+        self.runs += 1;
+        o.stdout = std.testing.allocator.dupe(u8, o.stdout) catch @panic("out of memory");
+        o.stderr = std.testing.allocator.dupe(u8, o.stderr) catch @panic("out of memory");
+        return o;
+    }
+    fn release(ctx: *anyopaque, raw: runner.RawOutcome) void {
+        const self: *OwningMock = @ptrCast(@alignCast(ctx));
+        self.releases += 1;
+        std.testing.allocator.free(raw.stdout);
+        std.testing.allocator.free(raw.stderr);
+    }
+    fn exec(self: *OwningMock) runner.Executor {
+        return .{ .ctx = self, .runFn = OwningMock.run, .releaseFn = OwningMock.release };
+    }
+};
+
+// Each command's full output (up to 1 MiB per stream) used to stay allocated for
+// the whole run; only the bounded excerpts need to outlive classification.
+test "regression: every baseline command's captured output is released once it is classified" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const passing = [_]runner.RawOutcome{
+        outcome(0, false, false, "out 1\n", "err 1\n"),
+        outcome(0, false, false, "out 2\n", "err 2\n"),
+        outcome(0, false, false, "out 3\n", "err 3\n"),
+        outcome(0, false, false, "out 4\n", "err 4\n"),
+    };
+    var all = OwningMock{ .outcomes = &passing };
+    const res = try runner.runBaselineModes(a, all.exec(), &.{ "zig build test", "zig test src/main.zig" }, "<project>", &.{ .Debug, .ReleaseFast });
+    try expectEqual(@as(usize, 4), all.runs);
+    try expectEqual(@as(usize, 4), all.releases);
+    // The evidence is the report's own copy, intact after the release.
+    try expectEqualStrings("out 1\n", res.commands[0].evidence.stdout_excerpt);
+    try expectEqualStrings("err 4\n", res.commands[3].evidence.stderr_excerpt);
+
+    // A failing command ends the baseline early; its output is released too.
+    const failing = [_]runner.RawOutcome{
+        outcome(0, false, false, "out 1\n", "err 1\n"),
+        outcome(1, false, false, "out 2\n", "boom\n"),
+    };
+    var early = OwningMock{ .outcomes = &failing };
+    const failed = try runner.runBaseline(a, early.exec(), &.{ "zig build test", "zig test src/main.zig", "zig test src/other.zig" }, "<project>");
+    try expectEqual(report.BaselineStatus.failed, failed.status);
+    try expectEqual(@as(usize, 2), early.runs);
+    try expectEqual(@as(usize, 2), early.releases);
+    try expectEqualStrings("boom\n", failed.commands[1].evidence.stderr_excerpt);
+}
+
 test "baseline command evidence matches the documented snapshot shape" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
