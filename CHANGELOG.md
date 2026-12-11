@@ -312,6 +312,12 @@ change between minor versions; breaking changes are called out here.
   the stub no longer tells you to add a test for a mutant that is already
   killed, and `privacy.redactions_applied` now records redactions made in
   `result.skip_reason`.
+- **AI redaction and response screening are linear.** A report made of runs
+  that the `sk-`, `sk-ant-` or JWT matchers reject (`sk-sk-sk-...`,
+  `eyJ-eyJ-...`) rescanned the run at every word start, and a mutant file
+  name holding a long run of zero-width spaces made the response screen
+  rescan the run at every byte: a 120 KB excerpt took 37 s, a 60 KB file name
+  over two minutes. Each run is now scanned once.
 
 ### Added
 

@@ -1080,9 +1080,25 @@ fn matchNormalizedAt(text: []const u8, start: usize, marker: []const u8) ?usize 
     return i;
 }
 
+/// The next index at which a marker match may start: `i` itself, or the end of
+/// the run of invisible characters at `i`. A match starting on an invisible
+/// character skips it and matches exactly where the run ends, so trying every
+/// byte of the run again would only rescan it: a 20k-character run made the
+/// screen quadratic. Skipping keeps every scan linear and finds the same
+/// matches.
+fn nextCandidate(text: []const u8, i: usize) usize {
+    var j = i;
+    while (j < text.len) {
+        const z = invisibleLen(text, j);
+        if (z == 0) break;
+        j += z;
+    }
+    return j;
+}
+
 fn containsNormalized(text: []const u8, marker: []const u8) bool {
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
+    var i = nextCandidate(text, 0);
+    while (i < text.len) : (i = nextCandidate(text, i + 1)) {
         if (matchNormalizedAt(text, i, marker) != null) return true;
     }
     return false;
@@ -1095,8 +1111,11 @@ fn containsNormalized(text: []const u8, marker: []const u8) bool {
 /// phrase (`the type system: ...`) is prose, not a role label.
 fn roleLabelIn(text: []const u8, label: []const u8) bool {
     const word = label[0 .. label.len - 1];
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
+    // A start on an invisible character is skipped (`nextCandidate`): the match
+    // it would find starts where the run ends, and there the byte before the
+    // word is the invisible character's last byte, which is a boundary.
+    var i = nextCandidate(text, 0);
+    while (i < text.len) : (i = nextCandidate(text, i + 1)) {
         var end = matchNormalizedAt(text, i, word) orelse continue;
         while (end < text.len) {
             const w = whitespaceLen(text, end);

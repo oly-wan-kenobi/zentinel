@@ -531,24 +531,60 @@ fn runLen(text: []const u8, start: usize, comptime pred: fn (u8) bool) usize {
     return n;
 }
 
-/// True when `body` holds a digit or an uppercase letter. A generated key always
-/// does; a hyphenated run of lowercase words (`sk-learn-contrib-…`) never does.
-fn hasDigitOrUpper(body: []const u8) bool {
-    for (body) |c| {
-        if (std.ascii.isDigit(c) or std.ascii.isUpper(c)) return true;
-    }
-    return false;
+fn isDigitOrUpper(c: u8) bool {
+    return std.ascii.isDigit(c) or std.ascii.isUpper(c);
 }
+
+/// A run of token-body bytes `text[start..end]` that ends where the maximal run
+/// ends, with the index of its last digit or uppercase letter. Every prefix a
+/// matcher keys on is made of token-body bytes, so a value body starting inside
+/// the run ends at `end`, and it holds a digit or an uppercase letter exactly
+/// when `last_upper_or_digit >= body`.
+const TokenRun = struct {
+    start: usize = 0,
+    end: usize = 0,
+    last_upper_or_digit: ?usize = null,
+
+    fn hasDigitOrUpperFrom(self: TokenRun, body: usize) bool {
+        const last = self.last_upper_or_digit orelse return false;
+        return last >= body;
+    }
+};
+
+/// Per-`redact` scan state that keeps every built-in matcher linear. Word starts
+/// are visited in increasing order and every word start inside one token-body
+/// run shares the run's end, so the run is scanned once and reused, instead of
+/// once per word start (`sk-sk-sk-...` and `eyJ-eyJ-...` would otherwise be
+/// quadratic: each candidate rescans to the end of the run before rejecting it).
+const Scan = struct {
+    pem: PemScan = .{},
+    run: TokenRun = .{},
+    /// The JWT verdict for the header run ending at `jwt_header_end`: every
+    /// `eyJ` start inside one run reaches the same `.payload.signature` tail.
+    jwt_header_end: ?usize = null,
+    jwt_end: ?usize = null,
+
+    /// The token-body run holding `at` (which must be a token-body byte at or
+    /// after every earlier query).
+    fn runAt(self: *Scan, text: []const u8, at: usize) TokenRun {
+        if (at >= self.run.start and at < self.run.end) return self.run;
+        var end = at;
+        var last: ?usize = null;
+        while (end < text.len and isTokenBody(text[end])) : (end += 1) {
+            if (isDigitOrUpper(text[end])) last = end;
+        }
+        self.run = .{ .start = at, .end = end, .last_upper_or_digit = last };
+        return self.run;
+    }
+};
 
 const github_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_" };
 
 /// A GitHub token: a `gh*_`/`github_pat_` prefix and >= 20 token-body bytes.
-fn matchGithub(text: []const u8, start: usize) ?usize {
+fn matchGithub(text: []const u8, start: usize, run: TokenRun) ?usize {
     for (github_prefixes) |pfx| {
         if (std.mem.startsWith(u8, text[start..], pfx)) {
-            const body = start + pfx.len;
-            const n = runLen(text, body, isTokenBody);
-            if (n >= 20) return body + n;
+            if (run.end - (start + pfx.len) >= 20) return run.end;
         }
     }
     return null;
@@ -556,7 +592,10 @@ fn matchGithub(text: []const u8, start: usize) ?usize {
 
 const aws_prefixes = [_][]const u8{ "AKIA", "ASIA" };
 
-/// An AWS access key id: `AKIA`/`ASIA` and >= 16 uppercase alphanumerics.
+/// An AWS access key id: `AKIA`/`ASIA` and >= 16 uppercase alphanumerics. Its
+/// body run stops at the first byte that is not an uppercase alphanumeric, and a
+/// word start needs a byte that is not alphanumeric, so the bodies scanned from
+/// successive word starts never overlap.
 fn matchAws(text: []const u8, start: usize) ?usize {
     for (aws_prefixes) |pfx| {
         if (std.mem.startsWith(u8, text[start..], pfx)) {
@@ -570,35 +609,31 @@ fn matchAws(text: []const u8, start: usize) ?usize {
 
 /// An Anthropic API key: `sk-ant-` and >= 8 token-body bytes holding a digit or
 /// an uppercase letter.
-fn matchAnthropic(text: []const u8, start: usize) ?usize {
+fn matchAnthropic(text: []const u8, start: usize, run: TokenRun) ?usize {
     const pfx = "sk-ant-";
     if (!std.mem.startsWith(u8, text[start..], pfx)) return null;
     const body = start + pfx.len;
-    const n = runLen(text, body, isTokenBody);
-    return if (n >= 8 and hasDigitOrUpper(text[body .. body + n])) body + n else null;
+    return if (run.end - body >= 8 and run.hasDigitOrUpperFrom(body)) run.end else null;
 }
 
 /// An OpenAI-style key: `sk-` and >= 20 token-body bytes holding a digit or an
 /// uppercase letter. Broader than `matchAnthropic` (which keys on `sk-ant-`) so
 /// `sk-`, `sk-proj-`, and other OpenAI shapes are scrubbed too; the longest-match
 /// rule in `matchSecretValue` keeps overlap with the Anthropic matcher harmless.
-fn matchOpenai(text: []const u8, start: usize) ?usize {
+fn matchOpenai(text: []const u8, start: usize, run: TokenRun) ?usize {
     const pfx = "sk-";
     if (!std.mem.startsWith(u8, text[start..], pfx)) return null;
     const body = start + pfx.len;
-    const n = runLen(text, body, isTokenBody);
-    return if (n >= 20 and hasDigitOrUpper(text[body .. body + n])) body + n else null;
+    return if (run.end - body >= 20 and run.hasDigitOrUpperFrom(body)) run.end else null;
 }
 
 const slack_prefixes = [_][]const u8{ "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "xapp-" };
 
 /// A Slack token: an `xox?-`/`xapp-` prefix and >= 10 token-body bytes.
-fn matchSlack(text: []const u8, start: usize) ?usize {
+fn matchSlack(text: []const u8, start: usize, run: TokenRun) ?usize {
     for (slack_prefixes) |pfx| {
         if (std.mem.startsWith(u8, text[start..], pfx)) {
-            const body = start + pfx.len;
-            const n = runLen(text, body, isTokenBody);
-            if (n >= 10) return body + n;
+            if (run.end - (start + pfx.len) >= 10) return run.end;
         }
     }
     return null;
@@ -606,26 +641,33 @@ fn matchSlack(text: []const u8, start: usize) ?usize {
 
 /// A Google API key: `AIza` and >= 30 token-body bytes (the real shape is 39
 /// chars total).
-fn matchGoogleApiKey(text: []const u8, start: usize) ?usize {
+fn matchGoogleApiKey(text: []const u8, start: usize, run: TokenRun) ?usize {
     const pfx = "AIza";
     if (!std.mem.startsWith(u8, text[start..], pfx)) return null;
-    const body = start + pfx.len;
-    const n = runLen(text, body, isTokenBody);
-    return if (n >= 30) body + n else null;
+    return if (run.end - (start + pfx.len) >= 30) run.end else null;
 }
 
 /// A JSON Web Token: `eyJ`-prefixed header `.` payload `.` signature, each a
-/// non-empty base64url run.
-fn matchJwt(text: []const u8, start: usize) ?usize {
+/// non-empty base64url run. The verdict depends only on where the header run
+/// ends, so it is computed once per run (`Scan.jwt_header_end`).
+fn matchJwt(text: []const u8, start: usize, run: TokenRun, scan: *Scan) ?usize {
     if (!std.mem.startsWith(u8, text[start..], "eyJ")) return null;
-    var pos = start + runLen(text, start, isTokenBody); // header segment (includes eyJ)
-    inline for (0..2) |_| {
-        if (pos >= text.len or text[pos] != '.') return null;
-        pos += 1;
-        const seg = runLen(text, pos, isTokenBody);
-        if (seg == 0) return null;
-        pos += seg;
+    if (scan.jwt_header_end) |header_end| {
+        if (header_end == run.end) return scan.jwt_end;
     }
+    var pos: ?usize = run.end; // header segment (includes eyJ)
+    inline for (0..2) |_| {
+        if (pos) |p| {
+            if (p >= text.len or text[p] != '.') {
+                pos = null;
+            } else {
+                const seg = runLen(text, p + 1, isTokenBody);
+                pos = if (seg == 0) null else p + 1 + seg;
+            }
+        }
+    }
+    scan.jwt_header_end = run.end;
+    scan.jwt_end = pos;
     return pos;
 }
 
@@ -696,16 +738,26 @@ pub fn pemFooterEnd(text: []const u8) ?usize {
 
 /// Try every built-in secret-value matcher at `text[start..]`; return the end
 /// index of the longest match, or null when none match.
-fn matchSecretValue(text: []const u8, start: usize, scan: *PemScan, open_pem: *bool) ?usize {
+fn matchSecretValue(text: []const u8, start: usize, scan: *Scan, open_pem: *bool) ?usize {
     var best: ?usize = null;
-    if (atWordStart(text, start)) {
-        inline for (.{ matchGithub, matchAws, matchAnthropic, matchOpenai, matchSlack, matchGoogleApiKey, matchJwt }) |m| {
-            if (m(text, start)) |end| {
+    if (atWordStart(text, start) and isTokenBody(text[start])) {
+        const run = scan.runAt(text, start);
+        const candidates = [_]?usize{
+            matchGithub(text, start, run),
+            matchAws(text, start),
+            matchAnthropic(text, start, run),
+            matchOpenai(text, start, run),
+            matchSlack(text, start, run),
+            matchGoogleApiKey(text, start, run),
+            matchJwt(text, start, run, scan),
+        };
+        for (candidates) |candidate| {
+            if (candidate) |end| {
                 if (best == null or end > best.?) best = end;
             }
         }
     }
-    if (matchPem(text, start, scan)) |pem| {
+    if (matchPem(text, start, &scan.pem)) |pem| {
         if (best == null or pem.end > best.?) {
             best = pem.end;
             open_pem.* = pem.open;
@@ -728,7 +780,7 @@ pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []co
     var out: std.ArrayList(u8) = .empty;
     var builtin_matched = false;
     var open_pem = false;
-    var scan: PemScan = .{};
+    var scan: Scan = .{};
     // The value span of the labeled assignment being scanned, if any. The key
     // and separator before it are still emitted byte by byte, so a built-in
     // shape inside them is redacted as usual.
