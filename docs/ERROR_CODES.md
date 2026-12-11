@@ -47,7 +47,7 @@ INTERNAL
 | `ZNTL_ZIG_NOT_FOUND` | Zig version | Zig executable could not be found. |
 | `ZNTL_ZIG_UNSUPPORTED_VERSION` | Zig version | Discovered Zig version is not the pinned supported Zig version for this zentinel release. |
 | `ZNTL_ZIR_UNSUPPORTED` | ZIR backend | Experimental ZIR backend cannot map an operator site to a ZIR instruction; emitted as an out-of-report diagnostic, never a mutant. |
-| `ZNTL_DIFF_SCOPE_FAILED` | Diff scope | Changed files could not be derived from git (e.g. not a git repository); pass `--scope-files` to supply an explicit list. |
+| `ZNTL_DIFF_SCOPE_FAILED` | Diff scope | Changed files could not be derived from git (e.g. not a git repository, an unknown ref); the message names the git command and its reason. Pass `--scope-files` to supply an explicit list. |
 | `ZNTL_DIFF_SCOPE_EMPTY` | Diff scope | Diff scope matched no eligible source files; the run proceeds with 0 mutants. Advisory note, not a failure. |
 | `ZNTL_SOURCE_READ_FAILED` | Source | A source path could not be read, escapes the project root, or is larger than the 64 MiB per-file source limit; or a directory that may hold eligible sources could not be read during discovery. |
 | `ZNTL_PROJECT_NO_SOURCES` | Project model | _(reserved — not yet emitted)_ Include/exclude rules produce no source files. |

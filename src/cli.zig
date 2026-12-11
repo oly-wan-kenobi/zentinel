@@ -1100,24 +1100,88 @@ fn splitScopeCsv(gpa: std.mem.Allocator, csv: []const u8) ![]const []const u8 {
     return list.toOwnedSlice(gpa);
 }
 
+/// Bound on one git listing of the diff scope. The listings are already
+/// limited to `.zig` files outside `.zig-cache` and `zig-out` by pathspec, so
+/// this is far above any real project; a listing that exceeds it fails the
+/// command rather than silently narrowing the scope.
+const git_output_limit_bytes = 64 << 20;
+const git_timeout_ms = 10000;
+
+/// The pathspecs of every diff-scope git query: only a `.zig` file can be an
+/// eligible source, and discovery never enters `.zig-cache` or `zig-out`, so
+/// git need not list anything else (an untracked `.zig-cache` alone can hold
+/// tens of thousands of files).
+const git_scope_pathspecs = [_][]const u8{ "--", ":(glob)**/*.zig", ":(exclude,glob)**/.zig-cache/**", ":(exclude,glob)**/zig-out/**" };
+
+/// Why a git query of the diff scope gave no usable listing: the command and
+/// what went wrong, for the diagnostic.
+const GitFailure = struct {
+    command: []const u8 = "git",
+    cause: []const u8 = "",
+};
+
+/// Append `text` to `out` with control characters (and, in text that is not
+/// valid UTF-8, every non-ASCII byte) written as `\xNN`, so text from git or a
+/// user-supplied ref cannot drive the terminal.
+fn appendEscaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    const utf8 = std.unicode.utf8ValidateSlice(text);
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f or (!utf8 and c >= 0x80)) {
+            try out.print(gpa, "\\x{x:0>2}", .{c});
+        } else try out.append(gpa, c);
+    }
+}
+
 /// Run one git query in the project root and return its stdout. Every git
 /// invocation of the diff scope goes through here, so the handling of the
 /// process result lives in exactly one place: any failure to get a complete
-/// listing is an error, never a shorter listing.
-fn gitOutput(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, argv: []const []const u8) ![]const u8 {
+/// listing is an error, never a shorter listing, and `failure` says what it was.
+fn gitOutput(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, argv: []const []const u8, failure: *GitFailure) ![]const u8 {
+    var command: std.ArrayList(u8) = .empty;
+    for (argv, 0..) |arg, i| {
+        if (i != 0) try command.append(gpa, ' ');
+        try appendEscaped(gpa, &command, arg);
+    }
+    failure.command = command.items;
     const result = exec.run(gpa, io, .{
         .argv = argv,
         .cwd = .{ .dir = root_dir },
-        .stdout_limit = run_output_limit,
+        .stdout_limit = .limited(git_output_limit_bytes),
         .stderr_limit = run_output_limit,
-        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(10000), .clock = .awake } },
-    }) catch return error.GitUnavailable;
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(git_timeout_ms), .clock = .awake } },
+    }) catch |err| {
+        failure.cause = try gpa.print("git could not be started ({s})", .{@errorName(err)});
+        return error.GitUnavailable;
+    };
     // A list cut short by the timeout or by the output limit would silently
     // narrow the mutation scope, so neither is accepted as an answer.
-    if (result.timed_out or result.stdout_omitted != 0) return error.GitFailed;
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.GitFailed,
-        else => return error.GitFailed,
+    if (result.timed_out) {
+        failure.cause = try gpa.print("it did not finish within {d} s", .{git_timeout_ms / 1000});
+        return error.GitFailed;
+    }
+    if (result.stdout_omitted != 0) {
+        failure.cause = try gpa.print("its listing exceeded {d} MiB", .{git_output_limit_bytes >> 20});
+        return error.GitFailed;
+    }
+    const code: u32 = switch (result.term) {
+        .exited => |code| code,
+        else => {
+            failure.cause = "it was terminated by a signal";
+            return error.GitFailed;
+        },
+    };
+    if (code != 0) {
+        var cause: std.ArrayList(u8) = .empty;
+        try cause.print(gpa, "it exited with code {d}", .{code});
+        // git's own reason is the first line it printed ("fatal: not a git
+        // repository", "fatal: bad revision 'main'").
+        var lines = std.mem.tokenizeAny(u8, result.stderr, "\r\n");
+        if (lines.next()) |line| {
+            try cause.appendSlice(gpa, ": ");
+            try appendEscaped(gpa, &cause, line[0..@min(line.len, 300)]);
+        }
+        failure.cause = cause.items;
+        return error.GitFailed;
     }
     return result.stdout;
 }
@@ -1133,13 +1197,12 @@ fn gitOutput(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, argv: []c
 /// discovered file and silently drops it from the scope. Untracked files that
 /// are not ignored are part of the working tree's changes too, but `git diff`
 /// never lists them, so they are added from `git ls-files --others`.
-fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, base: []const u8) ![]const []const u8 {
+fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, base: []const u8, failure: *GitFailure) ![]const []const u8 {
     // `--end-of-options` immediately before `base` stops git from interpreting
-    // a ref that begins with `-` as an option. A trailing `--` would NOT help:
-    // it only separates pathspecs that follow it, not the revision argument
-    // before it.
-    const tracked = try gitOutput(gpa, io, root_dir, &.{ "git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--relative", "--end-of-options", base });
-    const untracked = try gitOutput(gpa, io, root_dir, &.{ "git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z" });
+    // a ref that begins with `-` as an option. The `--` that follows it only
+    // separates the pathspecs (`git_scope_pathspecs`) from the revision.
+    const tracked = try gitOutput(gpa, io, root_dir, &(.{ "git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--relative", "--end-of-options", base } ++ git_scope_pathspecs), failure);
+    const untracked = try gitOutput(gpa, io, root_dir, &(.{ "git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z" } ++ git_scope_pathspecs), failure);
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(gpa, try zentinel.project_model.splitNulPaths(gpa, tracked));
     try list.appendSlice(gpa, try zentinel.project_model.splitNulPaths(gpa, untracked));
@@ -1160,7 +1223,6 @@ fn intersectScope(gpa: std.mem.Allocator, changed: []const []const u8, sources: 
     return list.toOwnedSlice(gpa);
 }
 
-/// Whether `path` is one of `paths`.
 /// Whether `at` is one of `paths` or a directory holding one of them.
 fn holdsPath(paths: []const []const u8, at: []const u8) bool {
     for (paths) |p| {
@@ -1198,8 +1260,10 @@ fn resolveScopeFiles(
         }
     } else if (opts.changed_only or opts.diff_base != null) {
         const base = opts.diff_base orelse "HEAD";
-        const changed = gitChangedFiles(gpa, io, root_dir, base) catch |err| {
-            try stderr.print("error[ZNTL_DIFF_SCOPE_FAILED]: could not derive changed files from git ({s}); is this a git repository? use --scope-files to pass an explicit list\n", .{@errorName(err)});
+        var failure: GitFailure = .{};
+        const changed = gitChangedFiles(gpa, io, root_dir, base, &failure) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try stderr.print("error[ZNTL_DIFF_SCOPE_FAILED]: could not derive changed files from git: `{s}` failed: {s}; use --scope-files to pass an explicit list\n", .{ failure.command, failure.cause });
             try stderr.flush();
             return 2;
         };

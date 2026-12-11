@@ -361,6 +361,13 @@ change between minor versions; breaking changes are called out here.
   runs in a fresh unmutated workspace copied from the run's snapshot; a
   preflight whose workspace cannot be created is recorded skipped and the
   selection falls back to the configured commands.
+- **`--changed-only` and `--diff` no longer fail on a large untracked
+  `.zig-cache`.** Without a `.gitignore`, `git ls-files --others` listed every
+  untracked file, and past 1 MiB of listing the scope failed with a bare
+  `GitFailed` and the question "is this a git repository?". git is now asked
+  only about `.zig` files outside `.zig-cache` and `zig-out`, a listing may
+  reach 64 MiB, and `ZNTL_DIFF_SCOPE_FAILED` names the git command and its
+  reason (exit code and git's first line, a timeout, or the size limit).
 - **`diagnostics.cache` counts every mutant run fresh as a miss.** `misses`
   counted only the stored-verdict keys that were not served, so a timeout or
   a crash, which is run but never stored, was counted nowhere. A report whose

@@ -735,6 +735,65 @@ test "diff scope keeps files git would quote and includes untracked files" {
     }
 }
 
+// With no .gitignore, `git ls-files --others` listed every untracked file of
+// the project, `.zig-cache` included. Past 1 MiB of listing the diff scope
+// failed with a bare `GitFailed`, blaming the repository.
+test "regression: a large untracked .zig-cache does not fail the diff scope" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = spawn(a, tmp.dir, &.{ "git", "--version" }) catch return error.SkipZigTest;
+
+    try writeProject(tmp.dir, "proj", a, true_config);
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "src/other.zig", .data = calc_src });
+    try git(a, proj, &.{ "init", "-q", "." });
+    try git(a, proj, &.{ "add", "-A" });
+    try git(a, proj, &.{ "commit", "-q", "-m", "init" });
+    try proj.writeFile(io, .{ .sub_path = "src/calc.zig", .data = calc_src ++ "// changed\n" });
+    // Over 1 MiB of untracked paths, none of them a source.
+    try proj.createDirPath(io, ".zig-cache/o");
+    const long: [200]u8 = @splat('x');
+    for (0..5500) |i| {
+        try proj.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, ".zig-cache/o/{s}{d}", .{ &long, i }), .data = "" });
+    }
+
+    const out = try zentinel(a, proj, &.{ "run", "--changed-only", "--report", "json" });
+    try expectOk(out);
+    const files = try mutantFiles(a, out.stdout);
+    try expectEqual(@as(usize, 1), files.len);
+    try expectEqualStrings("src/calc.zig", files[0]);
+}
+
+test "a failed git query names the command and git's own reason" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = spawn(a, tmp.dir, &.{ "git", "--version" }) catch return error.SkipZigTest;
+
+    try writeProject(tmp.dir, "proj", a, true_config);
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try git(a, proj, &.{ "init", "-q", "." });
+    try git(a, proj, &.{ "add", "-A" });
+    try git(a, proj, &.{ "commit", "-q", "-m", "init" });
+
+    const out = try zentinel(a, proj, &.{ "run", "--diff", "no-such-ref" });
+    try expectCoded(out, 2, "ZNTL_DIFF_SCOPE_FAILED");
+    try expectContains(out.stderr, "`git -c core.quotePath=false diff");
+    try expectContains(out.stderr, "exited with code 128: fatal:");
+    try expectContains(out.stderr, "no-such-ref");
+}
+
 test "--scope-files entries are matched in canonical form and a miss is announced" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
