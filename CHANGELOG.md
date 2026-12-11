@@ -87,6 +87,70 @@ change between minor versions; breaking changes are called out here.
   `.zig-cache`/`zig-out` was therefore hashed, so each run changed the key the
   next run looked up. Paths are now compared and hashed with `/` on every
   platform.
+- **On Windows, a drive-relative path no longer passes the in-root check.**
+  `report.output_dir = "C:out"`, `cache.directory`, `project.root`,
+  `--output`, `--config`, `--input-report` and `doctest --file` accepted
+  `C:x`, which Windows resolves against drive C's own current directory, not
+  the project. Any `<letter>:` prefix and any leading `\` or `/` is now outside
+  the project root, on every platform.
+- **On POSIX, a backslash in `include`, `exclude` or a configured directory is
+  kept.** It was rewritten to `/`, while discovery keeps it in file names, so
+  `exclude = ["src/gen\\x.zig"]` did not exclude the file `src/gen\x.zig` and
+  the same pattern in `include` selected nothing. A backslash is now a
+  separator only on Windows, as `docs/CONFIG_SPEC.md` says.
+- **Config errors found after loading name the file, line and key too.**
+  `could not open project.root nope: FileNotFound`, `workspace sibling not
+  found beside the project root` and `run`'s `configured test command cannot
+  be parsed` named neither the config file nor the line, and `check`'s
+  escaping-pattern and invalid-command errors had no line. They now use the
+  one config diagnostic shape, e.g. `ci/zentinel.toml:5: invalid test command
+  syntax (metacharacter): zig build test | tee log [test.commands]`; `run`
+  rejects such a command before reading any source.
+- **A config or `project.root` reached through an in-root symlink is read.**
+  A `zentinel.toml` linking to `ci/zentinel.toml`, a `--config` through a
+  symlinked directory and a `project.root` naming an in-root link were all
+  refused, the first with `--config must stay within the project root` although
+  `--config` was not given. Only a link that resolves outside the selected root
+  (or cannot be resolved) is refused now; for the default `zentinel.toml` the
+  error is `ZNTL_CONFIG_IO_FAILED` naming that file. `init` still never writes
+  through a symlink, and now says so.
+- **`zentinel.toml` must be UTF-8.** A Latin-1 byte in a string was copied
+  into the value (a project name or a test command argument) and one in a
+  comment was skipped; any invalid UTF-8 sequence is now a
+  `ZNTL_CONFIG_PARSE_ERROR` at its line.
+- **A comment may no longer hold control characters.** NUL, ESC (a terminal
+  escape sequence), DEL and the like were accepted in `#` comments; only tab is
+  now allowed, as in TOML.
+- **A lone carriage return is a parse error.** A CR not followed by LF was
+  treated as spacing, so `# note\r[project]` hid the table inside the comment
+  for zentinel while a reader that ends lines at CR saw it. CRLF line endings
+  load as before.
+- `docs/CONFIG_SPEC.md` no longer tells users to write NUL or ESC in a string
+  as an escape: the subset has no escape for them.
+- `docs/CONFIG_SPEC.md` says what `project.name` is for: the project name in
+  the advisory AI commands' context, nothing else. Reports, ids and the result
+  cache do not read it, which the spec did not say.
+- `docs/ERROR_CODES.md` marks `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` reserved:
+  every command zentinel recognizes is implemented, so nothing returns it. The
+  error-code parity test now also fails when a reserved code appears in `src/`,
+  which is how this one passed as emitted.
+- **An option never takes another option as its value.** `run --config
+  --quiet` read a config file named `--quiet` (`check` already reported a
+  missing value), and `init --name -h` printed help instead of reporting the
+  missing name. A value-taking option of `init`, `check`, `run` or
+  `list-mutants` followed by an argument that begins with `-` now fails with
+  `ZNTL_CLI_INVALID_OPTION` (`--config: missing option value`).
+- **`zentinel --config ci.toml` with no command is a usage error.** It printed
+  help and exited `0`, silently ignoring the option; it now exits `2` with
+  `ZNTL_CLI_INVALID_OPTION` (`--config: given without a command`).
+- `list-mutants` names an unknown option (`unknown list-mutants option:
+  --frob`) and the option a value is missing for, as `run` does. `doctest
+  frob` and `doctest -x` say `unknown doctest subcommand or option` instead of
+  "doctest subcommand not implemented yet".
+- **A large `zentinel.toml` no longer takes minutes to load.** Every key and
+  table header was compared with every earlier one to find duplicates, so a
+  file of 30,000 keys took over half a minute before being rejected. The
+  checks are now hash lookups.
 - **On Windows, test commands can start programs by name again.** The minimal
   command environment carried `PATH` but not `PATHEXT`, and Windows resolves a
   bare name (`zig` to `zig.exe`) through `PATHEXT` as the spawning process
@@ -100,6 +164,23 @@ change between minor versions; breaking changes are called out here.
   a Debug build panicked and a release build reported
   `ZNTL_ZIG_NOT_FOUND` with Zig installed. The same happened to any command
   whose `--root` could not be opened.
+- **Zig discovery can no longer hang a command.** `check`, `version`, `run`
+  and `doctest` probed `zig version` with a timeout that applied to each read
+  and then waited for the exit without bound, so a `zig` (or toolchain shim)
+  that printed a version and kept running held the command forever and was
+  left running. The probe now runs under a 5-second wall-clock deadline, like
+  every test command, and on expiry its whole process group is killed.
+- **Zig version diagnostics say what happened.** A `zig version` that timed
+  out, exited non-zero or was killed was reported as "Zig executable not
+  found"; it is now `` `zig version` timed out after 5000 ms`` or
+  `` `zig version` exited 3: <first stderr line>`` (still
+  `ZNTL_ZIG_NOT_FOUND`). Output quoted in a diagnostic is its first line, with
+  control bytes escaped, so a shim's banner or color codes can no longer
+  break the one-line message or reach the terminal raw.
+- **`zentinel version` prints the Zig on `PATH`.** Its second line was always
+  the pinned `zig 0.17.1`, whatever was installed. It now prints what
+  `zig version` reports, with the required version beside it when they differ
+  (`zig 0.17.0 (zentinel requires 0.17.1)`), or `zig unavailable (...)`.
 - **`zentinel doctest` no longer ignores a broken `zentinel.toml`.** Without
   `--config`, an invalid or unreadable config was silently replaced by the
   defaults, so the documentation ran under a timeout and a Zig pin the project

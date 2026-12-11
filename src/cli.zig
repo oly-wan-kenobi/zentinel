@@ -98,10 +98,13 @@ pub fn run(
     switch (zentinel.route(args)) {
         .passthrough => return runPassthrough(gpa, io, dir, args, stdout, stderr),
         .version => {
-            // stdout stays the policy-only version text; discovered Zig status
-            // is environment information on stderr and never makes `version` fatal.
-            try stdout.writeAll(zentinel.version_text);
-            if (try zentinel.zig_version.statusLine(gpa, discoverZig(gpa, io, dir, parent_env))) |line| {
+            // stdout names the zentinel version and the Zig `zig version`
+            // reports, with the required one beside it when they differ; why a
+            // Zig is unusable is environment information on stderr and never
+            // makes `version` fatal.
+            const zig = discoverZig(gpa, io, dir, parent_env);
+            try stdout.print("zentinel {s}\n{s}\n", .{ zentinel.version, try zentinel.zig_version.versionLine(gpa, zig) });
+            if (try zentinel.zig_version.statusLine(gpa, zig)) |line| {
                 try stderr.print("{s}\n", .{line});
             }
             return 0;
@@ -168,7 +171,7 @@ fn runCheck(
     // Once the config itself checks out, validate what only the filesystem can
     // answer, so `check` never passes a config `run` then refuses.
     if (result.exit_code == 0) {
-        if (try checkProjectFilesystem(gpa, io, dir, globals.root, config_source, stderr)) |code| return code;
+        if (try checkProjectFilesystem(gpa, io, dir, globals.root, resolved, config_source, stderr)) |code| return code;
     }
     if (result.stdout.len > 0) try stdout.writeAll(result.stdout);
     if (result.code.len > 0) {
@@ -179,7 +182,7 @@ fn runCheck(
     return result.exit_code;
 }
 
-/// Phase 0 commands (help/version-policy/init/unknown/not-implemented) plus the
+/// Phase 0 commands (help/version-policy/init/unknown) plus the
 /// invalid-option diagnostics owned by the frozen `dispatch`.
 fn runPassthrough(
     gpa: std.mem.Allocator,
@@ -226,8 +229,9 @@ fn writeInitConfig(
     outcome: zentinel.Outcome,
     stderr: *std.Io.Writer,
 ) !?u8 {
+    // Reads follow an in-root symlink; this write never follows any symlink.
     if (zentinel.config.pathEscapesRoot(io, dir, config_path)) {
-        try stderr.writeAll("error: zentinel.toml must stay within the project root\n");
+        try stderr.writeAll("error: zentinel.toml is a symlink; init does not write through a symlink\n");
         return 2;
     }
     const name = inferProjectName(gpa, io, dir, outcome.init_name);
@@ -301,8 +305,15 @@ fn configPathOrReject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, globa
     };
     var root_dir = (try openSelectedRoot(io, dir, globals.root, stderr)) orelse return null;
     defer root_dir.close(io);
-    if (zentinel.config.pathEscapesRoot(io, root_dir, globals.config_path)) {
-        try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root\n");
+    // A config reached through a symlink inside the root is read (a
+    // `zentinel.toml` that links to `ci/zentinel.toml`); one that leads out of
+    // the root is refused, under the name that reached it.
+    if (zentinel.config.readPathEscapesRoot(io, root_dir, globals.config_path)) {
+        if (globals.config_explicit) {
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --config must stay within the project root: a symlink in {s} leads outside it\n", .{globals.config_path});
+        } else {
+            try printConfigUnreadable(stderr, resolved, "it is a symlink that leads outside the project root");
+        }
         return null;
     }
     return resolved;
@@ -352,7 +363,38 @@ fn readConfigFile(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []c
         else => .{ .unreadable = @errorName(err) },
     };
     if (bytes.len > config_size_limit) return .{ .unreadable = "file is larger than the 1 MiB config limit" };
+    config_read = .{ .config_path = path, .source = bytes };
     return .{ .bytes = bytes };
+}
+
+/// The config file this process read. Every command reads at most one, always
+/// through `readConfigFile`. `project.root` is opened after loading by code that
+/// is handed only the value (`openEffectiveProjectRoot`); this lets its
+/// diagnostics name the file and line like every other config diagnostic
+/// (docs/CONFIG_SPEC.md) without threading the origin through every command.
+var config_read: ?zentinel.check_command.Origin = null;
+
+/// Print `error[<code>]: <config path>:<line>: <message> [<section>.<key>]` for
+/// a value of the config this process read. Without one the value is a default
+/// and only the message and key are printed.
+fn printConfigValueError(
+    stderr: *std.Io.Writer,
+    code: zentinel.config.Code,
+    section: []const u8,
+    key: []const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    // An error path: a short-lived arena keeps the callers allocator-free.
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const message = try std.fmt.allocPrint(arena, fmt, args);
+    const origin = config_read orelse {
+        try stderr.print("error[{s}]: {s} [{s}.{s}]\n", .{ code.token(), message, section, key });
+        return;
+    };
+    try stderr.print("error[{s}]: {s}\n", .{ code.token(), try zentinel.config.formatValueDiagnostic(arena, origin.config_path, origin.source, section, key, message) });
 }
 
 fn printConfigUnreadable(stderr: *std.Io.Writer, path: []const u8, why: []const u8) !void {
@@ -417,8 +459,10 @@ fn childCwd(dir: std.Io.Dir) std.process.Child.Cwd {
     return if (dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = dir };
 }
 
-/// Run `zig version` and classify the result. Any failure to obtain a version
-/// (executable missing, non-zero exit, empty output) is reported as not found.
+/// Run `zig version` and classify the result. A `zig` that cannot be found is
+/// `not_found`; one that starts but does not answer with a version (it times
+/// out, exits non-zero, is killed, prints nothing or too much) is `failed` with
+/// what happened, so the diagnostic says that instead of "not found".
 ///
 /// Discovery runs Zig the way test commands run it: with cwd = `cwd_dir` (the
 /// effective project root, where the baseline runs) and the minimal command
@@ -426,30 +470,45 @@ fn childCwd(dir: std.Io.Dir) std.process.Child.Cwd {
 /// per-directory toolchain shim (asdf, mise, a `.zig-version` wrapper) or a
 /// `--root` that differs from the process cwd could validate and record one
 /// compiler while the tests run another, and the full developer environment would
-/// leak into the probe. Output is bounded: a version string is a few bytes.
+/// leak into the probe.
+///
+/// It runs through `exec.run`, like every test command: the timeout is a
+/// wall-clock deadline on the whole command, including a `zig` that has closed
+/// its output and keeps running, and on expiry the probe's whole process group
+/// is killed. (`std.process.run` applies its timeout per read and then waits
+/// without bound.) Output is bounded: a version string is a few bytes.
 fn discoverZig(gpa: std.mem.Allocator, io: std.Io, cwd_dir: std.Io.Dir, parent_env: *const std.process.Environ.Map) zentinel.zig_version.Discovery {
-    var env = zentinel.runner.minimalEnviron(gpa, parent_env) catch return .not_found;
+    var env = zentinel.runner.minimalEnviron(gpa, parent_env) catch return .{ .failed = .{ .start_failed = "OutOfMemory" } };
     defer env.deinit();
-    const result = std.process.run(gpa, io, .{
+    const result = exec.run(gpa, io, .{
         .argv = &.{ "zig", "version" },
         .cwd = childCwd(cwd_dir),
         .environ_map = &env,
-        .stdout_limit = zig_version_output_limit,
-        .stderr_limit = zig_version_output_limit,
-        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(5000), .clock = .awake } },
-    }) catch return .not_found;
+        .stdout_limit = .limited(zig_version_output_limit),
+        .stderr_limit = .limited(zig_version_output_limit),
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(zig_discovery_timeout_ms), .clock = .awake } },
+    }) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .{ .failed = .{ .start_failed = @errorName(err) } },
+    };
+    if (result.timed_out) return .{ .failed = .{ .timed_out = zig_discovery_timeout_ms } };
     switch (result.term) {
-        .exited => |code| if (code != 0) return .not_found,
-        else => return .not_found,
+        .exited => |code| if (code != 0) return .{ .failed = .{ .exited = .{ .code = code, .stderr = result.stderr } } },
+        .signal => |sig| return .{ .failed = .{ .signaled = @backingInt(sig) } },
+        else => return .{ .failed = .abnormal },
     }
+    if (result.stdout_omitted > 0) return .{ .failed = .{ .output_too_large = zig_version_output_limit } };
     const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return .not_found;
+    if (trimmed.len == 0) return .{ .failed = .no_output };
     return .{ .version = trimmed };
 }
 
-/// Bound for `zig version` output: a version string is a few dozen bytes, so
-/// anything larger is not a Zig version and is reported as not found.
-const zig_version_output_limit = std.Io.Limit.limited(4096);
+/// Bound for `zig version` output in bytes: a version string is a few dozen
+/// bytes, so anything larger is not a Zig version.
+const zig_version_output_limit: usize = 4096;
+
+/// Wall-clock bound on one `zig version` probe (docs/ZIG_VERSION_POLICY.md).
+const zig_discovery_timeout_ms: u64 = 5000;
 
 /// `discoverZig` in the effective project root (`selected_root` joined with the
 /// config's `project_root`) for commands that need the version before, or without,
@@ -466,7 +525,7 @@ fn discoverZigInProject(
 ) zentinel.zig_version.Discovery {
     var selected = dir.openDir(io, selected_root, .{}) catch return discoverZig(gpa, io, dir, parent_env);
     defer selected.close(io);
-    if (std.mem.eql(u8, project_root, ".") or zentinel.config.pathEscapesRoot(io, selected, project_root)) {
+    if (std.mem.eql(u8, project_root, ".") or zentinel.config.readPathEscapesRoot(io, selected, project_root)) {
         return discoverZig(gpa, io, selected, parent_env);
     }
     var nested = selected.openDir(io, project_root, .{}) catch return discoverZig(gpa, io, selected, parent_env);
@@ -942,13 +1001,14 @@ fn openEffectiveProjectRoot(
     var selected = (try openSelectedRoot(io, dir, selected_root, stderr)) orelse return null;
     errdefer selected.close(io);
     if (std.mem.eql(u8, project_root, ".")) return .{ .selected = selected };
-    if (zentinel.config.pathEscapesRoot(io, selected, project_root)) {
-        try stderr.writeAll("error[ZNTL_CONFIG_INVALID_VALUE]: project.root must stay within the selected root\n");
+    // Like the config file, `project.root` may be an in-root symlink.
+    if (zentinel.config.readPathEscapesRoot(io, selected, project_root)) {
+        try printConfigValueError(stderr, .invalid_value, "project", "root", "project.root must stay within the selected root: {s}", .{project_root});
         selected.close(io);
         return null;
     }
     const nested = selected.openDir(io, project_root, .{ .iterate = true }) catch |err| {
-        try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: could not open project.root {s}: {s}\n", .{ project_root, @errorName(err) });
+        try printConfigValueError(stderr, .invalid_value, "project", "root", "could not open project.root {s}: {s}", .{ project_root, @errorName(err) });
         selected.close(io);
         return null;
     };
@@ -986,10 +1046,12 @@ fn checkProjectFilesystem(
     io: std.Io,
     dir: std.Io.Dir,
     selected_root: []const u8,
+    resolved_config: []const u8,
     config_source: ?[]const u8,
     stderr: *std.Io.Writer,
 ) !?u8 {
     const bytes = config_source orelse return null;
+    const origin: zentinel.check_command.Origin = .{ .config_path = resolved_config, .source = bytes };
     var diag: zentinel.config.Diagnostic = .{};
     const cfg = zentinel.config.load(gpa, bytes, &diag) catch return null;
     var roots = (try openEffectiveProjectRoot(io, dir, selected_root, cfg.project_root, stderr)) orelse return 2;
@@ -998,7 +1060,7 @@ fn checkProjectFilesystem(
     if (cfg.workspace_siblings.len == 0) return null;
     var fs_probe: SiblingFsProbe = .{ .io = io, .root_dir = roots.dir() };
     const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &fs_probe, .existsFn = SiblingFsProbe.exists };
-    if (try zentinel.check_command.missingSibling(gpa, cfg, probe)) |failure| {
+    if (try zentinel.check_command.missingSibling(gpa, cfg, probe, origin)) |failure| {
         try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
         return failure.exit_code;
     }
@@ -1243,12 +1305,15 @@ fn runRun(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    var unknown_option: ?[]const u8 = null;
-    var options = zentinel.run_command.parseArgsNoting(inv.args, &unknown_option) catch |err| {
+    var problem: zentinel.run_command.ParseProblem = .{};
+    var options = zentinel.run_command.parseArgsReporting(inv.args, &problem) catch |err| {
         const detail = switch (err) {
-            error.MissingValue => "missing option value",
+            error.MissingValue => {
+                try printUsageError(stderr, .{ .detail = problem.missing_value_for orelse "", .reason = zentinel.missing_value_reason });
+                return 2;
+            },
             error.UnknownOption => {
-                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown run option: {s}\n", .{unknown_option orelse ""});
+                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown run option: {s}\n", .{problem.unknown_option orelse ""});
                 return 2;
             },
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
@@ -1277,6 +1342,13 @@ fn runRun(
     const loaded = (try loadProjectConfig(gpa, io, dir, globals, stderr)) orelse return 2;
     const cfg = loaded.cfg;
     const cfg_bytes = loaded.bytes;
+    const origin: zentinel.check_command.Origin = .{ .config_path = loaded.path, .source = cfg_bytes };
+    // A test command the grammar rejects is refused before anything runs, with
+    // the config line, as `check` reports it.
+    if (try zentinel.check_command.invalidCommand(gpa, cfg, origin)) |failure| {
+        try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
+        return failure.exit_code;
+    }
 
     // A known operator the config does not enable can match no candidate; that
     // is a mistake in the invocation, not a clean run with 0 mutants.
@@ -1330,11 +1402,11 @@ fn runRun(
 
     // A sibling that is not there makes every workspace link dangle and every
     // mutant fail to build, which the gate reads as nothing decided; refuse first.
-    for (cfg.workspace_siblings) |entry| {
-        root_dir.access(io, entry, .{}) catch {
-            try stderr.print("error[ZNTL_CONFIG_INVALID_VALUE]: workspace sibling not found beside the project root: {s}\n", .{entry});
-            return 2;
-        };
+    var sibling_probe: SiblingFsProbe = .{ .io = io, .root_dir = root_dir };
+    const probe: zentinel.check_command.SiblingProbe = .{ .ctx = &sibling_probe, .existsFn = SiblingFsProbe.exists };
+    if (try zentinel.check_command.missingSibling(gpa, cfg, probe, origin)) |failure| {
+        try stderr.print("error[{s}]: {s}\n", .{ failure.code, failure.message });
+        return failure.exit_code;
     }
 
     // Build the minimal command environment once; every test command this run
@@ -1461,7 +1533,8 @@ fn runRun(
             return 4;
         },
         error.InvalidCommand => {
-            try stderr.writeAll("error[ZNTL_CONFIG_INVALID_COMMAND]: configured test command cannot be parsed\n");
+            // Unreachable in practice: every command was parsed up front.
+            try printConfigValueError(stderr, .invalid_command, "test", "commands", "configured test command cannot be parsed", .{});
             return 2;
         },
         error.SourceFileMissing => {
@@ -1723,14 +1796,14 @@ fn refuseUnusableOutputDir(
 }
 
 fn outputDirProblem(stderr: *std.Io.Writer, path: []const u8, problem: DestinationProblem) !u8 {
-    const prefix = "error[ZNTL_CONFIG_INVALID_VALUE]: report.output_dir";
+    // Located like every other config value error: `<config>:<line>: ... [report.output_dir]`.
     switch (problem) {
-        .escapes => try stderr.print("{s} must stay within the project root (a path component is a symlink): {s}\n", .{ prefix, path }),
+        .escapes => try printConfigValueError(stderr, .invalid_value, "report", "output_dir", "report.output_dir must stay within the project root (a path component is a symlink): {s}", .{path}),
         .not_directory => |at| if (std.mem.eql(u8, at, path))
-            try stderr.print("{s}: {s} is not a directory\n", .{ prefix, at })
+            try printConfigValueError(stderr, .invalid_value, "report", "output_dir", "report.output_dir: {s} is not a directory", .{at})
         else
-            try stderr.print("{s}: {s} is not a directory, so {s} cannot be created\n", .{ prefix, at, path }),
-        .is_directory, .trailing_separator => try stderr.print("{s}: {s} is a directory; the run writes a report file there\n", .{ prefix, path }),
+            try printConfigValueError(stderr, .invalid_value, "report", "output_dir", "report.output_dir: {s} is not a directory, so {s} cannot be created", .{ at, path }),
+        .is_directory, .trailing_separator => try printConfigValueError(stderr, .invalid_value, "report", "output_dir", "report.output_dir: {s} is a directory; the run writes a report file there", .{path}),
     }
     return 2;
 }
@@ -1800,10 +1873,17 @@ fn runListMutants(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    const options = zentinel.list_mutants_command.parseArgs(inv.args) catch |err| {
+    var problem: zentinel.list_mutants_command.ParseProblem = .{};
+    const options = zentinel.list_mutants_command.parseArgsReporting(inv.args, &problem) catch |err| {
         const detail = switch (err) {
-            error.MissingValue => "missing option value",
-            error.UnknownOption => "unknown list-mutants option",
+            error.MissingValue => {
+                try printUsageError(stderr, .{ .detail = problem.missing_value_for orelse "", .reason = zentinel.missing_value_reason });
+                return 2;
+            },
+            error.UnknownOption => {
+                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown list-mutants option: {s}\n", .{problem.unknown_option orelse ""});
+                return 2;
+            },
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
             error.PreviewOperator => "--operator names a preview operator that is not emitted yet; see docs/MUTATOR_SPEC.md for the stable operators",
             error.DuplicateOption => "a value-taking option was given more than once; specify each of --config/--root/--operator/--format/--backend at most once",
@@ -1901,8 +1981,9 @@ fn runListMutants(
                 // The ZIR path's src_node decoding is version-coupled (zir_backend.backend_version); a
                 // different toolchain would silently mis-resolve, so it declines.
                 switch (zig_disc) {
-                    .version => |detected| try stderr.print("error[{s}]: the zir backend requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, detected }),
+                    .version => |detected| try stderr.print("error[{s}]: the zir backend requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, try zentinel.zig_version.displayLine(gpa, detected) }),
                     .not_found => try stderr.print("error[{s}]: the zir backend requires Zig {s} on PATH to confirm the toolchain its source mapping is coupled to; none was found (the stable ast backend needs no zig)\n", .{ zentinel.zig_version.Code.not_found.token(), zentinel.zig_version.supported_version }),
+                    .failed => try stderr.print("error[{s}]: the zir backend requires Zig {s} on PATH to confirm the toolchain its source mapping is coupled to; {s} (the stable ast backend needs no zig)\n", .{ zentinel.zig_version.Code.not_found.token(), zentinel.zig_version.supported_version, try zentinel.zig_version.describe(gpa, zig_disc) }),
                 }
                 return 2;
             },
@@ -2468,7 +2549,7 @@ fn runDoctest(
             error.UnknownOption => "unknown doctest option",
             error.InvalidFormat => "--format must be 'text' or 'json'",
             error.DuplicateOption => "a value-taking option was given more than once; specify each of --file/--format/--case at most once",
-            error.UnsupportedSubcommand => "doctest subcommand not implemented yet",
+            error.UnsupportedSubcommand => "unknown doctest subcommand or option",
         };
         try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}\n", .{detail});
         return 2;

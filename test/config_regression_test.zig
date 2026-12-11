@@ -2,6 +2,7 @@
 //! strict TOML subset, and config validation and diagnostics. Each test pins
 //! one behaviour that was wrong before its fix.
 const std = @import("std");
+const builtin = @import("builtin");
 const zentinel = @import("zentinel");
 
 const config = zentinel.config;
@@ -251,4 +252,262 @@ test "an omitted project.name defaults to the project root directory name" {
     const named = try loadOk(a, "[project]\nname = \"chosen\"\n");
     try expect(named.project_name_set);
     try expectEqualStrings("chosen", config.effectiveProjectName(named, "widgets"));
+}
+
+// --- Round 2: paths, containment, encoding, diagnostics ------------------------------
+
+const backslash_is_separator = std.Io.Dir.path.sep == '\\';
+
+test "regression: a backslash in a configured path is a separator only where the platform says so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg = try loadOk(arena.allocator(),
+        \\[project]
+        \\root = "pkg\\sub"
+        \\include = ["src\\gen\\*.zig"]
+        \\exclude = ["src/gen\\x.zig"]
+        \\
+        \\[cache]
+        \\directory = "cache\\z"
+        \\
+        \\[report]
+        \\output_dir = "out\\reports"
+        \\
+    );
+    if (backslash_is_separator) {
+        try expectEqualStrings("pkg/sub", cfg.project_root);
+        try expectEqualStrings("src/gen/*.zig", cfg.include[0]);
+        try expectEqualStrings("src/gen/x.zig", cfg.exclude[0]);
+        try expectEqualStrings("cache/z", cfg.cache_directory);
+        try expectEqualStrings("out/reports", cfg.report_output_dir);
+    } else {
+        // On POSIX `\` is an ordinary file-name character (docs/CONFIG_SPEC.md).
+        try expectEqualStrings("pkg\\sub", cfg.project_root);
+        try expectEqualStrings("src\\gen\\*.zig", cfg.include[0]);
+        try expectEqualStrings("src/gen\\x.zig", cfg.exclude[0]);
+        try expectEqualStrings("cache\\z", cfg.cache_directory);
+        try expectEqualStrings("out\\reports", cfg.report_output_dir);
+    }
+}
+
+test "regression: on POSIX an exclude naming a file with a backslash excludes that file" {
+    if (backslash_is_separator) return error.SkipZigTest; // `\` cannot be in a Windows file name
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/gen\\x.zig", .data = "pub fn f() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/keep.zig", .data = "pub fn f() void {}\n" });
+
+    const excluded = try loadOk(a, "[project]\nexclude = [\"src/gen\\\\x.zig\"]\n");
+    const kept = try zentinel.project_model.discover(a, io, tmp.dir, excluded.include, excluded.exclude);
+    try expectEqual(@as(usize, 1), kept.len);
+    try expectEqualStrings("src/keep.zig", kept[0]);
+
+    const included = try loadOk(a, "[project]\ninclude = [\"src/gen\\\\x.zig\"]\n");
+    const only = try zentinel.project_model.discover(a, io, tmp.dir, included.include, included.exclude);
+    try expectEqual(@as(usize, 1), only.len);
+    try expectEqualStrings("src/gen\\x.zig", only[0]);
+}
+
+test "regression: a drive-relative or rooted path is outside the project root on every platform" {
+    // Windows resolves `C:out` against drive C's own current directory, ignoring
+    // the directory handle the path is opened through, and `\out` against the
+    // root of the current drive. Neither may pass an in-root check; the check is
+    // the same on every platform, so a config `check` accepts on Linux CI is
+    // contained on Windows too.
+    for ([_][]const u8{ "C:out", "c:", "z:report.json", "C:/x", "C:\\x", "\\out", "\\\\server\\share", "/out", "\\", "/" }) |path| {
+        if (!config.isOutsideRoot(path)) {
+            std.debug.print("in-root check accepted {s}\n", .{path});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "out", "out/C:x", "zig-out/zentinel", "1:x", "::x", "ab:c" }) |path| {
+        if (config.isOutsideRoot(path)) {
+            std.debug.print("in-root check refused {s}\n", .{path});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "regression: every configured and command-line path refuses a drive-relative path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "[report]\noutput_dir = \"C:out\"\n",
+        "[cache]\ndirectory = \"d:cache\"\n",
+        "[project]\nroot = \"C:pkg\"\n",
+        "[report]\noutput_dir = \"\\\\out\"\n",
+    }) |toml| {
+        const diag = try loadFails(a, toml);
+        try expectEqual(config.Code.invalid_value, diag.code);
+    }
+    // --config, --input-report and doctest --file.
+    try std.testing.expectError(error.ConfigOutsideRoot, zentinel.resolveConfigPathForRoot(a, .{ .config_path = "C:ci.toml", .config_explicit = true }));
+    try expectEqualStrings("--input-report", zentinel.readPathOutsideRootOption(&.{ "--input-report", "C:report.json" }).?);
+    try expectEqualStrings("--file", zentinel.readPathOutsideRootOption(&.{ "--file", "D:README.md" }).?);
+}
+
+const LineCase = struct { toml: []const u8, line: usize };
+
+fn expectParseErrorAt(a: std.mem.Allocator, cases: []const LineCase, needle: []const u8) !void {
+    for (cases) |case| {
+        const diag = try loadFails(a, case.toml);
+        try expectEqual(config.Code.parse_error, diag.code);
+        if (case.line != diag.line or std.mem.find(u8, diag.message, needle) == null) {
+            std.debug.print("line {d} \"{s}\" for:\n{s}\n", .{ diag.line, diag.message, case.toml });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "regression: zentinel.toml must be UTF-8, reported at the line of the first bad byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        // a Latin-1 e-acute inside a string
+        .{ .toml = "[project]\nname = \"caf\xe9\"\n", .line = 2 },
+        // junk in a comment
+        .{ .toml = "# \xff\xfe\n[project]\n", .line = 1 },
+        // an overlong encoding of '/'
+        .{ .toml = "[project]\n\n# ok\nname = \"x\" # \xc0\xaf\n", .line = 4 },
+        // a UTF-16 surrogate encoded as UTF-8
+        .{ .toml = "[project]\nname = \"\xed\xa0\x80\"\n", .line = 2 },
+        // a sequence cut short
+        .{ .toml = "[project]\nname = \"\xe2\x82\"\n", .line = 2 },
+        // a lone continuation byte after a BOM
+        .{ .toml = "\xef\xbb\xbf[project]\n\x80\n", .line = 2 },
+    }, "UTF-8");
+    // Well-formed multi-byte UTF-8 still loads, in strings and comments.
+    const cfg = try loadOk(a, "# caf\xc3\xa9 \xe2\x9c\x93\n[project]\nname = \"caf\xc3\xa9\"\n");
+    try expectEqualStrings("caf\xc3\xa9", cfg.project_name);
+}
+
+test "regression: a comment may not hold a control character other than tab" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        .{ .toml = "# a\x00b\n[project]\n", .line = 1 },
+        .{ .toml = "[project]\n# \x1b[31mred\x1b[0m\n", .line = 2 },
+        .{ .toml = "[project]\nname = \"x\" # \x7f\n", .line = 2 },
+        .{ .toml = "[project]\n#\x0c\n", .line = 2 },
+    }, "control character in comment");
+    // A tab in a comment is fine.
+    _ = try loadOk(a, "#\tindented\n[project]\nname = \"x\"\t# trailing\tcomment\n");
+}
+
+test "regression: a carriage return is accepted only as part of CRLF" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParseErrorAt(a, &.{
+        .{ .toml = "[project]\nname\r= \"x\"\n", .line = 2 },
+        .{ .toml = "[project]\rname = \"x\"\n", .line = 1 },
+        .{ .toml = "[project]\nname = \"x\"\r\r\n", .line = 2 },
+        .{ .toml = "[project]\nname = \"x\"\rroot = \".\"\n", .line = 2 },
+        // A lone CR in a comment would hide the header after it.
+        .{ .toml = "# comment\r[project]\n", .line = 1 },
+        .{ .toml = "[project]\ninclude = [\r\"src/**/*.zig\"]\n", .line = 2 },
+        .{ .toml = "[project]\r", .line = 1 },
+    }, "carriage return");
+    // CRLF line endings load as before, comments and arrays included.
+    const cfg = try loadOk(a, "# zentinel\r\n[project]\r\nname = \"crlf\" # c\r\n\r\ninclude = [\r\n  \"src/**/*.zig\", # first\r\n]\r\n");
+    try expectEqualStrings("crlf", cfg.project_name);
+    try expectEqual(@as(usize, 1), cfg.include.len);
+}
+
+test "regression: duplicate detection is not quadratic: 30,000 keys and 30,000 tables parse quickly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const toml = zentinel.config_toml;
+    const n = 30_000;
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "[project]\n");
+    for (0..n) |i| try src.print(a, "k{d} = \"v\"\n", .{i});
+    for (0..n) |i| try src.print(a, "[t{d}]\nk{d} = 1\n", .{ i, i });
+
+    const io = std.testing.io;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    var diag: toml.Diagnostic = .{};
+    const doc = try toml.parse(a, src.items, &diag);
+    const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+    try expectEqual(@as(usize, 2 * n), doc.entries.len);
+    try expectEqual(@as(usize, n + 1), doc.sections.len);
+    // The pairwise scan took over half a minute here in a Debug build.
+    try expect(elapsed_ns < 5 * std.time.ns_per_s);
+
+    // Duplicates are still found, at the line that repeats them, and the same
+    // key in two tables is not a duplicate.
+    var dup: toml.Diagnostic = .{};
+    try std.testing.expectError(error.ParseError, toml.parse(a, "[a]\nk = 1\n[b]\nk = 1\nj = 2\nk = 3\n", &dup));
+    try expectEqual(@as(usize, 6), dup.line);
+    try expectEqualStrings("duplicate key", dup.message);
+    try std.testing.expectError(error.ParseError, toml.parse(a, "[a]\n[b]\n[ a ]\n", &dup));
+    try expectEqual(@as(usize, 3), dup.line);
+    try expectEqualStrings("duplicate section", dup.message);
+}
+
+test "regression: a read path may pass an in-root symlink, never one that leaves the root" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privileges there
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/ci");
+    try tmp.dir.createDirPath(io, "proj/pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/ci/zentinel.toml", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "out.toml", .data = "" });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.symLink(io, "ci/zentinel.toml", "zentinel.toml", .{});
+    try proj.symLink(io, "ci", "cilink", .{ .is_directory = true });
+    try proj.symLink(io, "pkg", "pkglink", .{ .is_directory = true });
+    try proj.symLink(io, "../out.toml", "escape.toml", .{});
+    try proj.symLink(io, "..", "up", .{ .is_directory = true });
+    try proj.symLink(io, "nothere", "dangling", .{});
+    // A link whose name shares the root's prefix but lies beside it.
+    try tmp.dir.createDirPath(io, "projx");
+    try proj.symLink(io, "../projx", "beside", .{ .is_directory = true });
+
+    for ([_][]const u8{ "zentinel.toml", "cilink/zentinel.toml", "pkglink", "ci/zentinel.toml", "ci/missing.toml", "cilink/missing.toml" }) |inside| {
+        if (config.readPathEscapesRoot(io, proj, inside)) {
+            std.debug.print("refused in-root path {s}\n", .{inside});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "escape.toml", "up", "up/out.toml", "dangling", "beside", "../out.toml", "/etc/hosts" }) |outside| {
+        if (!config.readPathEscapesRoot(io, proj, outside)) {
+            std.debug.print("accepted escaping path {s}\n", .{outside});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Writes stay strict: any symlinked component is refused.
+    try expect(config.pathEscapesRoot(io, proj, "zentinel.toml"));
+    try expect(config.pathEscapesRoot(io, proj, "pkglink"));
+}
+
+test "regression: a value diagnostic made after loading carries the path, the key's line and the key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "# ci\n[project]\nname = \"x\"\nroot = \"nope\"\n";
+    try expectEqualStrings(
+        "ci/zentinel.toml:4: could not open project.root nope: FileNotFound [project.root]",
+        try config.formatValueDiagnostic(a, "ci/zentinel.toml", source, "project", "root", "could not open project.root nope: FileNotFound"),
+    );
+    // A default value has no line; the section header's line is used when only
+    // the table is there, and nothing when the source does not parse.
+    try expectEqual(@as(usize, 2), try config.keyLine(a, source, "project", "include"));
+    try expectEqual(@as(usize, 0), try config.keyLine(a, source, "test", "commands"));
+    try expectEqual(@as(usize, 0), try config.keyLine(a, "[project\n", "project", "root"));
+    try expectEqualStrings(
+        "zentinel.toml: m [test.commands]",
+        try config.formatValueDiagnostic(a, "zentinel.toml", source, "test", "commands", "m"),
+    );
 }

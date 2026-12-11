@@ -393,6 +393,43 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
 /// `parseArgs`, additionally storing in `unknown_option` the argument an
 /// `error.UnknownOption` is about, so the adapter can name it.
 pub fn parseArgsNoting(args: []const []const u8, unknown_option: *?[]const u8) ParseError!Options {
+    var problem: ParseProblem = .{};
+    return parseArgsReporting(args, &problem) catch |err| {
+        if (err == error.UnknownOption) unknown_option.* = problem.unknown_option;
+        return err;
+    };
+}
+
+/// The argument a parse error is about, so the adapter can name it.
+pub const ParseProblem = struct {
+    /// The argument an `error.UnknownOption` is about.
+    unknown_option: ?[]const u8 = null,
+    /// The option an `error.MissingValue` is about.
+    missing_value_for: ?[]const u8 = null,
+};
+
+/// An argument that looks like an option (`-x`, `--quiet`) is never taken as
+/// an option's value, so `--config --quiet` is a missing value rather than a
+/// config file named `--quiet`. A bare `-` is a value. Same rule as the
+/// top-level options (src/root.zig `isOption`).
+pub fn looksLikeOption(arg: []const u8) bool {
+    return arg.len > 1 and arg[0] == '-';
+}
+
+/// Advance `i` to the value of the option at `args[i]` and return it, or
+/// report the option's value as missing.
+fn optionValue(args: []const []const u8, i: *usize, problem: *ParseProblem) error{MissingValue}![]const u8 {
+    const opt = args[i.*];
+    i.* += 1;
+    if (i.* >= args.len or looksLikeOption(args[i.*])) {
+        problem.missing_value_for = opt;
+        return error.MissingValue;
+    }
+    return args[i.*];
+}
+
+/// `parseArgs`, recording in `problem` the argument an error is about.
+pub fn parseArgsReporting(args: []const []const u8, problem: *ParseProblem) ParseError!Options {
     var opts: Options = .{};
     var seen: SeenScalars = .{};
     var i: usize = 0;
@@ -409,46 +446,38 @@ pub fn parseArgsNoting(args: []const []const u8, unknown_option: *?[]const u8) P
         } else if (std.mem.eql(u8, arg, "--operator")) {
             if (seen.operator) return error.DuplicateOption;
             seen.operator = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
+            const value = try optionValue(args, &i, problem);
             // Reject an unknown operator up front; otherwise the filter matches no
             // candidate and the run reports 0 mutants with a clean exit 0, masking a
             // mistyped name in CI.
-            if (!config.isKnownOperator(args[i])) return error.UnknownOperator;
+            if (!config.isKnownOperator(value)) return error.UnknownOperator;
             // A preview operator has no collector, so filtering by it can only
             // ever report 0 mutants; that is a usage error too.
-            if (!config.isStableOperator(args[i])) return error.PreviewOperator;
-            opts.operator_filter = args[i];
+            if (!config.isStableOperator(value)) return error.PreviewOperator;
+            opts.operator_filter = value;
         } else if (std.mem.eql(u8, arg, "--config")) {
             if (seen.config) return error.DuplicateOption;
             seen.config = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.local_config = args[i];
+            opts.local_config = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--root")) {
             if (seen.root) return error.DuplicateOption;
             seen.root = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.local_root = args[i];
+            opts.local_root = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--mutant")) {
             if (seen.mutant) return error.DuplicateOption;
             seen.mutant = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.mutant_filter = args[i];
+            opts.mutant_filter = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--report")) {
             if (seen.report) return error.DuplicateOption;
             seen.report = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "text")) {
+            const value = try optionValue(args, &i, problem);
+            if (std.mem.eql(u8, value, "text")) {
                 opts.report_format = .text;
-            } else if (std.mem.eql(u8, args[i], "json")) {
+            } else if (std.mem.eql(u8, value, "json")) {
                 opts.report_format = .json;
-            } else if (std.mem.eql(u8, args[i], "jsonl")) {
+            } else if (std.mem.eql(u8, value, "jsonl")) {
                 opts.report_format = .jsonl;
-            } else if (std.mem.eql(u8, args[i], "junit")) {
+            } else if (std.mem.eql(u8, value, "junit")) {
                 opts.report_format = .junit;
             } else {
                 return error.InvalidReportFormat;
@@ -456,37 +485,32 @@ pub fn parseArgsNoting(args: []const []const u8, unknown_option: *?[]const u8) P
         } else if (std.mem.eql(u8, arg, "--output")) {
             if (seen.output) return error.DuplicateOption;
             seen.output = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.output = args[i];
+            opts.output = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--jobs")) {
             if (seen.jobs) return error.DuplicateOption;
             seen.jobs = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            const n = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidJobs;
+            // `-1` is a count, just not a positive one: report it as such
+            // rather than as a missing value.
+            if (i + 1 < args.len and args[i + 1].len > 1 and args[i + 1][0] == '-' and std.ascii.isDigit(args[i + 1][1])) return error.InvalidJobs;
+            const value = try optionValue(args, &i, problem);
+            const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidJobs;
             if (n < 1) return error.InvalidJobs; // worker count must be a positive integer
             opts.jobs = n;
         } else if (std.mem.eql(u8, arg, "--mode")) {
             if (seen.mode) return error.DuplicateOption;
             seen.mode = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.mode_override = safety_modes.parse(args[i]) orelse return error.InvalidMode;
+            const value = try optionValue(args, &i, problem);
+            opts.mode_override = safety_modes.parse(value) orelse return error.InvalidMode;
         } else if (std.mem.eql(u8, arg, "--changed-only")) {
             opts.changed_only = true;
         } else if (std.mem.eql(u8, arg, "--diff")) {
             if (seen.diff) return error.DuplicateOption;
             seen.diff = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.diff_base = args[i];
+            opts.diff_base = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--scope-files")) {
             if (seen.scope_files) return error.DuplicateOption;
             seen.scope_files = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.scope_files_csv = args[i];
+            opts.scope_files_csv = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--backend")) {
             // The experimental ZIR backend is reachable only from `list-mutants`
             // (docs/ZIR_BACKEND.md); `run` always uses the stable AST backend, so
@@ -499,7 +523,7 @@ pub fn parseArgsNoting(args: []const []const u8, unknown_option: *?[]const u8) P
             // so there is nothing to suppress and nothing to store. Rejecting it
             // would make `--no-color` inconsistent across subcommands.
         } else {
-            unknown_option.* = arg;
+            problem.unknown_option = arg;
             return error.UnknownOption;
         }
     }

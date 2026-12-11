@@ -44,10 +44,33 @@ pub const Options = struct {
 pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidFormat, InvalidBackend, DuplicateOption };
 pub const GenerateError = error{ BackendParseError, InvalidCandidate } || std.mem.Allocator.Error;
 
+/// The argument a parse error is about (shared with `run`).
+pub const ParseProblem = run_command.ParseProblem;
+
 /// Pure parser for the documented `list-mutants` options. Every value-taking
 /// option may appear at most once: a repeat is `DuplicateOption`, never a silent
 /// last-one-wins.
 pub fn parseArgs(args: []const []const u8) ParseError!Options {
+    var problem: ParseProblem = .{};
+    return parseArgsReporting(args, &problem);
+}
+
+/// Advance `i` to the value of the option at `args[i]` and return it, or report
+/// the option's value as missing. An option-looking argument is not a value
+/// (`run_command.looksLikeOption`).
+fn optionValue(args: []const []const u8, i: *usize, problem: *ParseProblem) error{MissingValue}![]const u8 {
+    const opt = args[i.*];
+    i.* += 1;
+    if (i.* >= args.len or run_command.looksLikeOption(args[i.*])) {
+        problem.missing_value_for = opt;
+        return error.MissingValue;
+    }
+    return args[i.*];
+}
+
+/// `parseArgs`, recording in `problem` the argument an error is about so the
+/// adapter can name it.
+pub fn parseArgsReporting(args: []const []const u8, problem: *ParseProblem) ParseError!Options {
     var opts: Options = .{};
     var seen_format = false;
     var i: usize = 0;
@@ -55,47 +78,41 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--operator")) {
             if (opts.operator_filter != null) return error.DuplicateOption;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
+            const value = try optionValue(args, &i, problem);
             // Reject an unknown operator up front so a mistyped name is a usage
             // error, not a silent 0-mutant preview with exit 0. A preview operator
             // has no collector and could only ever list 0 mutants.
-            if (!config.isKnownOperator(args[i])) return error.UnknownOperator;
-            if (!config.isStableOperator(args[i])) return error.PreviewOperator;
-            opts.operator_filter = args[i];
+            if (!config.isKnownOperator(value)) return error.UnknownOperator;
+            if (!config.isStableOperator(value)) return error.PreviewOperator;
+            opts.operator_filter = value;
         } else if (std.mem.eql(u8, arg, "--format")) {
             if (seen_format) return error.DuplicateOption;
             seen_format = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "text")) {
+            const value = try optionValue(args, &i, problem);
+            if (std.mem.eql(u8, value, "text")) {
                 opts.format = .text;
-            } else if (std.mem.eql(u8, args[i], "json")) {
+            } else if (std.mem.eql(u8, value, "json")) {
                 opts.format = .json;
             } else {
                 return error.InvalidFormat;
             }
         } else if (std.mem.eql(u8, arg, "--backend")) {
             if (opts.backend != null) return error.DuplicateOption;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.backend = std.meta.stringToEnum(Backend, args[i]) orelse return error.InvalidBackend;
+            const value = try optionValue(args, &i, problem);
+            opts.backend = std.meta.stringToEnum(Backend, value) orelse return error.InvalidBackend;
         } else if (std.mem.eql(u8, arg, "--config")) {
             if (opts.local_config != null) return error.DuplicateOption;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.local_config = args[i];
+            opts.local_config = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--root")) {
             if (opts.local_root != null) return error.DuplicateOption;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.local_root = args[i];
+            opts.local_root = try optionValue(args, &i, problem);
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             // Accepted for CLI uniformity (root.zig, doctest, and run accept it
             // too); a pure no-op here because list-mutants renderers never emit
             // ANSI color. Rejecting it would make `--no-color` inconsistent
             // across subcommands.
         } else {
+            problem.unknown_option = arg;
             return error.UnknownOption;
         }
     }

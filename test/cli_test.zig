@@ -86,11 +86,13 @@ test "route supersedes the removed not_implemented_commands list" {
     // run/check/list-mutants/doctest are real routed commands now, so route()
     // returns a concrete route for each and the frozen dispatch fallback no
     // longer mislabels any command as 'not implemented'. Before the cleanup,
-    // dispatch("run") returned ZNTL_CLI_COMMAND_NOT_IMPLEMENTED.
+    // dispatch("run") returned ZNTL_CLI_COMMAND_NOT_IMPLEMENTED; that code is
+    // now reserved and the shell has no variant for it, so a command that did
+    // reach the fallback would be unknown to it.
     inline for (.{ "run", "check", "list-mutants", "doctest" }) |cmd| {
         try std.testing.expect(std.meta.activeTag(zentinel.route(&[_][]const u8{cmd})) != .passthrough);
         const out = dispatch(&[_][]const u8{cmd}, false);
-        try std.testing.expect(out.error_code != .cli_command_not_implemented);
+        try std.testing.expect(out.error_code == .cli_unknown_command);
     }
 }
 

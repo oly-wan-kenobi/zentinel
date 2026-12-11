@@ -1221,3 +1221,331 @@ test "regression: a source file nested past the backend's limit is refused, not 
     try expectOk(ok);
     try expectContains(ok.stdout, "1 mutants");
 }
+
+// --- Zig discovery: bounded, and precise about what went wrong -------------------
+//
+// A stub `zig` first on PATH stands in for the compiler. Discovery runs it with
+// the minimal command environment, so the stub cannot be steered through
+// variables; everything it needs is baked into the script.
+
+fn tmpAbs(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]const u8 {
+    return std.Io.Dir.path.join(a, &.{ try rootDir(a), ".zig-cache/tmp", tmp.sub_path[0..], suffix });
+}
+
+/// Install `script` as `<tmp>/bin/zig` and return an environment whose PATH
+/// resolves it first.
+fn stubZig(a: std.mem.Allocator, tmp: std.testing.TmpDir, script: []const u8) !std.process.Environ.Map {
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/zig", .data = script, .flags = .{ .permissions = .executable_file } });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", try a.print("{s}:/usr/bin:/bin", .{try tmpAbs(a, tmp, "bin")}));
+    return env;
+}
+
+/// `spawn` with an explicit environment and a per-read timeout, so a zentinel
+/// that hangs fails the test instead of hanging it.
+fn spawnEnv(a: std.mem.Allocator, cwd: std.Io.Dir, argv: []const []const u8, env: *const std.process.Environ.Map) !Outcome {
+    const result = try std.process.run(a, std.testing.io, .{
+        .argv = argv,
+        .cwd = .{ .dir = cwd },
+        .environ_map = env,
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(60), .clock = .awake } },
+    });
+    switch (result.term) {
+        .exited => |code| return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr },
+        else => return error.ChildCrashed,
+    }
+}
+
+/// True while `pid` names a live (not zombie) process. Linux only.
+fn processAlive(a: std.mem.Allocator, pid: []const u8) bool {
+    const stat = std.Io.Dir.cwd().readFileAlloc(std.testing.io, a.print("/proc/{s}/stat", .{pid}) catch return false, a, .limited(4096)) catch return false;
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+    return stat.len > close + 2 and stat[close + 2] != 'Z';
+}
+
+test "regression: a zig that prints a version and then hangs is killed at the discovery deadline" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // POSIX stub, /proc liveness check
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    // The stub answers, closes the pipes zentinel reads and hangs, with a
+    // background child of its own. Only a wall-clock deadline ends that, and
+    // only a process-group kill reaches the background child.
+    const pid_file = try tmpAbs(a, tmp, "zig.pids");
+    const script = try a.print(
+        \\#!/bin/sh
+        \\echo 0.17.1
+        \\exec >/dev/null 2>&1
+        \\sleep 600 &
+        \\echo $! > '{s}'
+        \\echo $$ >> '{s}'
+        \\exec sleep 600
+        \\
+    , .{ pid_file, pid_file });
+    var env = try stubZig(a, tmp, script);
+
+    const start = std.Io.Timestamp.now(std.testing.io, .awake);
+    const out = try spawnEnv(a, tmp.dir, &.{ try exePath(a), "check" }, &env);
+    const elapsed_ms = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).toMilliseconds();
+    try expectCoded(out, 2, "ZNTL_ZIG_NOT_FOUND");
+    try expectContains(out.stderr, "`zig version` timed out after 5000 ms");
+    try expectAbsent(out.stderr, "Zig executable not found");
+    try expect(elapsed_ms < 30_000);
+
+    // Both the stub and its background child are gone.
+    const pids = try tmp.dir.readFileAlloc(std.testing.io, "zig.pids", a, .limited(256));
+    var it = std.mem.tokenizeAny(u8, pids, " \n");
+    var seen: usize = 0;
+    while (it.next()) |pid| : (seen += 1) {
+        if (processAlive(a, pid)) {
+            std.debug.print("zig discovery left process {s} running\n", .{pid});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try expectEqual(@as(usize, 2), seen);
+}
+
+test "regression: a zig that fails or prints junk is reported as such, on one escaped line" {
+    if (!is_posix) return error.SkipZigTest; // POSIX stub script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const Case = struct { script: []const u8, code: []const u8, needle: []const u8 };
+    for ([_]Case{
+        // A non-zero exit is not a missing executable.
+        .{
+            .script = "#!/bin/sh\necho 'error: no toolchain selected' >&2\nexit 3\n",
+            .code = "ZNTL_ZIG_NOT_FOUND",
+            .needle = "`zig version` exited 3: error: no toolchain selected; zentinel requires Zig ",
+        },
+        // A warning line before the version, with terminal escapes: only the
+        // first line is shown, its control bytes escaped.
+        .{
+            .script = "#!/bin/sh\nprintf '\\033[31mwarning: shim\\033[0m\\n0.17.1\\n'\n",
+            .code = "ZNTL_ZIG_UNSUPPORTED_VERSION",
+            .needle = "could not parse Zig version '\\x1b[31mwarning: shim\\x1b[0m' (first of 2 output lines); zentinel requires Zig ",
+        },
+    }) |case| {
+        var env = try stubZig(a, tmp, case.script);
+        for ([_][]const u8{ "check", "version" }) |command| {
+            const out = try spawnEnv(a, tmp.dir, &.{ try exePath(a), command }, &env);
+            try expectContains(out.stderr, case.code);
+            try expectContains(out.stderr, case.needle);
+            try expectAbsent(out.stderr, "Zig executable not found");
+            try expectAbsent(out.stderr, "\x1b");
+            // One diagnostic line.
+            try expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "\n"));
+        }
+    }
+}
+
+test "regression: version prints the Zig on PATH, and the required one when they differ" {
+    if (!is_posix) return error.SkipZigTest; // POSIX stub script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Case = struct { script: []const u8, line: []const u8, stderr_code: ?[]const u8 };
+    for ([_]Case{
+        .{ .script = "#!/bin/sh\necho 0.17.1\n", .line = "zig 0.17.1\n", .stderr_code = null },
+        .{ .script = "#!/bin/sh\necho 0.17.0\n", .line = "zig 0.17.0 (zentinel requires 0.17.1)\n", .stderr_code = "ZNTL_ZIG_UNSUPPORTED_VERSION" },
+        .{ .script = "#!/bin/sh\nexit 1\n", .line = "zig unavailable (zentinel requires 0.17.1)\n", .stderr_code = "ZNTL_ZIG_NOT_FOUND" },
+    }) |case| {
+        var env = try stubZig(a, tmp, case.script);
+        const out = try spawnEnv(a, tmp.dir, &.{ try exePath(a), "version" }, &env);
+        try expectOk(out);
+        try expect(std.mem.startsWith(u8, out.stdout, "zentinel "));
+        try expect(std.mem.endsWith(u8, out.stdout, case.line));
+        try expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "\n"));
+        if (case.stderr_code) |code| try expectContains(out.stderr, code) else try expectEqualStrings("", out.stderr);
+    }
+}
+
+// --- Option parsing: name the option, a value position is not a help request ------
+
+test "regression: option errors name the option, and an option is never taken as a value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const Case = struct { argv: []const []const u8, needle: []const u8 };
+    for ([_]Case{
+        .{ .argv = &.{ "list-mutants", "--frob" }, .needle = "unknown list-mutants option: --frob" },
+        .{ .argv = &.{ "list-mutants", "--config", "--no-color" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "run", "--config", "--quiet" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "run", "--output", "-h" }, .needle = "--output: missing option value" },
+        .{ .argv = &.{ "run", "--jobs" }, .needle = "--jobs: missing option value" },
+        .{ .argv = &.{ "check", "--config", "-h" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "--config", "zentinel.toml" }, .needle = "--config: given without a command" },
+        .{ .argv = &.{ "--root", "." }, .needle = "--root: given without a command" },
+        .{ .argv = &.{ "doctest", "frob" }, .needle = "unknown doctest subcommand or option" },
+        .{ .argv = &.{ "doctest", "-x" }, .needle = "unknown doctest subcommand or option" },
+    }) |case| {
+        const out = try zentinel(a, tmp.dir, case.argv);
+        try expectCoded(out, 2, "ZNTL_CLI_INVALID_OPTION");
+        try expectContains(out.stderr, case.needle);
+        try expectEqualStrings("", out.stdout);
+    }
+
+    // `init --name -h` is a missing name, not a request for help, and writes nothing.
+    var empty = std.testing.tmpDir(.{});
+    defer empty.cleanup();
+    const init = try zentinel(a, empty.dir, &.{ "init", "--name", "-h" });
+    try expectCoded(init, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(init.stderr, "--name: missing option value");
+    try expectEqualStrings("", init.stdout);
+    try expect(!exists(empty.dir, "zentinel.toml"));
+}
+
+// --- Read paths through in-root symlinks -------------------------------------------
+
+test "regression: a config or project.root reached through an in-root symlink is read" {
+    if (!is_posix) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    try tmp.dir.createDirPath(io, "ci");
+    try tmp.dir.rename("zentinel.toml", tmp.dir, "ci/zentinel.toml", io);
+    try tmp.dir.symLink(io, "ci/zentinel.toml", "zentinel.toml", .{});
+    try tmp.dir.symLink(io, "ci", "cilink", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, "pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/calc.zig", .data = calc_src });
+    try tmp.dir.symLink(io, "pkg", "pkglink", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/pkg.toml", .data = "[project]\nroot = \"pkglink\"\n\n[test]\ncommands = [\"true\"]\n" });
+
+    // The default zentinel.toml is a link to ci/zentinel.toml.
+    try expectOk(try zentinel(a, tmp.dir, &.{"check"}));
+    try expectOk(try zentinel(a, tmp.dir, &.{ "list-mutants", "--format", "json" }));
+    // --config through a symlinked directory inside the root.
+    try expectOk(try zentinel(a, tmp.dir, &.{ "--config", "cilink/zentinel.toml", "check" }));
+    // project.root names an in-root link to pkg/.
+    try expectOk(try zentinel(a, tmp.dir, &.{ "--config", "ci/pkg.toml", "check" }));
+    const listed = try zentinel(a, tmp.dir, &.{ "--config", "ci/pkg.toml", "list-mutants", "--format", "json" });
+    try expectOk(listed);
+    try expectEqualStrings("src/calc.zig", (try mutantFiles(a, listed.stdout))[0]);
+
+    // Writing is stricter than reading: init never writes through the link.
+    const init = try zentinel(a, tmp.dir, &.{ "init", "--force" });
+    try expectEqual(@as(u8, 2), init.code);
+    try expectContains(init.stderr, "init does not write through a symlink");
+    try expectEqualStrings(true_config, try tmp.dir.readFileAlloc(io, "ci/zentinel.toml", a, read_limit));
+}
+
+test "regression: a symlink that leads out of the root is refused under the name that reached it" {
+    if (!is_posix) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, "proj", a, "[project]\nroot = \"up\"\n\n[test]\ncommands = [\"true\"]\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.toml", .data = true_config });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.symLink(io, "../outside.toml", "escape.toml", .{});
+    try proj.symLink(io, "..", "up", .{ .is_directory = true });
+
+    // --config was given: the option is named.
+    const explicit = try zentinel(a, proj, &.{ "--config", "escape.toml", "check" });
+    try expectCoded(explicit, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(explicit.stderr, "--config");
+    try expectContains(explicit.stderr, "escape.toml");
+
+    // The default zentinel.toml is the link: --config is not mentioned.
+    try proj.deleteFile(io, "zentinel.toml");
+    try proj.symLink(io, "../outside.toml", "zentinel.toml", .{});
+    const default = try zentinel(a, proj, &.{"check"});
+    try expectCoded(default, 2, "ZNTL_CONFIG_IO_FAILED");
+    try expectContains(default.stderr, "zentinel.toml");
+    try expectContains(default.stderr, "symlink");
+    try expectAbsent(default.stderr, "--config");
+
+    // project.root through a link to the parent directory.
+    try proj.deleteFile(io, "zentinel.toml");
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data = "[project]\nroot = \"up\"\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{ &.{"check"}, &.{"list-mutants"} }) |argv| {
+        const rooted = try zentinel(a, proj, argv);
+        try expectCoded(rooted, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(rooted.stderr, "project.root must stay within the selected root");
+    }
+}
+
+// --- Diagnostics from checks made after loading name the config line too ----------
+
+test "regression: project.root, sibling and test command errors name the config path, line and key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    try tmp.dir.createDirPath(io, "ci");
+
+    // A project.root that cannot be opened, for every command that opens it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\nroot = \"nope\"\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "list-mutants" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+        &.{ "--config", "ci/zentinel.toml", "doctest" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(out.stderr, "ci/zentinel.toml:3: could not open project.root nope: FileNotFound [project.root]");
+    }
+
+    // A missing workspace sibling, from check and from run.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\nworkspace_siblings = [\"../absent\"]\n\n[test]\ncommands = [\"true\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+        try expectContains(out.stderr, "ci/zentinel.toml:4: workspace sibling not found beside the project root: ../absent [project.workspace_siblings]");
+    }
+
+    // A test command the grammar rejects, from check and from run.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\n[test]\ncommands = [\"true\", \"zig build test | tee log\"]\n" });
+    for ([_][]const []const u8{
+        &.{ "--config", "ci/zentinel.toml", "check" },
+        &.{ "--config", "ci/zentinel.toml", "run" },
+    }) |args| {
+        const out = try zentinel(a, tmp.dir, args);
+        try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_COMMAND");
+        try expectContains(out.stderr, "ci/zentinel.toml:5: invalid test command syntax (metacharacter): zig build test | tee log [test.commands]");
+        try expectAbsent(out.stderr, "[1/");
+    }
+
+    // report.output_dir reached through a symlink, from check.
+    if (!is_posix) return;
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "elsewhere", "outlink", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/zentinel.toml", .data = "[project]\nname = \"x\"\n\n[report]\noutput_dir = \"outlink/r\"\n\n[test]\ncommands = [\"true\"]\n" });
+    const out = try zentinel(a, tmp.dir, &.{ "--config", "ci/zentinel.toml", "check" });
+    try expectCoded(out, 2, "ZNTL_CONFIG_INVALID_VALUE");
+    try expectContains(out.stderr, "ci/zentinel.toml:5: report.output_dir must stay within the project root (a path component is a symlink): outlink/r [report.output_dir]");
+}

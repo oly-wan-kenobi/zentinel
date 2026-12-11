@@ -59,6 +59,38 @@ pub fn formatDiagnostic(arena: std.mem.Allocator, config_path: []const u8, diag:
     return out.toOwnedSlice(arena);
 }
 
+/// Render a diagnostic about `[section] key` of the config `source` read from
+/// `config_path`, for a check made after loading (the filesystem checks, the
+/// test command grammar), in the same shape as a load error: the path, the line
+/// the file defines the key on (none when the value is a default), the message
+/// and the key.
+pub fn formatValueDiagnostic(
+    arena: std.mem.Allocator,
+    config_path: []const u8,
+    source: []const u8,
+    section: []const u8,
+    key: []const u8,
+    message: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return formatDiagnostic(arena, config_path, .{
+        .section = section,
+        .key = key,
+        .message = message,
+        .line = try keyLine(arena, source, section, key),
+    });
+}
+
+/// Line `source` defines `[section] key` on, or 0 when it does not (a default)
+/// or does not parse.
+pub fn keyLine(arena: std.mem.Allocator, source: []const u8, section: []const u8, key: []const u8) std.mem.Allocator.Error!usize {
+    var diag: toml.Diagnostic = .{};
+    const doc = toml.parse(arena, source, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseError => return 0,
+    };
+    return definitionLine(doc, section, key);
+}
+
 pub const Config = struct {
     /// `project.name`, or `default_project_name` when the config omits it.
     project_name: []const u8,
@@ -299,16 +331,22 @@ const Lookup = struct {
     }
 };
 
-fn windowsAbsolute(path: []const u8) bool {
-    if (path.len >= 2 and path[0] == '\\' and path[1] == '\\') return true;
-    if (path.len < 3) return false;
+/// Whether Windows would resolve `path` against anything but the directory it is
+/// opened relative to: a leading `\` or `/` (the root of the current drive, a
+/// UNC share, a `\\?\` device path), or any `<letter>:` prefix. That includes
+/// the drive-relative `C:out`, which Windows resolves against drive C's own
+/// current directory, ignoring the directory handle. Applied on every platform,
+/// so a config `check` accepts anywhere is contained on Windows too.
+fn windowsRooted(path: []const u8) bool {
+    if (path.len >= 1 and (path[0] == '\\' or path[0] == '/')) return true;
+    if (path.len < 2) return false;
     const drive = path[0];
     const is_drive = (drive >= 'a' and drive <= 'z') or (drive >= 'A' and drive <= 'Z');
-    return is_drive and path[1] == ':' and (path[2] == '/' or path[2] == '\\');
+    return is_drive and path[1] == ':';
 }
 
 fn outsideRoot(path: []const u8) bool {
-    if (std.Io.Dir.path.isAbsolute(path) or windowsAbsolute(path)) return true;
+    if (std.Io.Dir.path.isAbsolute(path) or windowsRooted(path)) return true;
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return true;
@@ -317,8 +355,12 @@ fn outsideRoot(path: []const u8) bool {
 }
 
 /// Public form of the project-root containment check. A path is outside the
-/// project root when it is absolute or contains a `..` segment. Used by
-/// `zentinel check` to validate include/exclude paths (docs/CONFIG_SPEC.md).
+/// project root when it is absolute, starts with `\` or `/`, starts with a
+/// `<letter>:` drive prefix (including drive-relative `C:x`), or contains a `..`
+/// segment. Every root-relative path zentinel accepts goes through it:
+/// `report.output_dir`, `cache.directory`, `project.root`, include/exclude
+/// (`zentinel check`), `--config`, `--output`, `--input-report`, doctest
+/// `--file`, and `pathEscapesRoot` (docs/CONFIG_SPEC.md, docs/CLI_SPEC.md).
 pub fn isOutsideRoot(path: []const u8) bool {
     return outsideRoot(path);
 }
@@ -388,8 +430,60 @@ pub fn pathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool 
     return isOutsideRoot(path) or outputPathHasSymlink(io, root_dir, path);
 }
 
-// Paths are normalized to forward slashes per docs/CONFIG_SPEC.md.
+/// Read-side containment for the config file and `project.root`. The path must
+/// be inside the root lexically (`isOutsideRoot`), and each symlinked component
+/// must resolve inside the root's real path: an in-root link such as
+/// `zentinel.toml -> ci/zentinel.toml` or `pkg -> packages/core` is followed,
+/// while one that leads outside the root, or that cannot be resolved (dangling,
+/// a loop), is refused. Writes keep the stricter `pathEscapesRoot`, which
+/// refuses every symlinked component (docs/SANDBOX_SECURITY.md).
+pub fn readPathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool {
+    if (isOutsideRoot(path)) return true;
+    if (!outputPathHasSymlink(io, root_dir, path)) return false;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // "." relative to the handle: the process-cwd handle has no path of its own.
+    const root_len = root_dir.realPathFile(io, ".", &root_buf) catch return true;
+    const root_real = root_buf[0..root_len];
+    var start: usize = 0;
+    while (start < path.len) {
+        // The same components `outputPathHasSymlink` checks.
+        const slash = std.mem.findAnyPos(u8, path, start, "/\\") orelse path.len;
+        if (slash > start) {
+            const prefix = path[0..slash];
+            const is_link = if (root_dir.statFile(io, prefix, .{ .follow_symlinks = false })) |st| st.kind == .sym_link else |_| false;
+            if (is_link) {
+                var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const target_len = root_dir.realPathFile(io, prefix, &target_buf) catch return true;
+                if (!isWithinRealPath(root_real, target_buf[0..target_len])) return true;
+            }
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
+/// Whether resolved path `target` is `root` or lies below it.
+fn isWithinRealPath(root: []const u8, target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, root)) return false;
+    if (target.len == root.len) return true;
+    if (root.len > 0 and isSeparator(root[root.len - 1])) return true;
+    return isSeparator(target[root.len]);
+}
+
+fn isSeparator(c: u8) bool {
+    return c == '/' or c == std.Io.Dir.path.sep;
+}
+
+/// Whether `\` separates path components on the platform zentinel runs on.
+const native_backslash_separator = std.Io.Dir.path.sep == '\\';
+
+// Paths are normalized to forward slashes per docs/CONFIG_SPEC.md. A backslash
+// is rewritten only where it is the platform's separator: on POSIX it is an
+// ordinary file-name character, and discovery keeps it in the paths it lists
+// (project_model.normalizeSlashes), so rewriting it here would make a pattern
+// or directory name a file the project does not have.
 fn normalizePath(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
+    if (!native_backslash_separator) return s;
     if (std.mem.findScalar(u8, s, '\\') == null) return s;
     const out = try arena.dupe(u8, s);
     for (out) |*c| {

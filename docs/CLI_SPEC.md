@@ -28,7 +28,7 @@ Phase 0 implements the CLI shell incrementally:
 - task 002 adds config-aware `init --test-command` and `init --backend <ast>`
 - task 005 adds `check`
 
-Every command listed in `--help` is implemented. The frozen Phase 0 `dispatch` shell owns only `--help`, `version`, and `init`; the project commands (`check`, `run`, `list-mutants`, `doctest`) and the advisory AI commands are handled by the routing layer, so none of them is a "not implemented" roadmap stub anymore. A command that is not recognized fails deterministically with exit code `2` and `ZNTL_CLI_UNKNOWN_COMMAND`. The `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` code stays defined in the error taxonomy for any future roadmap command added before its handler lands, but no shipped command returns it.
+Every command listed in `--help` is implemented. The frozen Phase 0 `dispatch` shell owns only `--help`, `version`, and `init`; the project commands (`check`, `run`, `list-mutants`, `doctest`) and the advisory AI commands are handled by the routing layer, so none of them is a "not implemented" roadmap stub anymore. A command that is not recognized fails deterministically with exit code `2` and `ZNTL_CLI_UNKNOWN_COMMAND`. The `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` code is reserved in the error taxonomy (docs/ERROR_CODES.md) for a future roadmap command added before its handler lands; no shipped command returns it.
 
 ## External Zig binary requirement
 
@@ -55,10 +55,12 @@ zentinel embeds the `std.zig.Ast` parser and the `std.zig.AstGen` lowering pass,
 
 Global options parse before command dispatch. Unknown options fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`; that includes an unknown short option such as `-x` (anything beginning with `-` is an option, never a command name). `-h` is the short form of `--help` at the top level and after a command.
 
+An option that takes a value never takes an argument that looks like an option (one that begins with `-` and is longer than a bare `-`) as that value. This holds for `--config` and `--root` wherever they are written and for every value-taking option of `init`, `check`, `run` and `list-mutants`: `zentinel run --config --quiet` and `zentinel init --name -h` fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--config: missing option value`) instead of reading a config file named `--quiet` or printing help, and a `-h`/`--help` in such a value position is not a help request. Write `./-name` for a path that begins with `-`. `run --jobs -1` is reported as not a positive integer. An unknown option after `run` or `list-mutants` is named in the error (`unknown list-mutants option: --frob`); an unknown `doctest` subcommand or bare argument is `unknown doctest subcommand or option`.
+
 | Option | Applies to | Notes |
 | --- | --- | --- |
 | `--no-color` | every command | zentinel output carries no ANSI color, so the flag changes nothing; it is accepted before the command and after it (`init`, `version`, `check`, `run`, `list-mutants`, `doctest`) so scripts can pass it uniformly. |
-| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path and a symlink leading outside are refused). |
+| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path, a leading `\`, a drive prefix such as `C:` — drive-relative `C:ci.toml` included — and a symlink leading outside are refused; `docs/CONFIG_SPEC.md`, Validation Rules). A symlink that resolves inside the selected root is followed, for `--config` and for the default `zentinel.toml` alike; when the default `zentinel.toml` is a symlink leading outside, the error is `ZNTL_CONFIG_IO_FAILED` naming that file, not `--config`. |
 | `--root <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | The selected root: the directory the config path and `project.root` are resolved against. Default: the current directory. Any spelling that names an existing directory is accepted (relative, absolute, with `..`, or a symlink). |
 
 Placement and repetition:
@@ -66,6 +68,7 @@ Placement and repetition:
 - `--config` and `--root` may be written before the command (`zentinel --config ci.toml run`) or, for `check`, `run` and `list-mutants`, after it (`zentinel run --config ci.toml`). Both spellings mean the same thing.
 - Each may be given at most once. A repeat on either side of the command, or the same option on both sides, fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` — never a silent last-one-wins.
 - A command that does not own them (`init`, `version`) rejects them with `ZNTL_CLI_INVALID_OPTION`.
+- Without a command (`zentinel --config ci.toml`) they fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--config: given without a command`) instead of printing help and exiting `0`; `zentinel --config ci.toml --help` still prints help.
 - A `--root` that is empty or cannot be opened fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--root: could not open <path>: <reason>`) for every command, before any config is read.
 
 `--verbose` and `--quiet` are **not** global options: they are command-local to `zentinel run` (parsed after the subcommand, e.g. `zentinel run --verbose`) and select the text-report verbosity; `--quiet` additionally suppresses the per-mutant progress lines on stderr. They must not change deterministic JSON fields or hide errors/required evidence. See the `run` section below.
@@ -135,7 +138,7 @@ Help output is snapshot-tested and lists the doctest subcommands and report form
 
 Every command with a documented option surface — `run`, `init`, `check`, `list-mutants`, `doctest`, `explain`, `suggest`, `review-tests`, and `version` — accepts `--help` (or `-h`) after the command name. It prints that command's usage block to stdout and exits `0`. Each block contains a one-line description, a usage line, and the command's options with one-line explanations; option lists mirror the owning parsers exactly, so a flag must exist in the parser before it is documented in help.
 
-A help request anywhere after the command name takes precedence over option parsing, so `zentinel run --report json --help` prints help instead of running and `zentinel run --help` never fails with `ZNTL_CLI_INVALID_OPTION`. Per-command help is deterministic plain text (no ANSI) and is routed before config loading, so it works without a `zentinel.toml`. An unknown command keeps its deterministic `ZNTL_CLI_UNKNOWN_COMMAND` failure even when `--help` follows it.
+A help request anywhere after the command name takes precedence over option parsing, so `zentinel run --report json --help` prints help instead of running and `zentinel run --help` never fails with `ZNTL_CLI_INVALID_OPTION`. The one exception is a help token where an option of `init`, `check`, `run` or `list-mutants` expects its value (`init --name -h`): that is the option's missing value (Global Options above). Per-command help is deterministic plain text (no ANSI) and is routed before config loading, so it works without a `zentinel.toml`. An unknown command keeps its deterministic `ZNTL_CLI_UNKNOWN_COMMAND` failure even when `--help` follows it.
 
 ## `version`
 
@@ -148,9 +151,9 @@ zentinel 0.1.0
 zig 0.17.1
 ```
 
-`zentinel version` reports discovered Zig status as environment information, while `zentinel check` treats unsupported or missing Zig as a fatal environment validation failure.
+The second line names the Zig that `zig version` reports on `PATH` (probed with the minimal command environment, see `docs/ZIG_VERSION_POLICY.md`), not the pinned version: `zig 0.17.1` when it is the pinned release, `zig 0.17.0 (zentinel requires 0.17.1)` when it is another one, and `zig unavailable (zentinel requires 0.17.1)` when no version could be read. `zentinel version` reports discovered Zig status as environment information, while `zentinel check` treats unsupported or missing Zig as a fatal environment validation failure.
 
-When Zig is missing, `zentinel version` exits `0`, prints zentinel version on stdout, and reports `ZNTL_ZIG_NOT_FOUND` on stderr because Zig is not required to print the tool version. When Zig is unsupported, `zentinel version` still exits `0`, prints zentinel version on stdout, and reports `ZNTL_ZIG_UNSUPPORTED_VERSION` with detected and required versions on stderr.
+When Zig is missing, `zentinel version` exits `0`, prints the zentinel version and the `zig unavailable` line on stdout, and reports `ZNTL_ZIG_NOT_FOUND` on stderr because Zig is not required to print the tool version. When Zig is unsupported, `zentinel version` still exits `0` and reports `ZNTL_ZIG_UNSUPPORTED_VERSION` with detected and required versions on stderr.
 
 When Zig is missing, `zentinel check` exits `2` with `ZNTL_ZIG_NOT_FOUND`. When Zig is unsupported, `zentinel check` exits `2` with `ZNTL_ZIG_UNSUPPORTED_VERSION`.
 
@@ -197,7 +200,7 @@ A candidate name is usable when it is non-empty and holds no `"` and no control 
 
 - the name and the command are written as TOML basic strings with `\` and `"` escaped, so a name such as `my\proj` or a command such as `zig test 'src/a\ b.zig'` reads back as exactly the given value;
 - the rendered file is validated with the config loader and the command grammar before it is written; a rendering that does not validate is an internal error (exit code `4`, `ZNTL_INTERNAL_INVARIANT`) and nothing is written;
-- `created zentinel.toml` is printed only after the file was written. A write that fails (`zentinel.toml` is a directory, the project root is not writable) exits `2` with `ZNTL_CONFIG_IO_FAILED`, and a `zentinel.toml` that is a symlink leaving the project root is refused, in both cases without the success line.
+- `created zentinel.toml` is printed only after the file was written. A write that fails (`zentinel.toml` is a directory, the project root is not writable) exits `2` with `ZNTL_CONFIG_IO_FAILED`, and a `zentinel.toml` that is a symlink is refused (`init` never writes through a symlink, even one that stays inside the project root, although the other commands read a config through one), in both cases without the success line.
 
 `init` must not enable AI or experimental backends by default.
 
@@ -216,7 +219,7 @@ It does not generate or run mutants. `check` passes only a config `run` and `lis
 
 `check` takes only the global options `--config <path>`, `--root <path>` and `--no-color`, before or after the command name. Any other option and any positional argument (`zentinel check --frobnicate`, `zentinel check bogus`) fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` instead of being ignored.
 
-A config that exists but cannot be read — it is a directory, it is unreadable, or it is larger than the 1 MiB config limit — fails with `ZNTL_CONFIG_IO_FAILED`, not `ZNTL_CONFIG_NOT_FOUND`. Every command that loads the config reports these the same way, and every config diagnostic names the config path, the line and the key (`docs/CONFIG_SPEC.md`, Validation Rules).
+A config that exists but cannot be read — it is a directory, it is unreadable, or it is larger than the 1 MiB config limit — fails with `ZNTL_CONFIG_IO_FAILED`, not `ZNTL_CONFIG_NOT_FOUND`. Every command that loads the config reports these the same way, and every config diagnostic names the config path, the line and the key (`docs/CONFIG_SPEC.md`, Validation Rules), including the ones `check` and `run` make after loading (a test command the grammar rejects, a missing workspace sibling, a `project.root` that cannot be opened).
 
 ## `list-mutants`
 

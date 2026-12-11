@@ -6,7 +6,10 @@
 // `\\ \" \n \t \r`; any other escape is a parse error, as is a raw control
 // byte other than tab), `true`/`false` booleans, base-10 integers without
 // leading zeros, arrays of strings (single- or multi-line), and `#` comments.
-// Anything outside this subset is a parse error.
+// Anything outside this subset is a parse error. As in TOML, the file is UTF-8
+// (an invalid byte sequence anywhere is a parse error), a comment holds no
+// control character other than tab, and a carriage return appears only as
+// part of a CRLF line ending.
 // No external TOML dependency (docs/DEPENDENCY_POLICY.md).
 const std = @import("std");
 
@@ -75,22 +78,54 @@ const Parser = struct {
     }
 
     // Skip spaces, tabs, newlines, and comments.
-    fn skipTrivia(self: *Parser) void {
+    fn skipTrivia(self: *Parser) ParseError!void {
         while (!self.atEnd()) {
             const c = self.peek();
-            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            if (c == ' ' or c == '\t' or c == '\n') {
                 self.advance();
+            } else if (c == '\r') {
+                try self.skipCarriageReturn();
             } else if (c == '#') {
-                while (!self.atEnd() and self.peek() != '\n') self.advance();
+                try self.skipComment();
             } else break;
         }
     }
 
-    // Skip only inline spaces and tabs (not newlines).
-    fn skipInline(self: *Parser) void {
+    // Skip only inline spaces and tabs (not newlines). The CR of a CRLF is
+    // skipped too, leaving the LF for the caller.
+    fn skipInline(self: *Parser) ParseError!void {
         while (!self.atEnd()) {
             const c = self.peek();
-            if (c == ' ' or c == '\t' or c == '\r') self.advance() else break;
+            if (c == ' ' or c == '\t') {
+                self.advance();
+            } else if (c == '\r') {
+                try self.skipCarriageReturn();
+            } else break;
+        }
+    }
+
+    const stray_carriage_return = "carriage return not followed by a newline; use LF or CRLF line endings";
+
+    /// TOML allows a CR only as the first half of a CRLF line ending. A lone
+    /// CR (classic Mac line ending) is invisible in most editors yet ends the
+    /// line for some readers, so `# note\r[project]` would hide a table from
+    /// zentinel and show it to them.
+    fn skipCarriageReturn(self: *Parser) ParseError!void {
+        if (self.i + 1 >= self.src.len or self.src[self.i + 1] != '\n') return self.fail(stray_carriage_return);
+        self.advance();
+    }
+
+    /// Skip a `#` comment up to (not including) its LF. TOML forbids control
+    /// characters other than tab in a comment; an ESC sequence there would
+    /// repaint the terminal of anyone who prints the file.
+    fn skipComment(self: *Parser) ParseError!void {
+        while (!self.atEnd() and self.peek() != '\n') {
+            const c = self.peek();
+            if (c == '\r') {
+                try self.skipCarriageReturn();
+            } else if (isRawControl(c)) {
+                return self.fail("control character in comment; a comment may hold tab but no other control character");
+            } else self.advance();
         }
     }
 
@@ -209,7 +244,7 @@ const Parser = struct {
         self.advance(); // consume '['
         var items: std.ArrayList([]const u8) = .empty;
         while (true) {
-            self.skipTrivia();
+            try self.skipTrivia();
             if (self.atEnd()) return self.fail("unterminated array");
             if (self.peek() == ']') {
                 self.advance();
@@ -218,7 +253,7 @@ const Parser = struct {
             if (self.peek() != '"') return self.fail("array elements must be strings");
             const s = try self.readString();
             try items.append(self.arena, s);
-            self.skipTrivia();
+            try self.skipTrivia();
             if (self.atEnd()) return self.fail("unterminated array");
             const c = self.peek();
             if (c == ',') {
@@ -245,13 +280,28 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
         source[3..]
     else
         source;
+    // TOML is UTF-8. Check the whole file up front so a stray Latin-1 byte is
+    // reported at its own line, wherever it is, instead of being copied into
+    // a string or skipped inside a comment.
+    if (firstInvalidUtf8(src)) |at| {
+        diag.* = .{
+            .line = 1 + std.mem.count(u8, src[0..at], "\n"),
+            .message = try std.fmt.allocPrint(arena, "invalid UTF-8 byte 0x{X:0>2}; the config file must be UTF-8 encoded", .{src[at]}),
+        };
+        return error.ParseError;
+    }
     var p = Parser{ .src = src, .arena = arena, .diag = diag };
     var entries: std.ArrayList(Entry) = .empty;
     var sections: std.ArrayList(Section) = .empty;
     var section: []const u8 = "";
+    // Duplicate checks are hash lookups: a pairwise scan made a 30,000-key
+    // file take over half a minute. A table is defined once, so its keys are
+    // contiguous and `keys` only has to hold the current table's.
+    var section_names: std.StringHashMapUnmanaged(void) = .empty;
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
 
     while (true) {
-        p.skipTrivia();
+        try p.skipTrivia();
         if (p.atEnd()) break;
 
         const c = p.peek();
@@ -259,51 +309,46 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
             const header_line = p.line;
             p.advance();
             // TOML allows whitespace around the table name (`[ project ]`).
-            p.skipInline();
+            try p.skipInline();
             const name = p.readBare();
             if (name.len == 0) return p.fail("empty section name");
-            p.skipInline();
+            try p.skipInline();
             if (p.atEnd() or p.peek() != ']') return p.fail("unterminated section header");
             p.advance();
             // A table header stands alone on its line: `[project] name = "x"` is
             // not TOML, and accepting it hides a missing newline.
-            p.skipInline();
+            try p.skipInline();
             if (!p.atEnd() and p.peek() != '\n' and p.peek() != '#') {
                 return p.fail("unexpected token after section header");
             }
             // TOML forbids defining a table twice; a second `[project]` far from
             // the first would silently merge two blocks the author thought were
             // separate.
-            for (sections.items) |seen| {
-                if (std.mem.eql(u8, seen.name, name)) return p.fail("duplicate section");
-            }
+            if ((try section_names.getOrPut(arena, name)).found_existing) return p.fail("duplicate section");
             try sections.append(arena, .{ .name = name, .line = header_line });
             section = name;
+            keys.clearRetainingCapacity();
             continue;
         }
 
         if (!Parser.isBareChar(c)) return p.fail("expected section header or key");
         const key_line = p.line;
         const key = p.readBare();
-        p.skipInline();
+        try p.skipInline();
         if (p.atEnd() or p.peek() != '=') return p.fail("expected '=' after key");
         // TOML forbids defining a key twice in the same table, and resolution is
         // first-wins, so a duplicate would silently drop the later value the author
         // wrote. Reject it with a parse error at the redefinition line.
-        for (entries.items) |e| {
-            if (std.mem.eql(u8, e.section, section) and std.mem.eql(u8, e.key, key)) {
-                return p.fail("duplicate key");
-            }
-        }
+        if ((try keys.getOrPut(arena, key)).found_existing) return p.fail("duplicate key");
         p.advance();
-        p.skipInline();
+        try p.skipInline();
         if (p.atEnd()) return p.fail("missing value");
         const value = try p.readValue();
         // Nothing but trailing inline whitespace, a comment, a newline, or EOF may
         // follow a value. A second token on the line (e.g. `timeout_ms = 30 000`)
         // is a malformed value, reported as such here rather than surfacing later
         // as a confusing "expected '=' after key" when the next bare run is read.
-        p.skipInline();
+        try p.skipInline();
         if (!p.atEnd() and p.peek() != '\n' and p.peek() != '#') {
             return p.fail("unexpected token after value");
         }
@@ -311,4 +356,29 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Pa
     }
 
     return .{ .entries = try entries.toOwnedSlice(arena), .sections = try sections.toOwnedSlice(arena) };
+}
+
+/// Offset of the first byte that does not start a well-formed UTF-8 sequence
+/// (overlong forms and UTF-16 surrogates included), or null when `src` is
+/// valid UTF-8.
+fn firstInvalidUtf8(src: []const u8) ?usize {
+    if (std.unicode.utf8ValidateSlice(src)) return null;
+    var i: usize = 0;
+    while (i < src.len) {
+        if (src[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(src[i]) catch return i;
+        if (i + n > src.len) return i;
+        const ok = switch (n) {
+            2 => if (std.unicode.utf8Decode2(src[i..][0..2].*)) |_| true else |_| false,
+            3 => if (std.unicode.utf8Decode3(src[i..][0..3].*)) |_| true else |_| false,
+            4 => if (std.unicode.utf8Decode4(src[i..][0..4].*)) |_| true else |_| false,
+            else => false,
+        };
+        if (!ok) return i;
+        i += n;
+    }
+    return null;
 }

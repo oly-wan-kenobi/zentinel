@@ -47,7 +47,10 @@ The subset is strict where TOML is strict, so a config zentinel accepts means th
 - every key belongs to a table; a key before the first header is rejected;
 - an unknown table is rejected even when it holds no key;
 - an integer has no leading zeros (`007` is an error);
-- a string holds no raw control bytes (NUL, a raw newline, ESC, ...); write an escape instead.
+- the file is UTF-8 (an optional leading byte-order mark is skipped); an invalid UTF-8 byte sequence anywhere, comments included, is an error at its line;
+- lines end in LF or CRLF; a carriage return that is not followed by a newline is an error;
+- a comment holds no control character other than tab (no NUL, ESC, DEL, ...);
+- a string holds no raw control character other than tab. A newline, tab or carriage return is written with the escape `\n`, `\t` or `\r`; the subset has no escape for any other control character (NUL, ESC, ...), so a string cannot contain one.
 
 Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG_INVALID_VALUE`; agents must not add a TOML dependency only to support syntax outside this subset.
 
@@ -58,7 +61,8 @@ Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG
 
 # Project source set and identity.
 [project]
-# Human-readable project name (default: the project root directory name).
+# Human-readable project name (default: the project root directory name);
+# the advisory AI commands use it, reports do not.
 name = "example"
 # Project root, relative to the directory zentinel runs in (or --root).
 root = "."
@@ -171,13 +175,13 @@ ZNTL_CONFIG_UNKNOWN_KEY
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). |
-| `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty. |
+| `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). It is the `project.name` of the context the advisory AI commands build (`docs/AI_CONTEXT_SCHEMA.md`) and is used nowhere else: mutation and doctest reports, mutant and case ids, the result cache and test commands do not read it. Like any edit to the file, changing it changes the report's `config_hash`, so earlier cached results are not reused. |
+| `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty, and must stay inside the selected root: a symlink that resolves inside it is followed, one that leads outside is refused with `ZNTL_CONFIG_INVALID_VALUE`. |
 | `include` | list(string) | `["src/**/*.zig"]` | Source files eligible for mutation. |
 | `exclude` | list(string) | `[".zig-cache/**", "zig-out/**", "test/**"]` | Paths excluded from mutation. |
 | `workspace_siblings` | list(string) | `[]` | Entries of the exact form `../<name>`: one directory or file beside the project root that the package's build reads through `..` (a `build.zig.zon` path dependency, a `b.path("../x")`). Each per-mutant workspace is a copy of the project root alone, so without this such a build fails in every workspace. zentinel links each entry beside the run's workspaces (a relative symlink, never a copy) so `../<name>` resolves from inside every copy; `zentinel check` and `zentinel run` refuse with `ZNTL_CONFIG_INVALID_VALUE` when an entry is not present beside the project root, and a link that cannot be made classifies the mutant `invalid`, never `killed`. Any other shape (`core`, `../../x`, `../x/y`, `..`, an absolute path) is rejected. |
 
-Paths are interpreted relative to project root and normalized to `/`.
+Paths are interpreted relative to project root and normalized to `/`. A backslash is rewritten to `/` only on Windows, where it is the path separator; on POSIX it is an ordinary file-name character and is kept, so a pattern or directory name matches the file name discovery reports.
 
 `project.root` is resolved against the selected root, not against the directory that holds the config file. In the default layout (`zentinel.toml` in the directory zentinel runs in, no `--root`) the two are the same directory. They differ only when `--config` names a file in a subdirectory: `zentinel --config ci/zentinel.toml run` with `root = "."` mutates the current directory, not `ci/`. This is what lets one repository keep several configs (a dogfood config under `test/fixtures/`, a CI config under `ci/`) that all describe the same tree.
 
@@ -387,6 +391,8 @@ Config validation must reject:
 - a `test.env_passthrough` entry that is empty or carries `=`
 - a `project.workspace_siblings` entry that is not exactly `../<name>`
 
+A path is outside the project root when it is absolute, starts with `/` or `\`, starts with a drive prefix `<letter>:` (including a drive-relative path such as `C:out`, which Windows resolves against that drive's own current directory), or has a `..` segment. The rule is the same on every platform, so a config `check` accepts on one platform stays contained on Windows.
+
 The CLI `--output <path>` override inherits this same project-root restriction as `report.output_dir`; CLI and config output paths must not diverge on sandbox boundary behavior.
 
 Validation errors include the config path, the line and the key. Every command that loads the config prints the same single line:
@@ -397,6 +403,8 @@ error[<CODE>]: <config path>[:<line>]: <message>[ [<section>.<key>]]
 
 for example `error[ZNTL_CONFIG_UNKNOWN_KEY]: ci/zentinel.toml:3: unknown config section or key [project.bogus]`. The line is the line of the offending key, table header or token.
 
-Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened, `report.output_dir` must not leave the project root through a symlink nor name or sit below an existing file, no report file written there (`report.json` and each `report.formats` artifact) may be an existing directory, and every `project.workspace_siblings` entry must exist. `run` applies the `report.output_dir` rules before its baseline, so an unusable destination never costs a whole run.
+The checks made after loading use the same line, with the line of the key whose value failed: an `include`/`exclude` pattern that escapes the project root, a test command the shell-free grammar rejects (`ZNTL_CONFIG_INVALID_COMMAND`, reported by `check` and by `run` before anything runs), a `project.root` that cannot be opened or leaves the selected root, a `report.output_dir` reached through a symlink, and a missing `project.workspace_siblings` entry. For example `error[ZNTL_CONFIG_INVALID_VALUE]: ci/zentinel.toml:3: could not open project.root nope: FileNotFound [project.root]`.
+
+Some rules can only be answered by the filesystem. `zentinel check` applies them too, so it never passes a config that `run` refuses: `project.root` must name a directory that can be opened and must not leave the selected root through a symlink, `report.output_dir` must not leave the project root through a symlink nor name or sit below an existing file, no report file written there (`report.json` and each `report.formats` artifact) may be an existing directory, and every `project.workspace_siblings` entry must exist. `run` applies the `report.output_dir` rules before its baseline, so an unusable destination never costs a whole run.
 
 AI command-line overrides are validated after config normalization. Passing `--ai-provider remote` while the normalized config has `remote_allowed = false` fails with `ZNTL_AI_PROVIDER_NOT_ALLOWED`; a persisted config that directly selects `provider = "remote"` with `remote_allowed = false` fails config validation with `ZNTL_CONFIG_INVALID_VALUE`.

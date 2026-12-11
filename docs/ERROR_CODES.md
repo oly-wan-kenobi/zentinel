@@ -35,16 +35,16 @@ INTERNAL
 | Code | Phase | Meaning |
 | --- | --- | --- |
 | `ZNTL_CLI_UNKNOWN_COMMAND` | CLI | Command is not recognized. |
-| `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | Command is recognized from the roadmap but not implemented in the current phase. |
-| `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value, or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`). |
+| `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | _(reserved — not yet emitted)_ Command is recognized from the roadmap but not implemented in the current phase. Every command zentinel recognizes is implemented, so no command returns it. |
+| `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value (including one followed by another option, as in `run --config --quiet`), or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`), and a leading `--config`/`--root` with no command after it. |
 | `ZNTL_CONFIG_NOT_FOUND` | Config | Config path does not exist. |
-| `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, or it is larger than the 1 MiB config limit), or `init` could not write `zentinel.toml`. |
+| `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, it is larger than the 1 MiB config limit, or the default `zentinel.toml` is a symlink that leads outside the project root), or `init` could not write `zentinel.toml`. |
 | `ZNTL_CONFIG_PARSE_ERROR` | Config | Config syntax is invalid. |
 | `ZNTL_CONFIG_UNKNOWN_KEY` | Config | Config contains an unsupported section or key. |
 | `ZNTL_CONFIG_INVALID_VALUE` | Config | Config value has wrong type or unsupported enum value. |
 | `ZNTL_CONFIG_INVALID_COMMAND` | Config | Configured test command cannot be parsed by zentinel's shell-free command grammar. |
 | `ZNTL_CONFIG_EXPERIMENTAL_BACKEND` | Config | ZIR selected without explicit experimental opt-in. |
-| `ZNTL_ZIG_NOT_FOUND` | Zig version | Zig executable could not be found. |
+| `ZNTL_ZIG_NOT_FOUND` | Zig version | Zig executable could not be found, or `zig version` did not answer with a version: it ran past the 5-second discovery deadline, exited non-zero, was killed, or printed nothing or more than 4096 bytes. The message says which. |
 | `ZNTL_ZIG_UNSUPPORTED_VERSION` | Zig version | Discovered Zig version is not the pinned supported Zig version for this zentinel release. |
 | `ZNTL_ZIR_UNSUPPORTED` | ZIR backend | Experimental ZIR backend cannot map an operator site to a ZIR instruction; emitted as an out-of-report diagnostic, never a mutant. |
 | `ZNTL_DIFF_SCOPE_FAILED` | Diff scope | Changed files could not be derived from git (e.g. not a git repository); pass `--scope-files` to supply an explicit list. |
@@ -87,8 +87,9 @@ INTERNAL
 Codes marked _(reserved — not yet emitted)_ are defined in the taxonomy for
 forward compatibility but are not stamped by any current code path. Every other
 code is emitted somewhere in `src/`. `test/error_code_parity_test.zig` enforces
-this two-way contract: every emitted `ZNTL_…` literal must have a row here, and
-every non-reserved row must be emitted, so the table cannot drift from the code.
+this two-way contract: every emitted `ZNTL_…` literal must have a row here,
+every non-reserved row must be emitted, and a reserved code must not appear in
+`src/` at all, so the table cannot drift from the code.
 
 ## Diagnostic Shape
 
