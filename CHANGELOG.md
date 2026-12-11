@@ -361,6 +361,12 @@ change between minor versions; breaking changes are called out here.
   (`ZNTL_DOCTEST_SNAPSHOT_MISMATCH: output does not match the expectation
   block at <ref>`). The unmutated snippet must also match its expectations
   under the mutation runner, or the case is skipped.
+- **`doctest --mutate` generates the mutants `run` generates.** It skipped
+  the AstGen filter, so `x orelse d` with `d` used nowhere else yielded an
+  `x orelse unreachable` mutant that could only be a `compile_error`, and a
+  `zig before`/`zig after` pair documenting it passed. Snippet mutants and
+  pair validation now go through the same filter as `run` and
+  `list-mutants`.
 
 ### Added
 

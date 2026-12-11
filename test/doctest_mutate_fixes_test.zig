@@ -425,3 +425,55 @@ test "regression: --mutate kills a mutant whose output no longer matches the exa
     }
     try expect(boundary_killed);
 }
+
+test "regression: --mutate does not generate a mutant AstGen rejects, as run does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `x orelse d` -> `x orelse unreachable` leaves the parameter `d` unused,
+    // which Zig rejects before semantic analysis. `run` and `list-mutants`
+    // drop that candidate (docs/MUTATOR_SPEC.md "Uncompilable candidates");
+    // `--mutate` generated it and reported a guaranteed compile_error.
+    const src =
+        \\```zig test
+        \\const std = @import("std");
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse d;
+        \\}
+        \\test "pick" {
+        \\    try std.testing.expectEqual(@as(u8, 7), pick(null, 7));
+        \\}
+        \\```
+        \\
+        \\The same mutation, documented as a before/after pair, is not one
+        \\zentinel makes either.
+        \\
+        \\```zig before
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse d;
+        \\}
+        \\```
+        \\
+        \\```zig after
+        \\fn pick(x: ?u8, d: u8) u8 {
+        \\    return x orelse unreachable;
+        \\}
+        \\```
+        \\
+    ;
+    var normal = Normal{};
+    var snippets = Snippets{};
+    const out = try runMutate(a, &normal, &snippets, src);
+    for (try mutationCases(a, out.report.cases)) |m| {
+        try expect(!std.mem.eql(u8, m.mutation.operator, "optional_orelse_unreachable"));
+    }
+    var pair_seen = false;
+    for (out.report.cases) |c| switch (c) {
+        .ordinary => |o| if (o.kind == .mutation) {
+            try expectEqual(dreport.Status.failed, o.status);
+            pair_seen = true;
+        },
+        .mutation => {},
+    };
+    try expect(pair_seen);
+}
