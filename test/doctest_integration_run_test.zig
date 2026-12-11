@@ -541,6 +541,32 @@ test "doctest --mutate validates normally first and fails on an invalid block" {
     try expect((try it.next(io)) == null);
 }
 
+test "regression: doctest --mutate rejects a repeated --file and accepts --no-color" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var proj = try writeProject(io, tmp, "plain.md", "# Plain\n\nNo examples here.\n", a);
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "docs/other.md", .data = "# Other\n" });
+    var env = try childEnv(a, null);
+
+    // The second --file used to replace the first without a word.
+    const twice = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--file", "docs/plain.md", "--file", "docs/other.md" });
+    try expectExit(twice, 2);
+    try expect(std.mem.find(u8, twice.stderr, "error[ZNTL_CLI_INVALID_OPTION]: --file may be given only once") != null);
+    try expectEqualStrings("", twice.stdout);
+    try expect(!exists(io, proj, "zig-out/zentinel/doctest/report.json"));
+
+    // --no-color is accepted after every command; --mutate rejected it.
+    const no_color = try runDoctest(a, io, proj, &env, &.{ "--mutate", "--no-color", "--file", "docs/plain.md" });
+    try expectExit(no_color, 0);
+    try expectEqual(@as(usize, 0), (try reportCases(a, no_color)).len);
+}
+
 test "a CLI doctest runs the binary under test, not the zentinel on PATH" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // POSIX stub script
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -2530,25 +2530,17 @@ fn runDoctestMutate(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    var file: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < inv.args.len) : (i += 1) {
-        const arg = inv.args[i];
-        if (std.mem.eql(u8, arg, "--mutate")) continue;
-        if (std.mem.eql(u8, arg, "--file")) {
-            i += 1;
-            if (i >= inv.args.len) {
-                try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file requires a value\n");
-                return 2;
-            }
-            file = inv.args[i];
-        } else {
-            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unsupported doctest --mutate option {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, arg)});
-            return 2;
+    var bad_arg: []const u8 = "";
+    const mutate_opts = zentinel.doctest_command.parseMutateArgs(inv.args, &bad_arg) catch |err| {
+        switch (err) {
+            error.MissingValue => try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file requires a value\n"),
+            error.DuplicateOption => try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: --file may be given only once\n"),
+            error.UnknownOption => try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unsupported doctest --mutate option {s}\n", .{try zentinel.redactCliDiagnosticPath(gpa, bad_arg)}),
         }
-    }
+        return 2;
+    };
 
-    const raw_doc = file orelse {
+    const raw_doc = mutate_opts.file orelse {
         try stderr.writeAll("error[ZNTL_CLI_INVALID_OPTION]: doctest --mutate requires --file\n");
         return 2;
     };

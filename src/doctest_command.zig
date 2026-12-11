@@ -82,6 +82,38 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
     return opts;
 }
 
+pub const MutateOptions = struct {
+    file: ?[]const u8 = null,
+};
+
+pub const MutateParseError = error{ MissingValue, UnknownOption, DuplicateOption };
+
+/// Parse `zentinel doctest --mutate` arguments. It takes `--mutate` itself,
+/// one `--file <path>`, and `--no-color` (accepted after every command, a
+/// no-op: nothing doctest prints carries color). A repeated `--file` is
+/// rejected rather than letting the last one win. On error `bad` is the
+/// argument at fault: the option missing a value, the repeated option, or the
+/// unsupported argument. A missing `--file` is the caller's to report.
+pub fn parseMutateArgs(args: []const []const u8, bad: *[]const u8) MutateParseError!MutateOptions {
+    var opts: MutateOptions = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--mutate") or std.mem.eql(u8, a, "--no-color")) continue;
+        if (std.mem.eql(u8, a, "--file")) {
+            bad.* = a;
+            if (opts.file != null) return error.DuplicateOption;
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.file = args[i];
+        } else {
+            bad.* = a;
+            return error.UnknownOption;
+        }
+    }
+    return opts;
+}
+
 /// How a `zentinel doctest <args>` invocation dispatches. `mutate` is the
 /// experimental flag mode; the named variants are the advisory-AI subcommands;
 /// `parse` is the ordinary doctest run (handled by `parseArgs`).

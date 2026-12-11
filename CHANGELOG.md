@@ -393,6 +393,12 @@ change between minor versions; breaking changes are called out here.
   normalized document path, so a ref spelled the way `--file` accepts it
   (`./docs/x.md`, `docs//x.md`) was "case not found". It is now normalized
   the same way first.
+- **`doctest --mutate --file a.md --file b.md` silently ran only `b.md`.**
+  The second `--file` replaced the first. A repeated `--file` is now a
+  usage error (`ZNTL_CLI_INVALID_OPTION`, exit `2`).
+- **`doctest --mutate --no-color` was rejected as an unsupported option.**
+  CLI_SPEC accepts `--no-color` after every command; `--mutate` now accepts
+  it too (a no-op, as everywhere).
 
 ### Added
 
