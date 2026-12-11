@@ -785,6 +785,29 @@ test "without any zentinel.toml AI stays disabled and says how to enable it" {
     );
 }
 
+test "AI enabled with no provider says a provider is missing, not that AI is off" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/zig-out/zentinel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zig-out/zentinel/report.json", .data = ai_mutation_report });
+    const want = "error[ZNTL_AI_DISABLED]: AI assistance is enabled but no provider is selected. Set ai.provider in zentinel.toml or pass --ai-provider.\n";
+
+    // `ai.provider` omitted, and set to `disabled`: AI is on, nothing answers.
+    for ([_][]const u8{ "[ai]\nenabled = true\n", "[ai]\nenabled = true\nprovider = \"disabled\"\n" }) |config| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = config });
+        for ([_][]const []const u8{ &.{ "explain", "1" }, &.{"review-tests"}, &.{ "doctest", "explain", ai_failed_case_id } }) |args| {
+            const run = try runInProject(a, tmp, args);
+            try expectAiFailure(run, "error[ZNTL_AI_DISABLED]");
+            try expectEqualStrings(want, run.stderr);
+        }
+    }
+}
+
 test "check rejects a redact pattern the AI commands cannot apply" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -906,10 +929,18 @@ test "doctest AI subcommands reject targets and options they cannot use" {
         .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/missing.json" }, .code_token = "error[ZNTL_AI_REPORT_NOT_FOUND]" },
         .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
         .{ .argv = &.{ "doctest", "suggest-missing", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+        // Doctests come from Markdown: a source file is not documentation.
+        .{ .argv = &.{ "doctest", "suggest", "src/main.zig", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--file", "src/main.zig", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        // Without --file, suggest-missing scans the public-docs set, and no
+        // document of it exists yet (docs/x.md is not one).
+        .{ .argv = &.{ "doctest", "suggest-missing", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
     };
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/main.zig", .data = "test \"x\" {}\n" });
     for (cases) |c| try expectAiFailure(try runInProject(a, tmp, c.argv), c.code_token);
 
     // The valid forms still work, with and without the optional report.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/CLI_SPEC.md", .data = "# CLI\n" });
     for ([_][]const []const u8{
         &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub" },
         &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/doctest.json" },
@@ -919,6 +950,100 @@ test "doctest AI subcommands reject targets and options they cannot use" {
         const run = try runInProject(a, tmp, argv);
         errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
         try expectEqual(@as(u8, 0), run.code);
+    }
+}
+
+test "mutation AI commands read the report from report.output_dir by default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/build/mutation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = ai_stub_config ++ "[report]\noutput_dir = \"build/mutation\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/build/mutation/report.json", .data = ai_mutation_report });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1" },
+        &.{ "suggest", "1" },
+        &.{"review-tests"},
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("argv: {s}\nstderr: {s}\n", .{ argv[0], run.stderr });
+        try expectEqual(@as(u8, 0), run.code);
+        try expectEqualStrings(ai_provider_note, run.stderr);
+    }
+}
+
+test "an AI report path that is a FIFO is unreadable, not a hang" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    const fifo = try absTmpPath(a, tmp, "proj/report.fifo");
+    const made = std.process.run(a, io, .{ .argv = &.{ "mkfifo", fifo } }) catch return error.SkipZigTest;
+    if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "review-tests", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "explain-survivor", "ds_r9qfctqhapf725ygw81ma0k074", "--ai-provider", "stub", "--input-report", "report.fifo" },
+    }) |args| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(a, &.{ try exePath(a), "--root", try absTmpPath(a, tmp, "proj") });
+        try argv.appendSlice(a, args);
+        // A read that blocks on the FIFO would never end: bound the wait.
+        const result = try std.process.run(a, io, .{
+            .argv = argv.items,
+            .stdout_limit = read_limit,
+            .stderr_limit = read_limit,
+            .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(20_000), .clock = .awake } },
+        });
+        try expectAiFailure(.{ .code = result.term.exited, .stdout = result.stdout, .stderr = result.stderr }, "error[ZNTL_AI_REPORT_UNREADABLE]");
+    }
+}
+
+test "doctest suggest and suggest-missing point at the documentation's own gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+    // `## Version` has an executable doctest; `## Help` shows a bash example
+    // (line 11) that no doctest runs.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/docs/CLI_SPEC.md",
+        .data = "# CLI\n\n## Version\n\n```bash cli\nzentinel version\n```\n\n## Help\n\n```bash\nzentinel --help\n```\n",
+    });
+
+    for ([_][]const []const u8{
+        &.{ "doctest", "suggest", "docs/CLI_SPEC.md", "--ai-provider", "stub", "--format", "json" },
+        &.{ "doctest", "suggest-missing", "--ai-provider", "stub", "--format", "json" },
+        &.{ "doctest", "suggest-missing", "--file", "docs/CLI_SPEC.md", "--ai-provider", "stub", "--format", "json" },
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("argv: {s}\nstderr: {s}\nstdout: {s}\n", .{ argv[1], run.stderr, run.stdout });
+        try expectEqual(@as(u8, 0), run.code);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, run.stdout, .{});
+        const suggestions = parsed.object.get("suggestions").?.array.items;
+        try expectEqual(@as(usize, 1), suggestions.len);
+        const first = suggestions[0].object;
+        try expectEqualStrings("docs/CLI_SPEC.md", first.get("target_file").?.string);
+        try expectEqual(std.json.Value{ .integer = 11 }, first.get("line_hint").?);
+        try expect(std.mem.find(u8, first.get("reason").?.string, "docs/CLI_SPEC.md:11") != null);
     }
 }
 

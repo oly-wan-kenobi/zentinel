@@ -146,6 +146,7 @@ pub const ai = struct {
     pub const redaction = @import("ai/redaction.zig");
     pub const command = @import("ai/command.zig");
     pub const doctest_command = @import("ai/doctest_command.zig");
+    pub const doctest_docs = @import("ai/doctest_docs.zig");
 };
 
 /// `zentinel doctest` command orchestration (deterministic core).

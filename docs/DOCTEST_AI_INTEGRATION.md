@@ -37,9 +37,11 @@ When `explain` or `review-snapshot` finds nothing at the default path, the `ZNTL
 
 `suggest` accepts a project-relative documentation path and does not require a report. When `--input-report` is provided, the report is optional context and must be validated before use: a named report that is missing, unreadable, or malformed fails the command instead of being ignored. `suggest-missing` scans deterministic public-docs metadata and optionally narrows candidates with `--file <doc-path>`. These commands are advisory-only and must not edit documentation, snapshots, or deterministic doctest reports.
 
-The documentation target of `suggest <doc-path>` and `suggest-missing --file <doc-path>` must be an existing regular file inside the project root; a directory or a missing path fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`. `--file` is valid only with `suggest-missing`, at most once; `suggest-missing` takes no positional argument, and `suggest`, `explain`, and `review-snapshot` reject `--file`. Each is a `ZNTL_CLI_INVALID_OPTION` usage error, never a silently ignored argument.
+Both commands describe the documentation they were given, read from the project: the doctest parser and extractor run on each scanned document (nothing is executed), so `has_doctests`, `executable_case_count`, the headings and the candidates below are the extractor's, never constants. `suggest` scans its target. `suggest-missing --file <doc-path>` scans that file; without `--file` it scans the public-docs set, the default documentation set of `zentinel doctest` (`docs/DOCTEST_POLICY.md`, "Required Docs"), reading every document of it that exists. When none exists, or one exists but cannot be read, `suggest-missing` fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`, followed by a `hint:` line that names the set (or the unreadable document) and `--file`; it never answers about a directory such as `docs/`. A named `--input-report` is checked before the documentation is scanned.
 
-Report and provider failures use the shared AI codes (`docs/ERROR_CODES.md`): `ZNTL_AI_REPORT_NOT_FOUND` (missing), `ZNTL_AI_REPORT_UNREADABLE` (exists but cannot be read), `ZNTL_AI_REPORT_TOO_LARGE` (over the 256 MiB advisory read limit), `ZNTL_AI_REPORT_INVALID` (not a well-formed doctest report, including a case whose `status` or `kind` is missing or outside the report enum, a mistyped evidence field, or control characters in an echoed field), `ZNTL_AI_CONTEXT_INVALID` (the built context failed its validation gate), and `ZNTL_AI_PROVIDER_UNAVAILABLE` (`local` / `remote` have no adapter). `ZNTL_AI_RESPONSE_INVALID` is reserved for provider output.
+The documentation target of `suggest <doc-path>` and `suggest-missing --file <doc-path>` must be an existing, readable regular Markdown file (`.md` or `.markdown`, the files doctests are extracted from) inside the project root; a directory, a missing path, a file that cannot be read, or a file that is not Markdown (a `.zig` source, say) fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`. `--file` is valid only with `suggest-missing`, at most once; `suggest-missing` takes no positional argument, and `suggest`, `explain`, and `review-snapshot` reject `--file`. Each is a `ZNTL_CLI_INVALID_OPTION` usage error, never a silently ignored argument.
+
+Report and provider failures use the shared AI codes (`docs/ERROR_CODES.md`): `ZNTL_AI_REPORT_NOT_FOUND` (missing), `ZNTL_AI_REPORT_UNREADABLE` (exists but cannot be read, or is not a regular file: a named pipe fails at once rather than blocking), `ZNTL_AI_REPORT_TOO_LARGE` (over the 256 MiB advisory read limit), `ZNTL_AI_REPORT_INVALID` (not a well-formed doctest report: a `schema_version` other than `zentinel.doctest.report.v1`, run versions that are not strings, or a selected case whose `status` or `kind` is missing or outside the report enum, whose `line_start`, `line_end`, `source_ref`, `block_refs`, `diagnostics` (objects with string `code` and `message`), `command` or `result` (`null`, or a string `failure_summary` and a `snapshot`) is missing or mistyped, whose snapshot has a non-string excerpt, a `match_mode` or `actual_ref` outside its enum, a non-boolean `matched` or a mistyped `expected_block_ref`, or with control characters in an echoed field; `explain` and `review-snapshot` check the same case the same way, and a survivor's `backend_stability`, `mutated_diff` and runner evidence are checked like it), `ZNTL_AI_CONTEXT_INVALID` (the built context failed its validation gate), and `ZNTL_AI_PROVIDER_UNAVAILABLE` (`local` / `remote` have no adapter). `ZNTL_AI_RESPONSE_INVALID` is reserved for provider output.
 
 `review-snapshot` resolves `<case-ref>` like `explain` and requires the selected report. It is valid only for a case whose report entry contains exact `case.result.snapshot` evidence. It returns `zentinel.ai.doctest.snapshot_review.response.v1` and must not approve or apply snapshot updates.
 
@@ -133,7 +135,7 @@ Required top-level fields:
 | --- | --- |
 | `id` | Durable `dt_...` case ID from the selected report or extraction. Required for case-based flows. |
 | `file` | Project-relative docs path. |
-| `line_start`, `line_end` | Display-only line evidence, both one-based integers. A report value that is present must be an integer of at least `1`; `0`, a negative number, or a non-integer is `ZNTL_AI_REPORT_INVALID`, never coerced. |
+| `line_start`, `line_end` | Display-only line evidence, both one-based integers. The report case must carry both as integers of at least `1`; a missing value, `0`, a negative number, or a non-integer is `ZNTL_AI_REPORT_INVALID`, never coerced. |
 | `source_ref` | Anchor-line source ref, never a secondary expectation block. |
 | `block_refs` | Secondary block refs retained for diagnostics and display. |
 | `kind` | Exact doctest report case kind: `zig_compile_pass`, `zig_test`, `zig_compile_fail`, `cli`, `config`, `config_fail`, or `mutation`. Expectation-only blocks do not appear as doctest `kind` values. |
@@ -146,8 +148,8 @@ For `explain_doctest_survivor`, the top-level `doctest` object is the selected m
 | Field | Rule |
 | --- | --- |
 | `id` | `null`, because there is no selected case yet. |
-| `file` | Existing project-relative docs path. |
-| `line_start`, `line_end` | One-based insertion range when known, otherwise `null`. |
+| `file` | Existing project-relative docs path: the target of `suggest` or `suggest-missing --file`; for `suggest-missing` without `--file`, the document of the first candidate, or the first scanned document when there is no candidate. |
+| `line_start`, `line_end` | One-based insertion range when known (both the line of the first candidate), otherwise `null`. |
 | `source_ref` | `null`, because source refs select existing cases only. |
 | `block_refs` | Empty array unless optional report context identifies nearby cases. |
 | `kind` | Constant `docs_target`. |
@@ -177,16 +179,20 @@ Closed evidence object rules:
 
 | Field | Rule |
 | --- | --- |
-| `public` | Boolean saying whether the docs path is in the public-docs set. |
-| `has_doctests` | Boolean from deterministic extraction metadata. |
-| `executable_case_count` | Non-negative integer count of executable doctest cases in the target file. |
-| `nearest_heading` | String heading nearest to the target insertion point, or `null`. |
+| `public` | Boolean saying whether the docs path (lexically normalized) is in the public-docs set, the default documentation set of `zentinel doctest`. |
+| `has_doctests` | Boolean from deterministic extraction metadata: `executable_case_count > 0`. |
+| `executable_case_count` | Non-negative integer count of the doctest cases the extractor finds in the target file; an invalid block is not counted. |
+| `nearest_heading` | The heading of the section that holds the insertion point, or `null` before the first heading or in a document without headings. |
 
-`report_summary`, when non-null, is a closed object with the ordinary doctest status count keys `total`, `passed`, `failed`, `compile_error`, `expected_compile_error`, `timeout`, `skipped`, and `invalid`.
+The insertion point of `suggest` is the target's first candidate (below); a target without a candidate has no stable insertion line, so the point is its end, under its last heading. `heading_context` is the outline path to `nearest_heading`: each enclosing heading of a lower level, outermost first, then `nearest_heading` itself (at most 6 entries, empty without a heading). A heading is a Markdown ATX (`#` to `######`) or setext heading outside fenced blocks and HTML comments; its text is trimmed, a closing `#` run is dropped, control characters become spaces, and it carries at most 256 bytes of the document's text, redacted like every other context string.
+
+`report_summary`, when non-null, is a closed object with the ordinary doctest status count keys `total`, `passed`, `failed`, `compile_error`, `expected_compile_error`, `timeout`, `skipped`, and `invalid`, copied from the `summary` of the report named with `--input-report`. A named report whose `summary` is missing or holds a value that is not a non-negative integer for one of those keys is `ZNTL_AI_REPORT_INVALID`.
 
 `diagnostics` entries are closed objects with required `code` and `message` fields plus nullable `file`, `line`, and `column` fields. Paths are project-relative and line/column values are one-based integers when present.
 
-`missing_doctests.docs` entries are closed objects with `file`, `public`, `has_doctests`, and `executable_case_count`. `missing_doctests.candidates` entries are closed objects with `file`, `heading`, `line_hint`, `reason`, and `missing_kind`, where `missing_kind` is one of `cli`, `config`, `report`, `mutation`, or `zig_test`.
+`missing_doctests.docs` entries are closed objects with `file`, `public`, `has_doctests`, and `executable_case_count`, one per scanned document in scan order. `missing_doctests.candidates` entries are closed objects with `file`, `heading`, `line_hint`, `reason`, and `missing_kind`, where `missing_kind` is one of `cli`, `config`, `report`, `mutation`, or `zig_test`.
+
+A candidate is a place where an executable doctest is missing, found deterministically. A document is split into sections at its headings (the text before the first heading is a section too). A section without any doctest case that shows an example in a language a doctest producer takes, a documentation-only `bash`, `toml`, `json` or `zig` fence, is a candidate at that example's opening line, with `missing_kind` `cli`, `config`, `report` or `zig_test` respectively. A document with no doctest case and no such example is one candidate at its first heading (`line_hint` `null` without one), with `missing_kind` from its name (`config`, `cli`, `report`, `mutator` → `mutation`, else `zig_test`). `heading` is the section's heading, or `""` before the first heading. `reason` names only the path, the line and the language. Candidates are listed by document, then by line, at most 32 per context.
 
 The `doctest_survivor.source_case` object is a compact closed reference to the original ordinary doctest: `doctest_case_id`, `file`, and `source_ref`. The `doctest_survivor.mutation_case` object is a compact closed reference to the selected survived mutation entry: `case_id`, `mutant_id`, `operator`, `mutated_diff`, `backend_stability`, and `runner_evidence`. `runner_evidence` is copied from `case.mutation.runner_evidence` in the selected mutation-aware doctest report. It is closed and contains `status`, non-null `command`, `exit_code`, `timed_out`, `failure_kind`, `stdout_excerpt`, `stderr_excerpt`, `failure_summary`, and `skip_reason`. Mutation-aware doctest runner evidence must include `command` and `failure_kind` so AI prompts never infer runner command or outcome class from prose; mutation-aware doctest runner evidence is the source of truth for survivor assistance. Examples use illustrative line numbers; executable fixtures must derive source refs from current extraction metadata rather than copying example line numbers.
 

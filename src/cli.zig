@@ -2429,11 +2429,17 @@ fn runAiCommand(
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, ai_cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
     const root_dir = roots.dir();
-    const report_path = input_report orelse zentinel.ai.command.default_report_path;
+    // The default is the report `run` wrote: `<report.output_dir>/report.json`.
+    const report_path = input_report orelse try arena.print("{s}/report.json", .{ai_cfg.report_output_dir});
     if (zentinel.config.pathEscapesRoot(io, root_dir, report_path)) {
         return aiOptionError(stderr, "--input-report must stay within the project root");
     }
     const report = try loadAiReport(arena, io, root_dir, report_path);
+
+    // The context shows the source around the mutant, read from the project.
+    const source_reader = AiSourceReader{ .io = io, .root_dir = root_dir };
+    var settings = ai_cfg.settings;
+    settings.source_reader = source_reader.reader();
 
     const input = zentinel.ai.command.Input{
         .flow = flow,
@@ -2441,7 +2447,7 @@ fn runAiCommand(
         .provider_override = provider_override,
         .report_json = report.bytes,
         .report_problem = report.problem,
-        .settings = ai_cfg.settings,
+        .settings = settings,
     };
 
     const out = zentinel.ai.command.run(arena, input, format) catch |err| switch (err) {
@@ -2453,6 +2459,47 @@ fn runAiCommand(
     };
 
     return emitAiOutput(arena, stdout, stderr, out);
+}
+
+/// Reads project source for the mutation AI context's snippet
+/// (`ai.command.SourceReader`): a regular file inside the project root,
+/// reached without a symlinked component, within the source read limit. The
+/// engine asks only for a path `ai.command.sourcePathEligible` accepts.
+const AiSourceReader = struct {
+    io: std.Io,
+    root_dir: std.Io.Dir,
+
+    fn reader(self: *const AiSourceReader) zentinel.ai.command.SourceReader {
+        return .{ .ptr = self, .readFn = read };
+    }
+
+    fn read(ptr: *const anyopaque, arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const self: *const AiSourceReader = @ptrCast(@alignCast(ptr));
+        if (zentinel.config.pathEscapesRoot(self.io, self.root_dir, path)) return null;
+        // Look before reading: a FIFO would block the read.
+        const st = self.root_dir.statFile(self.io, path, .{}) catch return null;
+        if (st.kind != .file) return null;
+        return readAiDoc(arena, self.io, self.root_dir, path);
+    }
+};
+
+/// Read a documentation file for a doctest AI command, or null when it cannot
+/// be read (the engine reports it as `ZNTL_DOCTEST_DOC_NOT_FOUND`).
+fn readAiDoc(arena: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!?[]const u8 {
+    return root_dir.readFileAlloc(io, path, arena, source_read_limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+/// Whether `path` is in the public-docs set: the default documentation set of
+/// `zentinel doctest` (docs/DOCTEST_POLICY.md "Required Docs").
+fn isPublicDoc(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!bool {
+    const normalized = try zentinel.doctest_command.normalizeDocPath(arena, path);
+    for (zentinel.doctest_command.default_doc_files) |doc_file| {
+        if (std.mem.eql(u8, normalized, doc_file)) return true;
+    }
+    return false;
 }
 
 fn aiOptionError(stderr: *std.Io.Writer, detail: []const u8) !u8 {
@@ -2474,6 +2521,10 @@ const AiReport = struct {
 };
 
 fn loadAiReport(arena: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!AiReport {
+    // Look before reading: a FIFO at the report path would block the read
+    // forever, so only a regular file is read.
+    const st = root_dir.statFile(io, path, .{}) catch |err| return .{ .problem = zentinel.ai.command.reportProblemFromReadError(err) };
+    if (zentinel.ai.command.reportProblemFromKind(st.kind)) |problem| return .{ .problem = problem };
     const bytes = root_dir.readFileAlloc(io, path, arena, ai_report_read_limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return .{ .problem = zentinel.ai.command.reportProblemFromReadError(e) },
@@ -2498,6 +2549,9 @@ fn emitAiOutput(arena: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.I
 const AiCliSettings = struct {
     settings: zentinel.ai.command.Settings,
     project_root: []const u8,
+    /// `report.output_dir`, where `run` writes the mutation report the AI
+    /// commands read by default.
+    report_output_dir: []const u8 = zentinel.ai.command.default_report_dir,
 };
 
 /// Build advisory AI settings from normalized config. Only a config that does not
@@ -2524,7 +2578,6 @@ fn aiSettings(
         .config_mode = .disabled,
         .remote_allowed = false,
         .redact_patterns = &zentinel.ai.command.default_redact_patterns,
-        .project_name = zentinel.project_name,
         .zig_version = zig_label,
         .zentinel_version = zentinel.version,
     };
@@ -2537,7 +2590,9 @@ fn aiSettings(
                 return null;
             }
             // No config at the default path is the documented "AI disabled"
-            // default.
+            // default. With no `project.name`, the project is named after
+            // its root directory, as with a config that omits it.
+            settings.project_name = zentinel.ai.command.projectNameWithoutConfig(projectRootBasename(arena, io, dir, globals.root, "."));
             return .{ .settings = settings, .project_root = "." };
         },
         // One that is there but could not be read is not: it fails like it
@@ -2565,7 +2620,7 @@ fn aiSettings(
     // ai.source_context_lines is validated >= 0; clamp to u32 for the context
     // window so a huge configured value cannot overflow the cast.
     settings.source_context_lines = @intCast(@min(cfg.ai_source_context_lines, @as(i64, std.math.maxInt(u32))));
-    return .{ .settings = settings, .project_root = cfg.project_root };
+    return .{ .settings = settings, .project_root = cfg.project_root, .report_output_dir = cfg.report_output_dir };
 }
 
 /// Adapter for the advisory doctest-AI subcommands. Parses
@@ -2663,11 +2718,45 @@ fn runDoctestAi(
 
     // The documentation target must be an existing regular FILE: a directory
     // (or any other non-file) is not a documentation file (F-031).
-    const doc_exists = blk: {
+    var doc_exists = blk: {
         const d = doc_path orelse break :blk false;
         const st = root_dir.statFile(io, d, .{}) catch break :blk false;
         break :blk st.kind == .file;
     };
+    // The documentation `suggest` / `suggest-missing` scan, read here and
+    // scanned by the engine: the named target, or, for `suggest-missing`
+    // without `--file`, every document of the public-docs set (the default set
+    // of `zentinel doctest`) that exists. A target that cannot be read is not a
+    // usable documentation file; a public document that cannot be read fails
+    // `suggest-missing` instead of leaving a silent gap in what it covers.
+    var docs: std.ArrayList(zentinel.ai.doctest_command.Doc) = .empty;
+    var unreadable_doc: ?[]const u8 = null;
+    if (doc_path) |d| {
+        if (doc_exists) {
+            if (try readAiDoc(arena, io, root_dir, d)) |source| {
+                try docs.append(arena, .{ .file = d, .source = source, .public = try isPublicDoc(arena, d) });
+            } else doc_exists = false;
+        }
+    } else if (flow == .suggest_missing_doctests) {
+        for (zentinel.doctest_command.default_doc_files) |doc_file| {
+            if (zentinel.config.pathEscapesRoot(io, root_dir, doc_file)) {
+                unreadable_doc = doc_file;
+                break;
+            }
+            const st = root_dir.statFile(io, doc_file, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => {
+                    unreadable_doc = doc_file;
+                    break;
+                },
+            };
+            const source = (if (st.kind == .file) try readAiDoc(arena, io, root_dir, doc_file) else null) orelse {
+                unreadable_doc = doc_file;
+                break;
+            };
+            try docs.append(arena, .{ .file = doc_file, .source = source, .public = true });
+        }
+    }
     // `explain` / `review-snapshot` require the report and default its path.
     // `suggest` / `suggest-missing` take one only as optional context, but a
     // report the user named must load: it is never silently dropped.
@@ -2687,10 +2776,21 @@ fn runDoctestAi(
         .report_json = report.bytes,
         .report_problem = report.problem,
         .settings = ai_cfg.settings,
+        .docs = docs.items,
+        .unreadable_doc = unreadable_doc,
     }, format) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => |f| {
             try stderr.print("error[{s}]: {s}\n", .{ zentinel.ai.doctest_command.failureToken(f), zentinel.ai.doctest_command.failureMessage(f) });
+            if (f == error.DoctestDocNotFound and flow == .suggest_missing_doctests and doc_path == null) {
+                if (unreadable_doc) |doc_file| {
+                    try stderr.print("hint: {s}, a document of the default documentation set, exists but could not be read\n", .{doc_file});
+                } else {
+                    try stderr.writeAll("hint: without --file, suggest-missing scans the default documentation set and none of it exists here:");
+                    for (zentinel.doctest_command.default_doc_files) |doc_file| try stderr.print(" {s}", .{doc_file});
+                    try stderr.writeAll("; pass --file <doc-path> to scan another document\n");
+                }
+            }
             // A plain `zentinel doctest` run prints its report and persists
             // nothing, so the default path is empty unless `doctest --mutate`
             // wrote it. Say how to get a report instead of leaving a dead end.

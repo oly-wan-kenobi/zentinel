@@ -63,18 +63,18 @@ INTERNAL
 | `ZNTL_RUNNER_COMMAND_FAILED` | Runner | Process failed in a non-mutant baseline context, including a baseline command that could not be started at all; stderr then names the program and the error. |
 | `ZNTL_REPORT_SCHEMA_ERROR` | Report | _(reserved — not yet emitted)_ Report object cannot satisfy schema. |
 | `ZNTL_CACHE_KEY_MISMATCH` | Cache | _(reserved — not yet emitted)_ Cache entry does not match current deterministic inputs. |
-| `ZNTL_AI_DISABLED` | AI | AI command requested while AI is disabled. |
+| `ZNTL_AI_DISABLED` | AI | AI command requested while AI is disabled, or while `[ai] enabled = true` selects no provider and no `--ai-provider` is given (the message says which). |
 | `ZNTL_AI_PROVIDER_NOT_ALLOWED` | AI | Requested AI provider is not allowed by config, policy, or command options. |
 | `ZNTL_AI_PROVIDER_UNAVAILABLE` | AI | The selected provider mode is allowed but has no adapter in this zentinel version (`local`, `remote`); the command fails instead of answering with stub output. |
 | `ZNTL_AI_REPORT_NOT_FOUND` | AI | AI command requires a deterministic report path that does not exist. |
-| `ZNTL_AI_REPORT_UNREADABLE` | AI | The selected report path exists but could not be read (for example a directory or a permission error). |
+| `ZNTL_AI_REPORT_UNREADABLE` | AI | The selected report path exists but could not be read (for example a directory, a named pipe or other file that is not a regular file, or a permission error). |
 | `ZNTL_AI_REPORT_TOO_LARGE` | AI | The selected report exceeds the advisory AI report size limit (256 MiB). |
-| `ZNTL_AI_REPORT_INVALID` | AI | The selected report was read but is not a well-formed zentinel report: not JSON, missing the `mutants` / `cases` list, or carrying a field the command needs with a missing value, a wrong type, a value outside its enum, a non-conforming ID, or control characters. |
+| `ZNTL_AI_REPORT_INVALID` | AI | The selected report was read but is not a well-formed zentinel report of the kind the command reads: not JSON, a `schema_version` other than `zentinel.report.v1` (mutation commands) or `zentinel.doctest.report.v1` (doctest commands), missing the `mutants` / `cases` list, or carrying a field the command needs with a missing value, a wrong type, a value outside its enum, a value the report schema does not pair with another, a non-conforming ID, or control characters. Never defaulted, and never reported as `ZNTL_AI_CONTEXT_INVALID`. |
 | `ZNTL_AI_TARGET_NOT_FOUND` | AI | AI command target, such as a mutant ref, does not resolve to exactly one entry in the selected report. |
-| `ZNTL_AI_CONTEXT_INVALID` | AI | The context packet zentinel built from the report failed its own validation gate (for example an absolute path survived redaction); nothing is sent to a provider. |
-| `ZNTL_AI_RESPONSE_INVALID` | AI | Provider response failed schema or safety validation. Never used for a problem with the report or the context. |
+| `ZNTL_AI_CONTEXT_INVALID` | AI | The context packet zentinel built from the report failed its own validation gate (for example an absolute path survived redaction, or a string or list is over its bound); nothing is sent to a provider. |
+| `ZNTL_AI_RESPONSE_INVALID` | AI | Provider response failed schema or safety validation. Never used for a problem with the report or the context: a report path, id or ref the answer quotes back is not a safety violation even when it holds a marker word such as `jailbreak` (`docs/AI_PROMPT_CONTRACTS.md`, Validation Rules). |
 | `ZNTL_DOCTEST_CASE_NOT_FOUND` | Doctest | Doctest case ref does not resolve to exactly one case in the selected report or extraction. |
-| `ZNTL_DOCTEST_DOC_NOT_FOUND` | Doctest | Doctest suggestion target is not an existing project-relative documentation file (a directory is not a documentation file). |
+| `ZNTL_DOCTEST_DOC_NOT_FOUND` | Doctest | Doctest suggestion target is not an existing, readable, project-relative Markdown documentation file (a directory or a `.zig` source is not one), or `doctest suggest-missing` without `--file` finds no readable document of the default documentation set. |
 | `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND` | Doctest | Doctest mutation survivor ref does not resolve to exactly one survived documentation mutant in the selected mutation-aware doctest report. |
 | `ZNTL_DOCTEST_INVALID_BLOCK` | Doctest | Doctest block grouping or metadata is invalid. |
 | `ZNTL_DOCTEST_UNSUPPORTED_TAG` | Doctest | Executable doctest fence uses an unsupported tag. |

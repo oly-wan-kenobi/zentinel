@@ -14,6 +14,10 @@ const explain_snapshot = @embedFile("fixtures/ai/doctest/explain.stub.json");
 const suggest_snapshot = @embedFile("fixtures/ai/doctest/suggest.stub.json");
 const review_snapshot_fixture = @embedFile("fixtures/ai/doctest/review_snapshot.stub.json");
 const missing_snapshot = @embedFile("fixtures/ai/doctest/suggest_missing.stub.json");
+/// The documentation the suggestion snapshots scan, as the adapter would read
+/// it from docs/CONFIG_SPEC.md.
+const config_doc = @embedFile("fixtures/ai/doctest/config_doc.md");
+const config_docs = [_]dc.Doc{.{ .file = "docs/CONFIG_SPEC.md", .source = config_doc, .public = true }};
 
 fn parseValue(arena: std.mem.Allocator, source: []const u8) std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, source, .{}) catch unreachable;
@@ -146,6 +150,7 @@ test "doctest AI context redacts diagnostics[].code" {
         \\  "block_refs": ["docs/SECRET.md:1:case"],
         \\  "kind": "cli",
         \\  "status": "failed",
+        \\  "command": null,
         \\  "result": { "snapshot": null, "failure_summary": "boom" },
         \\  "diagnostics": [
         \\    { "code": "sk-ant-api03-CODEFIELDabcdefghijklmnop", "message": "m", "file": null, "line": null, "column": null }
@@ -196,10 +201,13 @@ test "review_snapshot AI context redacts snapshot refs, not only excerpts" {
         \\      "normalized_actual_excerpt": "got /Users/oli/private/out.txt",
         \\      "match_mode": "contains",
         \\      "expected_block_ref": "/Users/oli/private/docs.md:3:ghp_snapshotrefabcdefghijklmnopqrstuvwx",
-        \\      "actual_ref": "/Users/oli/private/out-ghp_snapshotrefabcdefghijklmnopqrstuvwx.txt",
+        \\      "actual_ref": "stdout",
         \\      "matched": false
-        \\    }
-        \\  }
+        \\    },
+        \\    "failure_summary": ""
+        \\  },
+        \\  "command": null,
+        \\  "diagnostics": []
         \\}
     );
 
@@ -209,6 +217,13 @@ test "review_snapshot AI context redacts snapshot refs, not only excerpts" {
     try expect(std.mem.find(u8, bytes, "/Users/oli") == null);
     try expect(std.mem.find(u8, bytes, "[REDACTED]") != null);
     try expect(std.mem.find(u8, bytes, "<path>") != null);
+
+    // `actual_ref` is a closed report enum, so a path or a secret there is an
+    // invalid report rather than a value to redact. (This test used to put one
+    // there and expect it redacted.)
+    const snapshot = case.object.getPtr("result").?.object.getPtr("snapshot").?;
+    try snapshot.object.put(arena, "actual_ref", .{ .string = "/Users/oli/private/out-ghp_snapshotrefabcdefghijklmnopqrstuvwx.txt" });
+    try expectError(error.AiReportInvalid, dc.buildContextValue(arena, .review_snapshot, .stub, .{ .case = case }, stubSettings()));
 }
 
 test "doctest survivor context rejects reports missing runner evidence" {
@@ -229,6 +244,7 @@ test "doctest survivor context rejects reports missing runner evidence" {
         \\    "doctest_case_id": "dt_11111111111111111111111111",
         \\    "mutant_id": "m_11111111111111111111111111",
         \\    "operator": "arithmetic_add_sub",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["-a + b", "+a - b"],
         \\    "survivor_ref": "ds_11111111111111111111111111"
         \\  }
@@ -255,6 +271,7 @@ test "doctest survivor context rejects partial runner command evidence" {
         \\    "doctest_case_id": "dt_11111111111111111111111111",
         \\    "mutant_id": "m_11111111111111111111111111",
         \\    "operator": "arithmetic_add_sub",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["-a + b", "+a - b"],
         \\    "survivor_ref": "ds_11111111111111111111111111",
         \\    "runner_evidence": {
@@ -415,6 +432,7 @@ test "run suggest_doctest requires an existing doc and snapshots its suggestion"
         .provider_override = .stub,
         .report_json = null,
         .settings = stubSettings(),
+        .docs = &config_docs,
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     const value = parseValue(arena, out.body);
@@ -445,6 +463,7 @@ test "run suggest_missing_doctests snapshots a bounded suggestion" {
         .provider_override = .stub,
         .report_json = null,
         .settings = stubSettings(),
+        .docs = &config_docs,
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     const value = parseValue(arena, out.body);

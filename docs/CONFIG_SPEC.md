@@ -336,7 +336,7 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `formats` | list(enum) | `["text", "json"]` | Report artifact files `run` writes to `output_dir`, one per listed format: `text` → `report.txt`, `json` → `report.json`, `jsonl` → `report.jsonl`, `junit` → `report.junit.xml`. Must not be empty. |
-| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). On disk it must not leave the root through a symlink, must not name or sit below an existing file, and no report file `run` writes there may be an existing directory; `run` refuses such a value before its baseline and `check` refuses it too, both with `ZNTL_CONFIG_INVALID_VALUE`. |
+| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). On disk it must not leave the root through a symlink, must not name or sit below an existing file, and no report file `run` writes there may be an existing directory; `run` refuses such a value before its baseline and `check` refuses it too, both with `ZNTL_CONFIG_INVALID_VALUE`. The mutation AI commands read `<output_dir>/report.json` when `--input-report` is omitted. |
 
 What `formats` does and does not control:
 
@@ -352,7 +352,7 @@ What `formats` does and does not control:
 | `enabled` | bool | `false` | Enables AI commands or advisory report enrichment. |
 | `provider` | enum | `disabled` | `disabled`, `stub`, `local`, or `remote`. |
 | `remote_allowed` | bool | `false` | Must be `true` before persisted config may select `provider = "remote"`. |
-| `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. |
+| `source_context_lines` | integer | `4` | Lines before/after mutant for prompts. The AI context shows them, read from the mutated file and redacted, when the file still holds the reported span; the window is cut so the snippet stays within 256 lines (`docs/AI_CONTEXT_SCHEMA.md`, Source Context). |
 | `redact_patterns` | list(string) | `["(?i)api[_-]?key", "(?i)token"]` | Key-name patterns whose assigned values are redacted from prompt payloads. |
 
 The v1 redaction default list is exact. Omitted `redact_patterns` normalizes to `["(?i)api[_-]?key", "(?i)token"]`; agents must not silently add broader patterns without an explicit docs and snapshot update because redaction changes prompt payloads.
@@ -367,7 +367,7 @@ literal = one or more of A-Z a-z 0-9 _ -
 
 `(?i)` makes the pattern case-insensitive and `[_-]?` matches an optional `_` or `-`. A pattern must contain at least one literal and must not end in `[_-]?`. Groups, alternation, quantifiers, anchors, character classes other than `[_-]?`, escapes, `.`, and whitespace are not supported. Config validation compiles every entry and rejects an unsupported one with `ZNTL_CONFIG_INVALID_VALUE` on `ai.redact_patterns`, so `zentinel check` never accepts a pattern the AI commands cannot apply.
 
-A pattern names a secret-bearing key, not a secret value. It redacts the value assigned to any key whose name contains a match (`API_KEY=...`, `token: "..."`, `"authToken": "..."`), keeps the key, and leaves every other occurrence of the word alone, so `src/tokenizer.zig` or a variable named `token` is not rewritten. The exact assignment shapes, the built-in secret-value shapes that need no configuration, and absolute-path normalization are specified in `docs/AI_CONTEXT_SCHEMA.md` (Privacy Requirements).
+A pattern names a secret-bearing key, not a secret value. It redacts the value assigned to any key whose name contains a match (`API_KEY=...`, `token: "..."`, `"authToken": "..."`, `--token ...`), keeps the key, and leaves every other occurrence of the word alone, so `src/tokenizer.zig` or a variable named `token` is not rewritten. The exact assignment shapes, the built-in secret-value shapes that need no configuration, and absolute-path normalization are specified in `docs/AI_CONTEXT_SCHEMA.md` (Privacy Requirements).
 
 ## Validation Rules
 

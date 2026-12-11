@@ -751,6 +751,110 @@ change between minor versions; breaking changes are called out here.
   sibling tree except `.git` and `.zig-cache` directories, including what its
   symlinks resolve to, and a run during which a sibling changes stores no
   results.
+- **AI redaction and response screening are linear.** A report made of runs
+  that the `sk-`, `sk-ant-` or JWT matchers reject (`sk-sk-sk-...`,
+  `eyJ-eyJ-...`) rescanned the run at every word start, and a mutant file
+  name holding a long run of zero-width spaces made the response screen
+  rescan the run at every byte: a 120 KB excerpt took 37 s, a 60 KB file name
+  over two minutes. Each run is now scanned once.
+- **A secret cut by a report excerpt's bound no longer leaks into AI
+  context.** The runner cuts excerpts before the AI commands redact them, so
+  a token cut after a few bytes of its body (`ghp_ABCDEFGHIJK` at the end of a
+  4096-byte excerpt) was shorter than its shape and reached the context
+  verbatim, with `redactions_applied` empty. A value prefix that runs up to
+  a cut (the end of an excerpt at the cap, or an omission line) is now
+  redacted whatever its length, and so are a private key's lines after an
+  omission line and a token-shaped fragment right after one.
+  AI_CONTEXT_SCHEMA.md said truncation could not split a secret; it now
+  describes exactly what is redacted at a cut.
+- **AI redaction covers the common credential forms, in every field.** A
+  value redacted in `argv` stayed in `command.original` (`curl -H
+  "X-Api-Key: ..." --token ...`), and `Authorization: Bearer ...`,
+  `Authorization: Basic ...`, `--token value`, `API_KEY = value`,
+  `{"auth.token": "..."}`, `{"token": 123456789012}`, `token:value`,
+  `token: value, user: bob`, a tab-separated `TOKEN value` and a quoted value
+  on the line after `=` were never redacted. Each is now (the exact shapes are
+  in AI_CONTEXT_SCHEMA.md), an `Authorization`/`Proxy-Authorization` header
+  is redacted whatever patterns are configured, and a context is built in two
+  passes so a value redacted in one field is redacted wherever else it
+  appears, including the report fields the stub echoes.
+- **AI commands validate every report value they read instead of
+  defaulting it.** A mutant with no `backend`, `mode`, `expected_compile`,
+  `operator_stability`, evidence, exit code, diff or test selection, a skipped
+  result with no `skip_reason`, a missing baseline, and a report with no or a
+  foreign `schema_version` were explained with made-up values (`ast`, `Debug`,
+  `compiles`, `stable`, `result skipped`, the build's own versions); a
+  command `status`, `failure_kind` or `phase`, a `mode` or a `backend` outside
+  its enum and an empty `argv[0]` failed as `ZNTL_AI_CONTEXT_INVALID`. A
+  doctest case's mistyped `diagnostics`, `failure_summary` or `block_refs`
+  were read as empty, a mutation report was accepted as a doctest report, a
+  snapshot `match_mode` outside its enum was copied into the prompt, a
+  mistyped snapshot passed `doctest explain` but not `review-snapshot`, and a
+  survivor's `backend_stability` was always `stable`. Each is now
+  `ZNTL_AI_REPORT_INVALID`, in every command that reads the value.
+- **The doctest stub no longer calls a passing case a failure.** `doctest
+  explain` told every case, passing ones included, to "compare the normalized
+  expected and actual output and update the example", and `review-snapshot`
+  said a matched snapshot's output "differ(s)", classifying a passing
+  `contains` match as a `semantic_change` with risk `high`. The wording now
+  follows the case's status and the snapshot's `matched` and `match_mode`: a
+  passing case or matched snapshot needs no update, a failure without a
+  mismatched snapshot is pointed at its command evidence (and is `unclear`,
+  not `doctest_output_mismatch`), a whitespace-only difference is a
+  `formatting_change`, and a mismatch in a mode the stub cannot compare
+  (`regex`, `json`, ...) is `unclear`. AI_PROMPT_CONTRACTS.md lists the rules.
+- **`doctest suggest` and `suggest-missing` look at the project's
+  documentation.** Their context always said the target had no doctests, no
+  headings and no report summary, even with `--input-report`;
+  `suggest-missing` answered about `docs/` with a fixed sentence in a project
+  with no `docs/` at all; and `doctest suggest calc.zig` suggested a doctest
+  for a Zig source. The doctest extractor now runs on the target (or on the
+  public-docs set that exists) to fill `has_doctests`,
+  `executable_case_count`, the headings and the candidates, `report_summary`
+  is the named report's own counts, and each suggestion points at a section
+  that shows an example no doctest runs, by path and line. A target that is
+  not a readable Markdown file, and a `suggest-missing` with no public
+  document to scan, fail with `ZNTL_DOCTEST_DOC_NOT_FOUND`.
+- **A benign report name no longer makes an AI answer invalid.** A source
+  file `src/jailbreak.zig`, a doctest file `docs/jailbreak.md` or a block ref
+  `docs/jailbreak.md:9` holds a word the response screen rejects, so every
+  stub answer that named it failed with `ZNTL_AI_RESPONSE_INVALID`, a code
+  reserved for provider output. A marker that lies wholly inside a report
+  identifier or path the context carries is now the report's text quoted
+  back; one the answer writes itself is still rejected.
+- **AI commands read the report where `run` wrote it.** Without
+  `--input-report`, `explain`, `suggest` and `review-tests` read
+  `zig-out/zentinel/report.json` whatever `report.output_dir` said, so a
+  project with `output_dir = "build/mutation"` got `ZNTL_AI_REPORT_NOT_FOUND`
+  right after a successful `run`. The default is now
+  `<report.output_dir>/report.json`.
+- **An AI report path that is a named pipe fails instead of hanging.** An
+  `--input-report` naming a FIFO blocked the AI command forever in its read,
+  waiting for a writer that never came. The path is now checked before it is
+  opened: anything but a regular file fails at once with
+  `ZNTL_AI_REPORT_UNREADABLE`, like a directory.
+- **The mutation AI context carries the report's evidence.** The context
+  sent no `selected_tests` and no `equivalent_risks` although the report
+  records both, never showed source whatever `ai.source_context_lines` said,
+  gave `review-tests` only the first survivor, and left every field but the
+  excerpts unbounded. It now carries the selected tests (sorted, anonymous
+  tests by their empty name) and the mutant's equivalent risks; the
+  redacted lines around the mutant, read from the project when the file
+  still holds the reported span (`policy` `minimal`, else `none`); and, for
+  `review-tests`, a `review` part with every survivor, a killed example of
+  each survivor operator, and the counts. Every string is cut to 4096 bytes
+  after redaction and every list to 256 items; the gate and the schema
+  enforce both, and an over-long identifier is `ZNTL_AI_REPORT_INVALID`.
+- **Without a config, the AI context names the project, not the tool.** An
+  AI command in a project with no `zentinel.toml` sent `project.name`
+  `zentinel`. It is now the project root directory's name (`example` only
+  when none is available), as for a config that omits `project.name`.
+- **AI enabled without a provider says what is missing.** With
+  `[ai] enabled = true` and no `ai.provider`, an AI command answered
+  "AI assistance is disabled. Enable [ai] in zentinel.toml", although
+  `[ai]` was enabled. It still fails with `ZNTL_AI_DISABLED`, now with
+  "AI assistance is enabled but no provider is selected. Set ai.provider in
+  zentinel.toml or pass --ai-provider."
 
 ### Added
 

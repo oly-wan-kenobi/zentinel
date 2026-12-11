@@ -302,7 +302,9 @@ test "an ambiguous doctest ref does not pick the first match" {
     const a = arena.allocator();
 
     const dup =
-        \\{ "cases": [
+        \\{ "schema_version": "zentinel.doctest.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+        \\  "cases": [
         \\  { "id": "dt_same", "file": "docs/a.md", "line_start": 5, "source_ref": "docs/a.md:5:one", "kind": "cli", "status": "failed" },
         \\  { "id": "dt_same", "file": "docs/a.md", "line_start": 5, "source_ref": "docs/a.md:5:two", "kind": "cli", "status": "passed" },
         \\  { "id": "dt_other", "file": "docs/a.md", "line_start": 9, "source_ref": "docs/a.md:9:one", "kind": "cli", "status": "failed" },
@@ -353,7 +355,7 @@ test "a report named for doctest suggest must load and be a doctest report" {
     const a = arena.allocator();
 
     inline for (.{ dc.Flow.suggest_doctest, dc.Flow.suggest_missing_doctests }) |flow| {
-        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = null, .settings = settings() };
+        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = null, .settings = settings(), .docs = &.{.{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n", .public = true }} };
         // No report requested: fine.
         try expectEqual(@as(u8, 0), (try dc.run(a, input, .json)).exit_code);
         // A valid doctest report: fine.
@@ -529,12 +531,19 @@ test "a redaction made in result.skip_reason is recorded in redactions_applied" 
     const a = arena.allocator();
 
     const skipped =
-        \\{ "mutants": [ {
+        \\{ "schema_version": "zentinel.report.v1",
+        \\  "run": { "zig_version": "0.17.1", "zentinel_version": "0.0.0" },
+        \\  "baseline": { "status": "passed", "commands": [] },
+        \\  "mutants": [ {
         \\  "id": "m_skip", "display_id": 1, "operator": "arithmetic_add_sub", "file": "src/x.zig",
+        \\  "backend": "ast", "backend_stability": "stable", "operator_stability": "stable", "expected_compile": "compiles",
         \\  "span": { "byte_start": 0, "byte_end": 1, "line_start": 1, "column_start": 1, "line_end": 1, "column_end": 2 },
         \\  "original": "+", "replacement": "-", "diff": [],
-        \\  "result": { "status": "skipped", "mode": "Debug", "commands": [], "evidence": {},
-        \\              "skip_reason": "workspace /home/alice/project/.zentinel is locked" }
+        \\  "result": { "status": "skipped", "mode": "Debug", "commands": [], "phase": "mutant",
+        \\              "evidence": { "stdout_excerpt": "", "stderr_excerpt": "", "failure_summary": "" },
+        \\              "skip_reason": "workspace /home/alice/project/.zentinel is locked" },
+        \\  "test_selection": { "strategy": "same_file_then_package", "selected": [] },
+        \\  "advisory": { "equivalent_risks": [], "ai": null }
         \\} ] }
     ;
     const report = try parse(a, skipped);

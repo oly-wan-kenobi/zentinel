@@ -54,9 +54,9 @@ Input:
 
 - deterministic report
 - selected mutant
-- source context
-- test evidence
-- operator metadata
+- source context: the lines around the mutant (`ai.source_context_lines` before and after), read from the project when the file still holds the reported span, and redacted
+- test evidence: the command results and the tests the run selected
+- operator metadata, with the mutant's equivalent risks
 
 Output:
 
@@ -83,10 +83,12 @@ Output:
 
 Input:
 
-- complete deterministic report
-- survivors
-- killed examples for comparison
-- test selection metadata
+- the report's mutant, survivor and killed counts
+- every survivor (the first 256, in report order), and the first survivor in full
+- killed examples for comparison: the first killed mutant of each operator that has a survivor
+- test selection metadata: each listed mutant's selection strategy and selected-test count
+
+The context carries these as `review` (`docs/AI_CONTEXT_SCHEMA.md`, Review Object).
 
 Output:
 

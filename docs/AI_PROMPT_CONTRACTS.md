@@ -276,7 +276,9 @@ The response validator must reject:
 - text containing control characters (anything below `0x20` other than newline and tab, or `0x7f`), which includes ANSI escape sequences
 - target paths outside project-relative paths
 
-Hidden-instruction matching is done on normalized text so it cannot be sidestepped by formatting: ASCII case is ignored, any run of whitespace (including Unicode spaces) matches one marker space, and invisible characters (zero-width spaces and joiners, directional marks, the word joiner, the BOM, the soft hyphen) are skipped. The chat role labels `system:` and `assistant:` are rejected only where a role label can stand — at the start of the text or a line, after an opening quote, bracket, or markup marker, or after sentence punctuation followed by a space — so ordinary prose such as `the type system: ...` or `filesystem: ...` is accepted. Every free-text field is checked, including `evidence_refs[].kind` and `evidence_refs[].ref`.
+Hidden-instruction matching is done on normalized text so it cannot be sidestepped by formatting: ASCII case is ignored, any run of whitespace (including Unicode spaces) matches one marker space, and invisible characters (zero-width spaces and joiners, directional marks, the word joiner, the BOM, the soft hyphen) are skipped. The chat role labels `system:` and `assistant:` are rejected only where a role label can stand — at the start of the text or a line, after an opening quote, bracket, or markup marker, or after sentence punctuation followed by a space — so ordinary prose such as `the type system: ...` or `filesystem: ...` is accepted. Every free-text field is checked, including `evidence_refs[].kind` and `evidence_refs[].ref`. The check is linear in the length of the text, so a response (or a report value it echoes) built from long runs of invisible characters cannot stall it.
+
+An answer may quote the report identifiers and paths its context carries (the values of `id`, `display_id`, `file`, `operator`, `source_ref`, `block_refs`, `expected_block_ref`, `target_file`, `survivor_ref`, `doctest_case_id`, `case_id` and `mutant_id`, as redacted in the context). A marker that lies wholly inside an occurrence of such a value is the report's text, not the answer's, so a file named `src/jailbreak.zig` or a block ref `docs/jailbreak.md:9` does not make the answer invalid. A marker outside every quoted value, or one that only starts or ends inside one, is still rejected, and control characters are rejected wherever they are. Free text from the context (excerpts, diffs, summaries, headings) is never quotable.
 
 Rejected AI output is reported as advisory failure (`ZNTL_AI_RESPONSE_INVALID`) and does not fail the deterministic mutation run unless the user invoked an AI-only command. `ZNTL_AI_RESPONSE_INVALID` is used only for provider output: a malformed report is `ZNTL_AI_REPORT_INVALID`, and a context that fails its validation gate is `ZNTL_AI_CONTEXT_INVALID`.
 
@@ -320,9 +322,15 @@ The stub provider must be sufficient for snapshot tests of AI command output.
 Doctest stub provider mappings are also deterministic and flow-owned:
 
 ```text
-explain_doctest_failure + case_failure -> doctest_output_mismatch
-suggest_doctest + docs_target -> one bounded suggestion for an executable doctest
+explain_doctest_failure + failed case with a mismatched snapshot -> doctest_output_mismatch
+explain_doctest_failure + compile_error or invalid case -> doctest_invalid_example
+explain_doctest_failure + any other case -> unclear
+suggest_doctest + docs_target -> one suggestion at the target's first candidate
 review_snapshot + snapshot_diff -> snapshot-review response using zentinel.ai.doctest.snapshot_review.response.v1
-suggest_missing_doctests + missing_doctests -> one bounded suggestion for the target doc
+suggest_missing_doctests + missing_doctests -> one suggestion per candidate, at most three
 explain_doctest_survivor + doctest_survivor -> doctest_survivor_missing_assertion
 ```
+
+The doctest stub's wording follows the case's deterministic `status` and its snapshot's `matched` and `match_mode`, never a fixed sentence. `explain` describes a `passed` or `expected_compile_error` case as behaving as documented and says no update is needed. It points a `failed` case at comparing the expected and actual output only when the snapshot did not match; a failure without a snapshot, or with a matching one, is pointed at the command evidence and diagnostics. A `timeout`, `skipped`, or `compiler_crash` case is described as having produced no output to compare. `review-snapshot` on a matched snapshot says the output matches and no update is needed (`unclear`, risk `low`). A mismatch in `exact` or `contains` mode is classified from the normalized excerpts: output that appeared or vanished, or text neither excerpt contains, is `semantic_change` (risk `high`); a difference only in whitespace is `formatting_change` (risk `low`); text one excerpt contains, ignoring case, is `wording_change` (risk `medium`). A mismatch in any other mode (`regex`, `json`, `json_subset`, `json_unordered`, `diagnostic`) is `unclear` with risk `unclear`, because the stub does not compare those modes.
+
+The doctest suggestion stub answers from the scanned documentation (`docs/DOCTEST_AI_INTEGRATION.md`, AI Context Shape), never with a fixed target or reason. Each suggestion is one deterministic candidate: its document as `target_file`, its line as `line_hint`, a reason naming the example's language and `path:line` (or saying the document has no executable doctest case), and a block of the candidate's `missing_kind` (`toml config` for `config`, `zig test` for `zig_test` and `mutation`, `bash cli` otherwise). When no scanned document has a candidate, the one suggestion says how many executable cases already exist, that nothing is missing and that the extra example is optional, with `line_hint` `null`.

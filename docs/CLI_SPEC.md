@@ -361,16 +361,16 @@ Only the deterministic `stub` provider has an adapter in this version. Selecting
 
 AI commands load the config exactly like `check` and `run`. Without `--config`, an absent `zentinel.toml` keeps the defaults (AI disabled). A `zentinel.toml` that exists but is invalid or cannot be read is a config error with the config's own `ZNTL_CONFIG_*` code and exit code `2`: the config carries `ai.redact_patterns` and `ai.remote_allowed`, so an AI command never runs with a broken config silently replaced by defaults.
 
-For mutation AI commands, `--input-report <path>` points to a deterministic mutation report and defaults to `zig-out/zentinel/report.json` when omitted. A missing default mutation report is a usage error, not an AI provider error.
+For mutation AI commands, `--input-report <path>` points to a deterministic mutation report and defaults, when omitted, to `<report.output_dir>/report.json` (`zig-out/zentinel/report.json` without a config or with the default `report.output_dir`): the canonical report `run` writes. A report `run` wrote elsewhere with `--output <path>` is named with `--input-report`. A missing default mutation report is a usage error, not an AI provider error.
 
 Report loading failures are distinct, for mutation and doctest AI commands alike, and all exit `2`:
 
 | Condition | Code |
 | --- | --- |
 | The report path does not exist. | `ZNTL_AI_REPORT_NOT_FOUND` |
-| The path exists but cannot be read (a directory, a permission error). | `ZNTL_AI_REPORT_UNREADABLE` |
+| The path exists but cannot be read (a directory, a named pipe or other file that is not a regular file, a permission error). The path is checked before it is opened, so a FIFO fails at once instead of blocking. | `ZNTL_AI_REPORT_UNREADABLE` |
 | The report is larger than the 256 MiB advisory read limit. | `ZNTL_AI_REPORT_TOO_LARGE` |
-| The report is not JSON, lacks the `mutants` / `cases` list, or an entry the command reads has a missing field, a wrong type, a value outside its enum, a non-conforming ID, or control characters in a field that is echoed. | `ZNTL_AI_REPORT_INVALID` |
+| The report is not JSON, is not the report the command reads (a `schema_version` other than `zentinel.report.v1` for `explain`/`suggest`/`review-tests`, or other than `zentinel.doctest.report.v1` for the doctest commands), lacks the `mutants` / `cases` list, or a value the command reads (the run versions, the baseline status, or a field of the selected mutant or case and of its result, commands, evidence, test selection and advisory; an identifier longer than 4096 bytes) is missing, has a wrong type, is outside its enum, breaks a rule the report schema pairs with it (a `failure_kind` that does not fit the command `status`, a `skip_reason` on a status that is not `skipped`), is a non-conforming ID, or holds control characters in a field that is echoed. | `ZNTL_AI_REPORT_INVALID` |
 
 A report problem is never reported as `ZNTL_AI_RESPONSE_INVALID`; that code is reserved for provider output. Report values are validated instead of defaulted: a missing or mistyped field is not replaced by `0`, `""`, or a default status. Text output escapes control characters, so nothing from a report or a provider can drive the terminal.
 
@@ -389,11 +389,11 @@ zentinel doctest explain <case-ref> --input-report doctest-report.json
 
 When `doctest explain` or `doctest review-snapshot` finds nothing at the default path, the `ZNTL_AI_REPORT_NOT_FOUND` error is followed by a `hint:` line on stderr that names this route.
 
-The documentation target of `doctest suggest <doc-path>` and `doctest suggest-missing --file <doc-path>` must be an existing regular file inside the project root; a directory or a missing path fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`. `--file` is valid only with `doctest suggest-missing` and at most once. `doctest suggest-missing` takes no positional argument, and `doctest suggest`, `doctest explain`, and `doctest review-snapshot` reject `--file`; each is a `ZNTL_CLI_INVALID_OPTION` usage error rather than an ignored argument.
+The documentation target of `doctest suggest <doc-path>` and `doctest suggest-missing --file <doc-path>` must be an existing, readable regular Markdown file (`.md` or `.markdown`) inside the project root; a directory, a missing path, an unreadable file, or a file that is not Markdown fails with `ZNTL_DOCTEST_DOC_NOT_FOUND`. Without `--file`, `doctest suggest-missing` scans the default documentation set of `zentinel doctest` (every document of it that exists); when none exists, or one exists but cannot be read, it fails with `ZNTL_DOCTEST_DOC_NOT_FOUND` and a `hint:` line naming the set or the document. `--file` is valid only with `doctest suggest-missing` and at most once. `doctest suggest-missing` takes no positional argument, and `doctest suggest`, `doctest explain`, and `doctest review-snapshot` reject `--file`; each is a `ZNTL_CLI_INVALID_OPTION` usage error rather than an ignored argument.
 
 `<case-ref>` accepts either a durable doctest case ID such as `dt_01hr7p6h0v2fj3drdzt9k2a0xe` or a source ref such as `docs/CLI_SPEC.md:47[:help-output]` resolved against the current extraction or selected doctest report. Doctest source-ref examples are illustrative; executable fixtures must derive source refs from current extraction metadata instead of copying hard-coded line numbers from this document. Source refs resolve only against the case anchor line, which is the first executable or producer block in the grouped case. Lines that point only at secondary expectation blocks must fail with `ZNTL_DOCTEST_CASE_NOT_FOUND` instead of guessing the producer. Source refs are selectors, not durable references, and must not be persisted in reports or AI context as canonical IDs. When a source ref carries a label, the label must match the case: `docs/CLI_SPEC.md:47:help-output` selects only the case whose `source_ref` is exactly that string, and a wrong label fails instead of falling back to the line. The line is plain decimal digits and at least `1`. A ref that matches more than one case in the selected report (duplicate IDs, or two cases anchored at the same line) is ambiguous and fails with `ZNTL_DOCTEST_CASE_NOT_FOUND`; zentinel never picks the first match. The same exactly-one rule applies to `<survivor-ref>` with `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND`.
 
-Doctest AI subcommands are user-facing CLI commands. `zentinel doctest explain <case-ref>` explains a failing doctest case from the selected doctest report. `zentinel doctest suggest <doc-path>` suggests executable examples for one project-relative docs path. `zentinel doctest review-snapshot <case-ref>` summarizes normalized expected/actual snapshot differences from exact `case.result.snapshot` evidence for one report case. `zentinel doctest suggest-missing [--file <doc-path>]` suggests public docs that need executable examples. `zentinel doctest explain-survivor <survivor-ref>` explains a mutation-aware doctest survivor. None of these commands edit documentation, snapshots, or deterministic doctest reports.
+Doctest AI subcommands are user-facing CLI commands. `zentinel doctest explain <case-ref>` explains a failing doctest case from the selected doctest report. `zentinel doctest suggest <doc-path>` suggests executable examples for one project-relative docs path, from that document's own doctests and headings. `zentinel doctest review-snapshot <case-ref>` summarizes normalized expected/actual snapshot differences from exact `case.result.snapshot` evidence for one report case. `zentinel doctest suggest-missing [--file <doc-path>]` suggests the places in the public docs (or the `--file` document) that show an example no doctest runs, or that have no executable example at all. `zentinel doctest explain-survivor <survivor-ref>` explains a mutation-aware doctest survivor. None of these commands edit documentation, snapshots, or deterministic doctest reports.
 
 If AI is disabled, commands fail with a clear message:
 
@@ -402,6 +402,12 @@ AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit prov
 ```
 
 The message is printed on stderr as one diagnostic line with its code, `error[ZNTL_AI_DISABLED]: AI assistance is disabled. Enable [ai] in zentinel.toml or pass an explicit provider.` Every AI command failure has this shape: `error[<CODE>]: <message>`, exit code `2`, and nothing on stdout.
+
+When `[ai] enabled = true` but no provider is selected (`ai.provider` omitted or `disabled`) and no `--ai-provider` is given, AI is on but nothing can answer. The command fails with the same code and a message that names the missing provider instead:
+
+```text
+error[ZNTL_AI_DISABLED]: AI assistance is enabled but no provider is selected. Set ai.provider in zentinel.toml or pass --ai-provider.
+```
 
 AI command failures must not alter deterministic report files.
 

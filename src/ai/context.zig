@@ -17,6 +17,18 @@ const redaction = @import("redaction.zig");
 /// is a secondary structural guard.
 pub const excerpt_limit: usize = 4096;
 
+/// Bound on every other string in a context (a diff or snippet line, a command
+/// line, an argv element, a test name, an equivalent risk): a longer value is
+/// cut at this many UTF-8 bytes once it is redacted, so redaction always sees
+/// the whole value. The gate rejects any string over it (`text_too_long`).
+pub const text_limit: usize = 4096;
+
+/// Bound on every array in a context (diff lines, commands, argv, snippet lines,
+/// selected tests, equivalent risks, review survivors): a builder keeps the
+/// first `list_limit` items in their canonical order. The gate rejects any
+/// longer array (`list_too_long`).
+pub const list_limit: usize = 256;
+
 // --- Typed context model (canonical field order) ---------------------------
 
 pub const Span = struct {
@@ -127,6 +139,35 @@ pub const Project = struct {
     zentinel_version: []const u8,
 };
 
+/// One mutant as a `review_tests` context lists it: enough to cluster
+/// survivors (where, which operator, what changed, which tests ran) without
+/// the full evidence the anchor `mutant`/`result` carry.
+pub const ReviewMutant = struct {
+    id: []const u8,
+    display_id: u32,
+    file: []const u8,
+    line: u32,
+    operator: []const u8,
+    category: []const u8,
+    original: []const u8,
+    replacement: []const u8,
+    selection_reason: []const u8,
+    selected_test_count: u32,
+    equivalent_risks: []const []const u8,
+};
+
+/// The report-wide part of a `review_tests` context: every survivor (up to
+/// `list_limit`, in report order) and, for comparison, a killed mutant of each
+/// operator that has a survivor. The counts cover the whole report, so a
+/// capped list still says how many it left out.
+pub const Review = struct {
+    mutant_count: u32,
+    survivor_count: u32,
+    killed_count: u32,
+    survivors: []const ReviewMutant,
+    killed_examples: []const ReviewMutant,
+};
+
 pub const Context = struct {
     schema_version: []const u8 = "zentinel.ai.context.v1",
     flow: []const u8,
@@ -139,6 +180,27 @@ pub const Context = struct {
     source_context: SourceContext,
     test_context: TestContext,
     operator: Operator,
+    /// Present exactly in a `review_tests` context; omitted (not `null`) in
+    /// every other flow.
+    review: ?Review = null,
+
+    /// Canonical field order, with `review` left out when it is null.
+    pub fn jsonStringify(self: Context, jws: anytype) !void {
+        try jws.beginObject();
+        inline for (@typeInfo(Context).@"struct".field_names) |name| {
+            const v = @field(self, name);
+            if (comptime std.mem.eql(u8, name, "review")) {
+                if (v) |r| {
+                    try jws.objectField(name);
+                    try jws.write(r);
+                }
+            } else {
+                try jws.objectField(name);
+                try jws.write(v);
+            }
+        }
+        try jws.endObject();
+    }
 };
 
 /// Deterministic pretty-printed JSON for a context, in canonical field order.
@@ -156,13 +218,25 @@ pub fn capExcerpt(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) 
     // Back up off any UTF-8 continuation byte (0b10xxxxxx) so we cut on a
     // codepoint boundary.
     while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    // The excerpt is capped after redaction, and a marker can be longer than
+    // the bytes it replaced (`sk-` becomes `[REDACTED]`): never leave half a
+    // marker at the end.
+    for ([_][]const u8{ redaction.marker, redaction.path_marker }) |m| {
+        var at = end -| (m.len - 1);
+        while (at < end) : (at += 1) {
+            if (std.mem.startsWith(u8, text[at..], m)) {
+                end = at;
+                break;
+            }
+        }
+    }
     return arena.dupe(u8, text[0..end]);
 }
 
 /// Redact then cap one evidence excerpt. Fails closed: if redaction cannot be
 /// applied the whole AI flow must abort rather than risk leaking a secret.
 pub fn redactAndCap(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, max_bytes: usize) redaction.Error![]const u8 {
-    const r = try redaction.redact(arena, text, patterns);
+    const r = try redaction.redactExcerpt(arena, text, patterns, max_bytes);
     const np = try redaction.normalizeAbsolutePaths(arena, r.text);
     return capExcerpt(arena, np.text, max_bytes);
 }
@@ -180,9 +254,28 @@ pub const label_secret_value = "secret_value";
 pub const RedactionLog = struct {
     arena: std.mem.Allocator,
     labels: std.ArrayList([]const u8) = .empty,
+    /// Every value a rule redacted, collected by the first pass of a context
+    /// build (`collecting`).
+    found: std.ArrayList(redaction.KnownValue) = .empty,
+    /// The values the first pass collected: the second pass redacts each of them
+    /// wherever it appears, in every field (`withKnown`).
+    known: ?*const redaction.KnownSet = null,
 
     pub fn init(arena: std.mem.Allocator) RedactionLog {
         return .{ .arena = arena };
+    }
+
+    /// A log for the second pass of a context build, or for an answer that
+    /// echoes report fields: every occurrence of a value in `known` is redacted.
+    pub fn withKnown(arena: std.mem.Allocator, known: ?*const redaction.KnownSet) RedactionLog {
+        return .{ .arena = arena, .known = known };
+    }
+
+    /// The values this log's fields redacted, ready for the second pass.
+    pub fn knownSet(self: RedactionLog) std.mem.Allocator.Error!*const redaction.KnownSet {
+        const set = try self.arena.create(redaction.KnownSet);
+        set.* = try redaction.KnownSet.build(self.arena, self.found.items);
+        return set;
     }
 
     fn has(self: RedactionLog, label: []const u8) bool {
@@ -210,8 +303,19 @@ const FieldResult = struct { text: []const u8, open_pem: bool };
 /// absolute path that survives), and so a path-shaped secret value is hidden
 /// whichever rule reaches it. Fails closed like `redact`.
 fn redactLogged(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog, mode: redaction.PathMode) redaction.Error!FieldResult {
-    const r = try redaction.redact(arena, text, patterns);
-    const np = try redaction.normalizeAbsolutePathsMode(arena, r.text, mode);
+    return logRedacted(arena, try redaction.redact(arena, text, patterns), log, mode);
+}
+
+fn logRedacted(arena: std.mem.Allocator, r: redaction.Redacted, log: *RedactionLog, mode: redaction.PathMode) redaction.Error!FieldResult {
+    var text = r.text;
+    try log.found.appendSlice(log.arena, r.values);
+    // A value redacted in any field is redacted here too, wherever it stands.
+    if (log.known) |known| {
+        const k = try known.apply(arena, text);
+        text = k.text;
+        for (k.matched) |v| try log.add(v.pattern orelse label_secret_value);
+    }
+    const np = try redaction.normalizeAbsolutePathsMode(arena, text, mode);
     if (np.changed) try log.add(label_absolute_path);
     for (r.applied) |p| try log.add(p);
     if (r.builtin_matched) try log.add(label_secret_value);
@@ -233,6 +337,29 @@ pub fn redactField(arena: std.mem.Allocator, text: []const u8, patterns: []const
 /// option-glued path (`-I/abs/include`) are all normalized whole.
 pub fn redactTokenField(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const u8 {
     return (try redactLogged(arena, text, patterns, log, .token)).text;
+}
+
+/// Redact an argv array: each element as one value (`redactTokenField`), and
+/// the element after a flag whose name contains a configured label
+/// (`--token`, `--api-key`) whole, since it is that flag's value. A value that
+/// is itself a flag is not one.
+pub fn redactArgv(arena: std.mem.Allocator, argv: []const []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, argv.len);
+    var label: ?[]const u8 = null;
+    for (argv, 0..) |arg, i| {
+        if (label) |l| {
+            if (arg.len > 0 and arg[0] != '-') {
+                out[i] = redaction.marker;
+                try log.add(l);
+                try log.found.append(log.arena, .{ .text = arg, .pattern = l });
+                label = null;
+                continue;
+            }
+        }
+        out[i] = try redactTokenField(arena, arg, patterns, log);
+        label = try redaction.flagLabel(arena, arg, patterns);
+    }
+    return out;
 }
 
 /// Redact every line of a string array (e.g. a `diff` or `mutated_diff`) through
@@ -262,10 +389,38 @@ pub fn redactStrArray(arena: std.mem.Allocator, lines: []const []const u8, patte
     return out;
 }
 
+/// Cut `text` to `text_limit` bytes (`capExcerpt`).
+pub fn capText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (text.len <= text_limit) return text;
+    return capExcerpt(arena, text, text_limit);
+}
+
+/// `redactField`, then `capText`: redaction sees the whole value, so the cut
+/// cannot split a secret.
+pub fn redactCapField(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const u8 {
+    return capText(arena, try redactField(arena, text, patterns, log));
+}
+
+/// `redactTokenField`, then `capText`.
+pub fn redactCapToken(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const u8 {
+    return capText(arena, try redactTokenField(arena, text, patterns, log));
+}
+
+/// `redactStrArray` over at most `list_limit` lines, then `capText` on each.
+pub fn redactCapLines(arena: std.mem.Allocator, lines: []const []const u8, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const []const u8 {
+    const redacted = try redactStrArray(arena, lines[0..@min(lines.len, list_limit)], patterns, log);
+    const out = try arena.alloc([]const u8, redacted.len);
+    for (redacted, out) |line, *o| o.* = try capText(arena, line);
+    return out;
+}
+
 /// Redact + cap one evidence excerpt while recording the redactions into `log`,
-/// so evidence-sourced secrets are reflected in `redactions_applied` too.
+/// so evidence-sourced secrets are reflected in `redactions_applied` too. The
+/// report may already have cut the excerpt (at the `max_bytes` cap, or around
+/// an omission line); `redaction.redactExcerpt` treats each cut as the end of a
+/// value, so a secret the cut split does not leak its head or its tail.
 pub fn redactAndCapLogged(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, max_bytes: usize, log: *RedactionLog) redaction.Error![]const u8 {
-    const r = try redactLogged(arena, text, patterns, log, .text);
+    const r = try logRedacted(arena, try redaction.redactExcerpt(arena, text, patterns, max_bytes), log, .text);
     return capExcerpt(arena, r.text, max_bytes);
 }
 
@@ -293,6 +448,13 @@ pub const Violation = enum {
     /// backstop: a field that skipped normalization, or a path shape the
     /// normalizer missed, stops the flow instead of reaching a provider.
     absolute_path,
+    /// A string is longer than `text_limit` bytes.
+    text_too_long,
+    /// An array has more than `list_limit` items.
+    list_too_long,
+    /// A `review_tests` context without its `review` part, or another flow
+    /// with one.
+    review_rule,
 };
 
 fn asObject(v: std.json.Value) ?std.json.ObjectMap {
@@ -368,6 +530,81 @@ pub fn holdsAbsolutePath(value: std.json.Value) bool {
         } else false,
         else => false,
     };
+}
+
+/// The first bound `value` breaks: a string longer than `text_limit` bytes or an
+/// array of more than `list_limit` items, anywhere inside it.
+pub fn boundViolation(value: std.json.Value) Violation {
+    switch (value) {
+        .string => |s| if (s.len > text_limit) return .text_too_long,
+        .array => |arr| {
+            if (arr.items.len > list_limit) return .list_too_long;
+            for (arr.items) |item| {
+                const v = boundViolation(item);
+                if (v != .ok) return v;
+            }
+        },
+        .object => |obj| for (obj.values()) |item| {
+            const v = boundViolation(item);
+            if (v != .ok) return v;
+        },
+        else => {},
+    }
+    return .ok;
+}
+
+fn arrayItems(v: ?std.json.Value) ?[]std.json.Value {
+    return switch (v orelse return null) {
+        .array => |arr| arr.items,
+        else => null,
+    };
+}
+
+fn allStrings(v: ?std.json.Value) bool {
+    const items = arrayItems(v) orelse return false;
+    for (items) |item| if (asString(item) == null) return false;
+    return true;
+}
+
+/// A `test_context.selected_tests` entry: a non-empty file, a name (empty for
+/// an anonymous `test { }`), and a line of at least 1.
+fn validateSelectedTest(v: std.json.Value) Violation {
+    const t = asObject(v) orelse return .not_object;
+    if (!requireAll(t, &.{ "name", "file", "line" })) return .missing_field;
+    if (fieldStr(t, "name") == null) return .missing_field;
+    if (!minLengthOk(t, "file", 1) or !intAtLeast(t, "line", 1)) return .bad_constraint;
+    if (tokenHoldsAbsolutePath(t, "file")) return .absolute_path;
+    return .ok;
+}
+
+fn validateReviewMutant(v: std.json.Value) Violation {
+    const m = asObject(v) orelse return .not_object;
+    if (!requireAll(m, &.{ "id", "display_id", "file", "line", "operator", "category", "original", "replacement", "selection_reason", "selected_test_count", "equivalent_risks" })) return .missing_field;
+    if (!isMutantId(fieldStr(m, "id") orelse return .bad_constraint)) return .bad_constraint;
+    if (!intAtLeast(m, "display_id", 1) or !intAtLeast(m, "line", 1) or !intAtLeast(m, "selected_test_count", 0)) return .bad_constraint;
+    inline for (.{ "file", "operator", "category", "selection_reason" }) |k| {
+        if (!minLengthOk(m, k, 1)) return .bad_constraint;
+    }
+    if (fieldStr(m, "original") == null or fieldStr(m, "replacement") == null) return .missing_field;
+    if (tokenHoldsAbsolutePath(m, "file")) return .absolute_path;
+    if (!allStrings(m.get("equivalent_risks"))) return .missing_field;
+    return .ok;
+}
+
+fn validateReview(v: std.json.Value) Violation {
+    const r = asObject(v) orelse return .not_object;
+    if (!requireAll(r, &.{ "mutant_count", "survivor_count", "killed_count", "survivors", "killed_examples" })) return .missing_field;
+    inline for (.{ "mutant_count", "survivor_count", "killed_count" }) |k| {
+        if (!intAtLeast(r, k, 0)) return .bad_constraint;
+    }
+    inline for (.{ "survivors", "killed_examples" }) |k| {
+        const items = arrayItems(r.get(k)) orelse return .missing_field;
+        for (items) |item| {
+            const rv = validateReviewMutant(item);
+            if (rv != .ok) return rv;
+        }
+    }
+    return .ok;
 }
 
 /// True when the single-value string `obj[key]` (a file path, a `cwd`) holds an
@@ -522,15 +759,34 @@ pub fn validate(value: std.json.Value) Violation {
     const sc = asObject(obj.get("source_context").?) orelse return .not_object;
     if (!requireAll(sc, &.{ "policy", "language", "before_lines", "after_lines", "snippet", "symbols" })) return .missing_field;
     if (!enumOk(sc, "policy", &.{ "minimal", "none" })) return .bad_enum;
+    // The two policy fields say the same thing, and `none` sends no source.
+    const policy = fieldStr(sc, "policy").?;
+    if (!std.mem.eql(u8, policy, fieldStr(privacy, "source_context_policy").?)) return .bad_constraint;
+    if (!allStrings(sc.get("snippet"))) return .missing_field;
+    if (std.mem.eql(u8, policy, "none") and arrayItems(sc.get("snippet")).?.len != 0) return .bad_constraint;
     if (!enumOk(sc, "language", &.{"zig"})) return .bad_enum;
     const tc = asObject(obj.get("test_context").?) orelse return .not_object;
     if (!requireAll(tc, &.{ "selection_reason", "selected_tests", "baseline_status", "same_file_tests_excluded_from_mutation" })) return .missing_field;
     if (!enumOk(tc, "baseline_status", &.{ "passed", "failed", "unknown" })) return .bad_enum;
     if (!minLengthOk(tc, "selection_reason", 1)) return .bad_constraint;
+    for (arrayItems(tc.get("selected_tests")) orelse return .missing_field) |t| {
+        const tv = validateSelectedTest(t);
+        if (tv != .ok) return tv;
+    }
     const op = asObject(obj.get("operator").?) orelse return .not_object;
     if (!requireAll(op, &.{ "name", "category", "equivalent_risks", "suggested_test_focus" })) return .missing_field;
     // operator.name and operator.category are minLength: 1 in the schema.
     if (!minLengthOk(op, "name", 1) or !minLengthOk(op, "category", 1)) return .bad_constraint;
+    if (!allStrings(op.get("equivalent_risks")) or !allStrings(op.get("suggested_test_focus"))) return .missing_field;
 
-    return .ok;
+    // review: the report-wide survivor list, exactly in a review_tests context.
+    const is_review = std.mem.eql(u8, fieldStr(obj, "flow").?, "review_tests");
+    if (obj.get("review")) |review| {
+        if (!is_review) return .review_rule;
+        const rv = validateReview(review);
+        if (rv != .ok) return rv;
+    } else if (is_review) return .review_rule;
+
+    // Every string and every array is bounded, wherever it is.
+    return boundViolation(value);
 }

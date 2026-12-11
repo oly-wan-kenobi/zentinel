@@ -160,6 +160,7 @@ test "survivor AI context redacts runner command evidence and skip reason" {
         \\    "doctest_case_id": "dt_secret00000000000000000000",
         \\    "mutant_id": "m_secret0000000000000000000000",
         \\    "operator": "comparison_boundary",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["- token ghp_123456789012345678901234567890123456", "+ path /Users/oli/Projects/secret/src/main.zig"],
         \\    "survivor_ref": "ds_secret00000000000000000000",
         \\    "runner_evidence": {
@@ -213,6 +214,7 @@ test "survivor AI context redacts the id/operator fields, not just file/source_r
         \\    "doctest_case_id": "dt_x /Users/victim/dt.pem",
         \\    "mutant_id": "m_x ghp_123456789012345678901234567890123456",
         \\    "operator": "comparison_boundary /Users/victim/op.pem",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["- >=", "+ >"],
         \\    "survivor_ref": "ds_x ghp_123456789012345678901234567890123456",
         \\    "runner_evidence": {
@@ -260,6 +262,7 @@ test "survivor AI rejects unknown runner evidence status and failure kind" {
         \\    "doctest_case_id": "dt_badstatus000000000000000",
         \\    "mutant_id": "m_badstatus0000000000000000",
         \\    "operator": "comparison_boundary",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["- >=", "+ >"],
         \\    "survivor_ref": "ds_badstatus000000000000000",
         \\    "runner_evidence": {
@@ -297,6 +300,7 @@ test "survivor AI rejects unknown runner evidence status and failure kind" {
         \\    "doctest_case_id": "dt_badkind00000000000000000",
         \\    "mutant_id": "m_badkind000000000000000000",
         \\    "operator": "comparison_boundary",
+        \\    "backend_stability": "stable",
         \\    "mutated_diff": ["- >=", "+ >"],
         \\    "survivor_ref": "ds_badkind00000000000000000",
         \\    "runner_evidence": {
