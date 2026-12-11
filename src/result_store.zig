@@ -35,6 +35,13 @@ pub const DiskResultStore = struct {
     /// Allocator backing the bytes returned by `get`; must outlive the read.
     gpa: std.mem.Allocator,
     made_dir: bool = false,
+    /// Hold every `put` in memory until `commit` (or drop them with
+    /// `discard`), for a run whose inputs can only be confirmed unchanged at
+    /// its end (`project.workspace_siblings`, which workspaces read live).
+    defer_writes: bool = false,
+    pending: std.ArrayList(Pending) = .empty,
+
+    const Pending = struct { key: []const u8, bytes: []const u8 };
 
     /// Erase into the core's injected store interface.
     pub fn store(self: *DiskResultStore) run_command.ResultStore {
@@ -64,6 +71,29 @@ pub const DiskResultStore = struct {
         // served by `get` (which refuses oversized entries), so writing it would
         // only waste disk and give a false impression of cache warmth.
         if (bytes.len > max_entry_bytes) return;
+        if (self.defer_writes) {
+            const owned_key = self.gpa.dupe(u8, key) catch return;
+            const owned_bytes = self.gpa.dupe(u8, bytes) catch return;
+            self.pending.append(self.gpa, .{ .key = owned_key, .bytes = owned_bytes }) catch return;
+            return;
+        }
+        self.write(key, bytes);
+    }
+
+    /// Write every deferred entry (see `defer_writes`).
+    pub fn commit(self: *DiskResultStore) void {
+        self.defer_writes = false;
+        for (self.pending.items) |entry| self.write(entry.key, entry.bytes);
+        self.pending.clearRetainingCapacity();
+    }
+
+    /// Drop every deferred entry unwritten (see `defer_writes`).
+    pub fn discard(self: *DiskResultStore) void {
+        self.defer_writes = false;
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn write(self: *DiskResultStore, key: []const u8, bytes: []const u8) void {
         // Create the results dir lazily on first write so an all-hit run (or one
         // that produces no cacheable verdict) touches no filesystem state.
         if (!self.made_dir) {

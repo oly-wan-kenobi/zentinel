@@ -333,6 +333,14 @@ change between minor versions; breaking changes are called out here.
   (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
   now neither copied nor hashed, and the key is computed in the same walk as
   the copy. It also covers each file's executable bit, which the copy keeps.
+- **The cache key covers everything a test reads through a
+  `project.workspace_siblings` link.** Siblings are linked, not copied, but
+  were hashed like a workspace copy, skipping their `zig-out` and anything
+  reached through a symlink: a test reading `../shared/zig-out/...` was served
+  a stale verdict after that file changed. The key now covers the whole
+  sibling tree except `.git` and `.zig-cache` directories, including what its
+  symlinks resolve to, and a run during which a sibling changes stores no
+  results.
 
 ### Added
 

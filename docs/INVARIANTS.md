@@ -118,7 +118,7 @@ When code, tests, or docs cite an invariant, use the exact number, for example:
 
 ## Reports, Cache, and Schemas
 
-**I-013.** Cache keys include every deterministic input that can affect candidates, selected tests, execution, or report output. For what a test can read in its workspace, the key is the digest of the run's snapshot of the project, from which every workspace of the run is copied in one walk with one exclusion list (docs/PERFORMANCE_STRATEGY.md, "What the project hash covers").
+**I-013.** Cache keys include every deterministic input that can affect candidates, selected tests, execution, or report output. For what a test can read in its workspace, the key is the digest of the run's snapshot of the project, from which every workspace of the run is copied in one walk with one exclusion list, plus everything readable through each `project.workspace_siblings` link except `.git` and `.zig-cache` directories; a run whose siblings changed before it ended stores no results (docs/PERFORMANCE_STRATEGY.md, "What the project hash covers").
 - *Rationale.* Reusing stale results is worse than not caching.
 - *Status.* documented.
 - *Enforcement.* Cache-key property tests.

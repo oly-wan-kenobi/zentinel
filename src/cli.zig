@@ -834,29 +834,13 @@ fn mutantRunModesFn(
 /// discovered sources (`run_command.Observation.workspace_inputs_hash`): the
 /// digest of the run's snapshot of the project (`worker_pool.createSnapshot`:
 /// exactly what every workspace is copied from, so the key and the copies agree
-/// by construction), plus the contents of each `project.workspace_siblings`
-/// entry, which workspaces reach through a link.
-fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, cfg: zentinel.config.Config, snapshot_digest: [32]u8) ![]const u8 {
+/// by construction), and the digest of everything readable through the
+/// `project.workspace_siblings` links (`worker_pool.siblingsDigest`).
+fn workspaceInputsHash(gpa: std.mem.Allocator, snapshot_digest: [32]u8, siblings_digest: [32]u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("zentinel.workspace-inputs.v3\n");
     h.update(&snapshot_digest);
-    for (cfg.workspace_siblings) |entry| {
-        h.update("sibling\n");
-        h.update(entry);
-        h.update("\n");
-        // An entry is one directory or one file beside the project root.
-        if (root_dir.openDir(io, entry, .{ .iterate = true })) |opened| {
-            var sibling = opened;
-            defer sibling.close(io);
-            const prefix = try gpa.print("{s}/", .{entry});
-            try zentinel.worker_pool.hashProjectTree(io, gpa, sibling, null, &.{}, prefix, &h);
-        } else |_| {
-            const bytes = try root_dir.readFileAlloc(io, entry, gpa, .unlimited);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-            h.update(&digest);
-        }
-    }
+    h.update(&siblings_digest);
     var out: [32]u8 = undefined;
     h.final(&out);
     return gpa.dupe(u8, &std.fmt.bytesToHex(out, .lower));
@@ -1443,12 +1427,18 @@ fn runRun(
     // not only the mutated sources: tests, build.zig, helpers and sibling trees.
     // If any input cannot be read, the run gets no result cache at all (neither
     // reuse nor persistence) rather than a key that might miss a change.
+    // Siblings are linked, not copied: workspaces read them live, so their
+    // digest is taken now and checked again when the run ends.
+    var siblings_at_start: ?[32]u8 = null;
     if (want_digest) {
-        if (workspaceInputsHash(gpa, io, root_dir, cfg, snapshot.digest)) |digest| {
-            obs.workspace_inputs_hash = digest;
+        var siblings_failure: zentinel.worker_pool.CopyFailure = .{};
+        if (zentinel.worker_pool.siblingsDigest(io, gpa, root_dir, cfg.workspace_siblings, &siblings_failure)) |digest| {
+            siblings_at_start = digest;
+            obs.workspace_inputs_hash = try workspaceInputsHash(gpa, snapshot.digest, digest);
         } else |err| {
             options.no_cache = true;
-            if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs ({s})\n", .{@errorName(err)}) catch {};
+            const at = siblings_failure.path();
+            if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs: {s}: {s}\n", .{ if (at.len != 0) at else "project.workspace_siblings", @errorName(if (at.len != 0) siblings_failure.cause else err) }) catch {};
         }
     }
     const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
@@ -1484,7 +1474,9 @@ fn runRun(
             options.no_cache = true;
             if (!options.quiet) stderr.print("note: result cache disabled: cache.directory {s} leaves the project root through a symlink\n", .{cfg.cache_directory}) catch {};
         } else {
-            result_store = .{ .io = io, .root_dir = root_dir, .dir_path = results_dir_path, .gpa = gpa };
+            // With workspace siblings, results are held back until the end of
+            // the run confirms the siblings did not change meanwhile.
+            result_store = .{ .io = io, .root_dir = root_dir, .dir_path = results_dir_path, .gpa = gpa, .defer_writes = cfg.workspace_siblings.len > 0 };
             options.result_cache = result_store.store();
         }
     }
@@ -1527,6 +1519,24 @@ fn runRun(
     // Observation metadata, like the per-command durations: real in the report,
     // normalized before any comparison (docs/REPORT_FORMAT.md).
     outcome.report.run.duration_ms = elapsedMs(io, run_start_ms);
+
+    // Workspaces read the siblings live, through their links. The results of
+    // this run are stored only if the siblings are still what the key
+    // describes; otherwise some verdicts may come from different content.
+    if (cache_active and result_store.defer_writes) {
+        var unchanged = false;
+        if (siblings_at_start) |before| {
+            if (zentinel.worker_pool.siblingsDigest(io, gpa, root_dir, cfg.workspace_siblings, null)) |after| {
+                unchanged = std.mem.eql(u8, &before, &after);
+            } else |_| {}
+        }
+        if (unchanged) {
+            result_store.commit();
+        } else {
+            result_store.discard();
+            if (!options.quiet) stderr.writeAll("note: a project.workspace_siblings entry changed during the run; its results were not stored in the result cache\n") catch {};
+        }
+    }
 
     if (outcome.report.run.status == .baseline_failed and !options.quiet) {
         const executed = outcome.report.baseline.commands;

@@ -931,6 +931,239 @@ pub fn hashProjectTree(
     td.fold(prefix, hasher);
 }
 
+/// Directories `siblingsDigest` does not read: VCS metadata and Zig's build
+/// cache, which change constantly without being a test input. Everything else a
+/// test can read through a sibling link counts, `zig-out` included.
+const sibling_skipped_dirs = [_][]const u8{ ".git", ".zig-cache" };
+
+/// How many symlinks to a directory outside its sibling `siblingsDigest`
+/// follows inside one another before giving up (a cycle ends here too).
+pub const sibling_link_depth_max = 8;
+
+/// Upper bound on the entries `siblingsDigest` reads for one run. A sibling
+/// with a link to a large tree (a home directory, `/`) stops the hashing, and so
+/// the result cache, instead of the run.
+pub const sibling_entries_max: usize = 1_000_000;
+
+/// Digest of everything a test can read through the run's
+/// `project.workspace_siblings` links. Siblings are linked into the run
+/// container, not copied, so every workspace reads them live: the digest
+/// covers each sibling tree in full -- every regular file's path, content and
+/// executable bit, every directory, every symlink's target and what it resolves
+/// to, every special file's path -- except directories named `.git` or
+/// `.zig-cache` at any depth (`sibling_skipped_dirs`). A symlink that resolves
+/// to a file adds that file's content; one that resolves to a directory outside
+/// its sibling adds that directory's digest, followed at most
+/// `sibling_link_depth_max` levels deep. An entry that cannot be read fails the
+/// digest (recorded in `failure`), and so the result cache for the run: a key
+/// must never miss an input. Because the links are live, the caller re-checks
+/// the digest at the end of the run and stores no result when it changed.
+pub fn siblingsDigest(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    siblings: []const []const u8,
+    failure: ?*CopyFailure,
+) ![32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zentinel.workspace-siblings.v1\n");
+    var budget: usize = sibling_entries_max;
+    var numbuf: [20]u8 = undefined;
+    for (siblings) |entry| {
+        h.update("sibling\n");
+        h.update(std.fmt.bufPrint(&numbuf, "{d}", .{entry.len}) catch unreachable);
+        h.update("\n");
+        h.update(entry);
+        // An entry is one directory or one file beside the project root.
+        const st = root_dir.statFile(io, entry, .{}) catch |err| return failAt(failure, entry, err);
+        switch (st.kind) {
+            .directory => {
+                const dir = root_dir.openDir(io, entry, .{ .iterate = true }) catch |err| return failAt(failure, entry, err);
+                defer dir.close(io);
+                h.update("D");
+                h.update(&(try siblingTreeDigest(io, gpa, dir, entry, 0, &budget, failure)));
+            },
+            .file => {
+                const file = root_dir.openFile(io, entry, .{}) catch |err| return failAt(failure, entry, err);
+                defer file.close(io);
+                h.update("F");
+                h.update(&(fileDigest(io, file) catch |err| return failAt(failure, entry, err)));
+            },
+            else => h.update("S"),
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// SHA-256 of an open file's content.
+fn fileDigest(io: std.Io, file: std.Io.File) ![32]u8 {
+    var content = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const n = try file.readPositional(io, &.{&buf}, offset);
+        if (n == 0) break;
+        content.update(buf[0..n]);
+        offset += n;
+    }
+    var out: [32]u8 = undefined;
+    content.final(&out);
+    return out;
+}
+
+/// The digest of one directory tree read through a sibling link (see
+/// `siblingsDigest`). `display` names `dir` in a failure.
+fn siblingTreeDigest(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    dir: std.Io.Dir,
+    display: []const u8,
+    depth: usize,
+    budget: *usize,
+    failure: ?*CopyFailure,
+) anyerror![32]u8 {
+    const Item = struct {
+        path: []const u8,
+        tag: u8,
+        target: []const u8 = "",
+        content: ?[32]u8 = null,
+    };
+    var items: std.ArrayList(Item) = .empty;
+    defer {
+        for (items.items) |item| {
+            gpa.free(item.path);
+            gpa.free(item.target);
+        }
+        items.deinit(gpa);
+    }
+    const Frame = struct { dir: std.Io.Dir, iter: std.Io.Dir.Iterator, path_len: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    var path: std.ArrayList(u8) = .empty;
+    defer {
+        for (stack.items) |frame| frame.dir.close(io);
+        stack.deinit(gpa);
+        path.deinit(gpa);
+    }
+    var where: std.ArrayList(u8) = .empty;
+    defer where.deinit(gpa);
+    {
+        const root = dir.openDir(io, ".", .{ .iterate = true }) catch |err| return failAt(failure, display, err);
+        stack.append(gpa, .{ .dir = root, .iter = root.iterate(), .path_len = 0 }) catch |err| {
+            root.close(io);
+            return err;
+        };
+    }
+    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const maybe = top.iter.next(io) catch |err| {
+            where.clearRetainingCapacity();
+            try where.print(gpa, "{s}/{s}", .{ display, path.items[0..top.path_len] });
+            return failAt(failure, where.items, err);
+        };
+        const raw = maybe orelse {
+            const done = stack.pop().?;
+            done.dir.close(io);
+            continue;
+        };
+        path.shrinkRetainingCapacity(top.path_len);
+        if (top.path_len != 0) try path.append(gpa, '/');
+        try path.appendSlice(gpa, raw.name);
+        const rel = path.items;
+        where.clearRetainingCapacity();
+        try where.print(gpa, "{s}/{s}", .{ display, rel });
+        if (budget.* == 0) return failAt(failure, where.items, error.SiblingTreeTooLarge);
+        budget.* -= 1;
+        const kind = effectiveKind(io, top.dir, raw.name, raw.kind) catch |err| return failAt(failure, where.items, err);
+        var item: Item = .{ .path = "", .tag = 'S' };
+        switch (kind) {
+            .directory => {
+                var skipped = false;
+                for (sibling_skipped_dirs) |name| {
+                    if (std.mem.eql(u8, raw.name, name)) skipped = true;
+                }
+                if (skipped) continue;
+                const sub = top.dir.openDir(io, raw.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| return failAt(failure, where.items, err);
+                stack.append(gpa, .{ .dir = sub, .iter = sub.iterate(), .path_len = path.items.len }) catch |err| {
+                    sub.close(io);
+                    return err;
+                };
+                item.tag = 'D';
+            },
+            .file => {
+                const file = top.dir.openFile(io, raw.name, .{ .follow_symlinks = false }) catch |err| return failAt(failure, where.items, err);
+                defer file.close(io);
+                const st = file.stat(io) catch |err| return failAt(failure, where.items, err);
+                item.tag = if (isExecutable(st.permissions)) 'X' else 'F';
+                item.content = fileDigest(io, file) catch |err| return failAt(failure, where.items, err);
+            },
+            .sym_link => {
+                const len = top.dir.readLink(io, raw.name, &link_buf) catch |err| return failAt(failure, where.items, err);
+                const target = link_buf[0..len];
+                item.tag = 'L';
+                item.target = target;
+                // What a test reads through the link: a file's content, or a
+                // directory outside this tree. A link that stays inside the
+                // tree is covered where its target is hashed; a dangling link
+                // reads nothing.
+                if (top.dir.statFile(io, raw.name, .{})) |resolved| switch (resolved.kind) {
+                    .file => {
+                        const file = top.dir.openFile(io, raw.name, .{}) catch |err| return failAt(failure, where.items, err);
+                        defer file.close(io);
+                        item.content = fileDigest(io, file) catch |err| return failAt(failure, where.items, err);
+                    },
+                    .directory => if (linkSkipReason(rel, target) != null) {
+                        if (depth + 1 > sibling_link_depth_max) return failAt(failure, where.items, error.SymLinkLoop);
+                        const sub = top.dir.openDir(io, raw.name, .{ .iterate = true }) catch |err| return failAt(failure, where.items, err);
+                        defer sub.close(io);
+                        const nested = try gpa.dupe(u8, where.items);
+                        defer gpa.free(nested);
+                        item.content = try siblingTreeDigest(io, gpa, sub, nested, depth + 1, budget, failure);
+                    },
+                    else => {},
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return failAt(failure, where.items, err),
+                }
+            },
+            else => {},
+        }
+        // `raw.name` may have moved with the stack; only `rel` is used below.
+        const owned = try gpa.dupe(u8, rel);
+        errdefer gpa.free(owned);
+        const owned_target = try gpa.dupe(u8, item.target);
+        errdefer gpa.free(owned_target);
+        item.path = owned;
+        item.target = owned_target;
+        try items.append(gpa, item);
+    }
+    std.mem.sort(Item, items.items, {}, struct {
+        fn lessThan(_: void, a: Item, b: Item) bool {
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
+    }.lessThan);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var numbuf: [20]u8 = undefined;
+    for (items.items) |item| {
+        h.update(&[_]u8{item.tag});
+        h.update(std.fmt.bufPrint(&numbuf, "{d}", .{item.path.len}) catch unreachable);
+        h.update("\n");
+        h.update(item.path);
+        h.update(std.fmt.bufPrint(&numbuf, "{d}", .{item.target.len}) catch unreachable);
+        h.update("\n");
+        h.update(item.target);
+        if (item.content) |content| {
+            h.update("+");
+            h.update(&content);
+        } else h.update("-");
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 /// Leaf name of a run's snapshot of the project (`createSnapshot`). Mutant ids
 /// are `m_...`, so it cannot collide with a per-mutant workspace.
 pub const snapshot_name = "snapshot";

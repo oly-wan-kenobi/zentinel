@@ -2092,3 +2092,94 @@ test "regression: a report written with --output inside the project does not def
     const bytes = try tmp.dir.readFileAlloc(io, "ci.json", a, read_limit);
     try expect(std.mem.find(u8, bytes, "\"hits\": 1") != null);
 }
+
+/// A project whose suite reads `../shared/zig-out/mode` through
+/// `project.workspace_siblings`: in `strict` mode it checks the source, so the
+/// one `+` -> `-` mutant is killed; otherwise it passes, and the mutant survives.
+fn writeSiblingProject(a: std.mem.Allocator, io: std.Io, repo: std.Io.Dir, script_tail: []const u8) !void {
+    try repo.createDirPath(io, "shared/zig-out");
+    try repo.createDirPath(io, "proj");
+    var proj = try repo.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try writeScriptProject(a, io, proj, try a.print(
+        \\if [ "$(cat ../shared/zig-out/mode)" = strict ]; then grep -q "a + b" src/calc.zig || exit 1; fi
+        \\{s}
+        \\exit 0
+        \\
+    , .{script_tail}), 30000);
+    try proj.writeFile(io, .{ .sub_path = "zentinel.toml", .data =
+        \\[project]
+        \\name = "siblings"
+        \\workspace_siblings = ["../shared"]
+        \\
+        \\[mutators]
+        \\enabled = ["arithmetic_add_sub"]
+        \\
+        \\[test]
+        \\commands = ["sh tools/check.sh"]
+        \\selection = "all"
+        \\
+    });
+}
+
+fn runSiblingProject(a: std.mem.Allocator, io: std.Io, repo: std.Io.Dir) !std.json.Value {
+    var proj = try repo.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run" },
+        .cwd = .{ .dir = proj },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 0);
+    const bytes = try proj.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit);
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+}
+
+fn cacheHits(report: std.json.Value) i64 {
+    return report.object.get("diagnostics").?.object.get("cache").?.object.get("hits").?.integer;
+}
+
+// The key hashed a workspace sibling the way a workspace copy is made, skipping
+// its `zig-out`, but the sibling is linked, not copied: a test reads all of it.
+test "regression: a change under a workspace sibling's zig-out invalidates the cached verdict" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeSiblingProject(a, io, tmp.dir, "");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "lax\n" });
+    try expectEqualStrings("survived", try onlyMutantStatus(try runSiblingProject(a, io, tmp.dir)));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "strict\n" });
+    const strict = try runSiblingProject(a, io, tmp.dir);
+    try expectEqualStrings("killed", try onlyMutantStatus(strict));
+    try expectEqual(@as(i64, 0), cacheHits(strict));
+}
+
+// Workspaces read a sibling live, so a sibling that changes during a run makes
+// its verdicts come from content the key, taken at the start, does not
+// describe. Such a run stores nothing.
+test "regression: a run during which a workspace sibling changes stores no results" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Every command run appends to a file in the sibling.
+    try writeSiblingProject(a, io, tmp.dir, "echo ran >> ../shared/runs.log");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/zig-out/mode", .data = "lax\n" });
+    _ = try runSiblingProject(a, io, tmp.dir);
+
+    // The sibling is back to the state the first run started from, so a stored
+    // verdict would be served under the same key.
+    try tmp.dir.deleteFile(io, "shared/runs.log");
+    try expectEqual(@as(i64, 0), cacheHits(try runSiblingProject(a, io, tmp.dir)));
+}

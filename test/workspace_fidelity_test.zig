@@ -440,3 +440,75 @@ test "the run snapshot keeps a file's executable bit, and the key covers it" {
     try expect(st.permissions.toMode() & 0o111 != 0);
     try expect(!std.mem.eql(u8, &plain.digest, &executable.digest));
 }
+
+// --- Workspace siblings: the key covers what a test reads through the link -----
+
+fn siblingDigest(io: std.Io, a: std.mem.Allocator, root: std.Io.Dir) ![32]u8 {
+    return wp.siblingsDigest(io, a, root, &.{"../shared"}, null);
+}
+
+test "regression: the sibling digest covers everything a test can read through the link" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/proj");
+    try tmp.dir.createDirPath(io, "repo/shared/zig-out");
+    try tmp.dir.createDirPath(io, "repo/shared/.zig-cache");
+    try tmp.dir.createDirPath(io, "repo/shared/.git");
+    try tmp.dir.createDirPath(io, "repo/elsewhere");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/build.zig", .data = "b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/zig-out/n.txt", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.zig-cache/h", .data = "c\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.git/HEAD", .data = "ref\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/elsewhere/v.txt", .data = "v\n" });
+    try tmp.dir.symLink(io, "../elsewhere", "repo/shared/data", .{ .is_directory = true });
+    var root = try tmp.dir.openDir(io, "repo/proj", .{ .iterate = true });
+    defer root.close(io);
+
+    const base = try siblingDigest(io, a, root);
+    try expectEqual(base, try siblingDigest(io, a, root));
+
+    // `zig-out` of a sibling is read through the link like any other file; the
+    // digest used to skip it, so editing it served a stale verdict.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/zig-out/n.txt", .data = "2\n" });
+    const zig_out = try siblingDigest(io, a, root);
+    try expect(!std.mem.eql(u8, &base, &zig_out));
+
+    // A directory a sibling links to outside itself is read through the link too.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/elsewhere/v.txt", .data = "w\n" });
+    const followed = try siblingDigest(io, a, root);
+    try expect(!std.mem.eql(u8, &zig_out, &followed));
+
+    // `.git` and `.zig-cache` are the documented exceptions.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.zig-cache/h", .data = "d\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/shared/.git/HEAD", .data = "other\n" });
+    try expectEqual(followed, try siblingDigest(io, a, root));
+}
+
+test "a sibling link cycle stops the sibling digest instead of looping" {
+    if (!symlinks_available) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/proj");
+    try tmp.dir.createDirPath(io, "repo/shared");
+    try tmp.dir.createDirPath(io, "repo/loop");
+    // shared/out -> ../loop, loop/back -> ../shared: each leaves its tree.
+    try tmp.dir.symLink(io, "../loop", "repo/shared/out", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../shared", "repo/loop/back", .{ .is_directory = true });
+    var root = try tmp.dir.openDir(io, "repo/proj", .{ .iterate = true });
+    defer root.close(io);
+
+    var failure: wp.CopyFailure = .{};
+    try std.testing.expectError(error.SymLinkLoop, wp.siblingsDigest(io, a, root, &.{"../shared"}, &failure));
+    try expect(std.mem.startsWith(u8, failure.path(), "../shared/out"));
+}

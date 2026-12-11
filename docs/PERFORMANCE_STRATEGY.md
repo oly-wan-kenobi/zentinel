@@ -43,6 +43,14 @@ Left out of the snapshot, and therefore of every workspace and of the key:
 
 A file saved while a run is going (an editor, a `git checkout`) reaches no workspace of that run and does not change its key: the run tests, and caches, the tree it started with.
 
+`project.workspace_siblings` entries are not part of the snapshot: they are linked beside every workspace, never copied, so tests read them live. The key therefore covers everything a test can read through such a link:
+
+- every file of the sibling tree (path, content, executable bit), every directory, every symlink's target, and every special file's path, `zig-out` included. The only directories left out are those named `.git` or `.zig-cache`, at any depth: VCS metadata and Zig's build cache, which change on every build without being test inputs;
+- for a symlink inside a sibling, also what it resolves to: a file's content, or, for a directory outside the sibling, that directory's tree, followed at most 8 links deep;
+- a sibling that is a single file: its content.
+
+An entry that cannot be read, a link cycle, or more than 1,000,000 entries in all disables the result cache for the run, with a stderr note naming the path. Because siblings are read live, a run takes their digest at its start and again at its end, and stores none of its results when it changed in between (a stderr note says so); the results of the next run with unchanged siblings are stored as usual.
+
 Cache keys use `backend_version` values such as `ast.v1.zig-0.17.1` rather than a loose backend name when backend mapping, patch generation, or Zig coupling can affect observable results.
 
 Cache entries may store:

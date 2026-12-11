@@ -160,7 +160,8 @@ Mitigations that exist now:
 - The result cache skips unchanged mutants on re-runs (single-mode runs). A
   mutant is re-run whenever anything its workspace can see changes, including
   tests and build files: the key is the digest of the snapshot of the project
-  that every workspace of a run is copied from. zentinel's own outputs
+  that every workspace of a run is copied from, plus everything readable
+  through a `project.workspace_siblings` link. zentinel's own outputs
   (`cache.directory`, `report.output_dir`, `--output`) are neither copied nor
   hashed, and edits made while a run is going reach neither its workspaces nor
   its key. Details in
