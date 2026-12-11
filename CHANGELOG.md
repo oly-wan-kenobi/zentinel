@@ -333,6 +333,20 @@ change between minor versions; breaking changes are called out here.
   (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
   now neither copied nor hashed, and the key is computed in the same walk as
   the copy. It also covers each file's executable bit, which the copy keeps.
+- **An unreadable file or directory no longer stops a run.** One entry the
+  process may not read anywhere in the project stopped `run` with exit `4` and
+  a bare `AccessDenied`. Outside the sources it is now left out of every
+  workspace copy, with a stderr warning naming it; an unreadable source still
+  stops the run, with `ZNTL_SOURCE_READ_FAILED` naming it.
+- **Workspace copies keep entries whose kind the filesystem does not report.**
+  On filesystems that return every directory entry as of unknown type (XFS
+  without `ftype`, some FUSE and network filesystems) the copy dropped every
+  file; such an entry is now statted and copied as what it is.
+- **The workspace-only baseline note names `project.workspace_siblings`.** The
+  hint for inputs beside the project root was printed only when the copy left
+  nothing out, which never happened: zentinel's own root `.zig-cache` was
+  always listed. That directory is no longer listed, and the hint is always
+  printed.
 - **A read-only source file is mutated like any other.** Workspace copies
   keep each file's permissions, and the patched bytes were written by opening
   the copy for writing, so every mutant of a read-only (`0444`) source was

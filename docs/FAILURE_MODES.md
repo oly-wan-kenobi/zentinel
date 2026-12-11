@@ -104,7 +104,7 @@ Each failure mode has:
 
 **F-013. Baseline failed**
 - *Phase.* Runner.
-- *Expected outcome.* Mutation execution stops and report records baseline failure. The baseline runs in an unmutated workspace copy, so this includes a suite that passes in the project root but not in a copy of it (it depends on something a copy leaves out, see `docs/SANDBOX_SECURITY.md` Workspace Policy); stderr then states that the command passes in the project root and lists what was not copied, because otherwise every mutant would fail for that reason and be counted as killed.
+- *Expected outcome.* Mutation execution stops and report records baseline failure. The baseline runs in an unmutated workspace copy, so this includes a suite that passes in the project root but not in a copy of it (it depends on something a copy leaves out, see `docs/SANDBOX_SECURITY.md` Workspace Policy); stderr then states that the command passes in the project root, lists what was not copied (zentinel's own root `.zig-cache` aside), and points at `project.workspace_siblings` for inputs beside the root, because otherwise every mutant would fail for that reason and be counted as killed.
 - *Code/status.* `ZNTL_RUNNER_BASELINE_FAILED`, run-level `baseline_failed`.
 - *Invariants stressed.* I-001.
 - *Required test surface.* Runner baseline-failure fixture; real-binary test of a suite that passes only outside a workspace copy.

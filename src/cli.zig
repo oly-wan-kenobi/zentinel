@@ -666,16 +666,18 @@ fn explainWorkspaceOnlyFailure(
         \\
     , .{failed.command.original});
     if (skips.total == 0) {
-        try stderr.writeAll("note: nothing inside the project root was left out of the copy; inputs beside the root need `project.workspace_siblings`, and inputs under `.zig-cache`/`zig-out` are never copied.\n");
-        return;
+        try stderr.writeAll("note: nothing inside the project root was left out of the copy.\n");
+    } else {
+        try stderr.print("note: {d} project {s} not copied into workspaces:\n", .{ skips.total, if (skips.total == 1) "entry is" else "entries are" });
+        for (skips.sorted()) |entry| {
+            try stderr.print("note:   {s} ({s})\n", .{ entry.path, entry.reason.describe() });
+        }
+        if (skips.total > skips.entries.items.len) {
+            try stderr.print("note:   ... and {d} more\n", .{skips.total - skips.entries.items.len});
+        }
     }
-    try stderr.print("note: {d} project {s} not copied into workspaces:\n", .{ skips.total, if (skips.total == 1) "entry is" else "entries are" });
-    for (skips.sorted()) |entry| {
-        try stderr.print("note:   {s} ({s})\n", .{ entry.path, entry.reason.describe() });
-    }
-    if (skips.total > skips.entries.items.len) {
-        try stderr.print("note:   ... and {d} more\n", .{skips.total - skips.entries.items.len});
-    }
+    // Whatever was left out inside the root, an input beside it is a cause too.
+    try stderr.writeAll("note: a workspace holds a copy of the project root only: an input beside the root reaches it only through `project.workspace_siblings`, and `.zig-cache`, `zig-out` and `.git` directories are never copied.\n");
 }
 
 /// A placeholder executor for paths where the deterministic runner returns
@@ -1159,9 +1161,11 @@ fn intersectScope(gpa: std.mem.Allocator, changed: []const []const u8, sources: 
 }
 
 /// Whether `path` is one of `paths`.
-fn containsPath(paths: []const []const u8, path: []const u8) bool {
+/// Whether `at` is one of `paths` or a directory holding one of them.
+fn holdsPath(paths: []const []const u8, at: []const u8) bool {
     for (paths) |p| {
-        if (std.mem.eql(u8, p, path)) return true;
+        if (std.mem.eql(u8, p, at)) return true;
+        if (p.len > at.len and std.mem.startsWith(u8, p, at) and p[at.len] == '/') return true;
     }
     return false;
 }
@@ -1430,16 +1434,18 @@ fn runRun(
     const want_digest = !options.no_cache and cfg.cache_enabled;
     var copy_skips: zentinel.worker_pool.CopySkips = .{};
     var snapshot_failure: zentinel.worker_pool.CopyFailure = .{};
+    var unreadable: zentinel.worker_pool.CopySkips = .{};
     const snapshot = zentinel.worker_pool.createSnapshot(io, gpa, root_dir, rt.run_id, cfg.workspace_siblings, .{
         .output_dirs = &output_dirs,
         .output_files = output_files,
         .required = discovered,
         .digest = want_digest,
         .skips = &copy_skips,
+        .unreadable = &unreadable,
         .failure = &snapshot_failure,
     }) catch |err| {
         const at = snapshot_failure.path();
-        if (at.len != 0 and containsPath(discovered, at)) {
+        if (at.len != 0 and holdsPath(discovered, at)) {
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ at, @errorName(snapshot_failure.cause) });
             return 2;
         }
@@ -1451,6 +1457,14 @@ fn runRun(
         return 4;
     };
     rt.snapshot_dir = snapshot.dir;
+    // Left out of every workspace: a test that needs one fails the baseline,
+    // whose note then lists it again (docs/SANDBOX_SECURITY.md).
+    for (unreadable.sorted()) |entry| {
+        try stderr.print("warning: {s} is not readable; it is left out of every workspace copy\n", .{entry.path});
+    }
+    if (unreadable.total > unreadable.entries.items.len) {
+        try stderr.print("warning: ... and {d} more unreadable project entries are left out\n", .{unreadable.total - unreadable.entries.items.len});
+    }
     // Closed before the container is removed (the success path closes it itself).
     var snapshot_open = true;
     defer if (snapshot_open) snapshot.dir.close(io);

@@ -389,6 +389,9 @@ pub const SkipReason = enum {
     escaping_symlink,
     /// Neither a regular file, a directory nor a symlink (socket, FIFO, device).
     special_file,
+    /// A file or directory this process may not read (not a discovered
+    /// source, whose unreadability fails the run instead).
+    unreadable,
 
     pub fn describe(reason: SkipReason) []const u8 {
         return switch (reason) {
@@ -396,6 +399,7 @@ pub const SkipReason = enum {
             .absolute_symlink => "symlink with an absolute target",
             .escaping_symlink => "symlink to a path outside the project root",
             .special_file => "not a regular file",
+            .unreadable => "not readable",
         };
     }
 };
@@ -411,6 +415,9 @@ pub const CopySkips = struct {
     total: usize = 0,
 
     fn note(skips: *CopySkips, gpa: std.mem.Allocator, path: []const u8, reason: SkipReason) std.mem.Allocator.Error!void {
+        // The root `.zig-cache` holds the run's own workspaces, so it is there
+        // in every run: listing it would explain nothing.
+        if (std.mem.eql(u8, path, ".zig-cache")) return;
         skips.total += 1;
         if (skips.entries.items.len >= max_recorded) return;
         try skips.entries.append(gpa, .{ .path = try gpa.dupe(u8, path), .reason = reason });
@@ -681,18 +688,25 @@ fn copyRegular(
     const src_file = try entry.parent.openFile(io, entry.name, .{ .follow_symlinks = false });
     defer src_file.close(io);
     const st = try src_file.stat(io);
-    var atomic = try dst.createFileAtomic(io, rel, .{ .permissions = st.permissions, .make_path = true, .replace = true });
+    var atomic = dst.createFileAtomic(io, rel, .{ .permissions = st.permissions, .make_path = true, .replace = true }) catch |err| return destinationError(err);
     defer atomic.deinit(io);
     var offset: u64 = 0;
     while (true) {
         const n = try src_file.readPositional(io, &.{buf}, offset);
         if (n == 0) break;
         if (content) |h| h.update(buf[0..n]);
-        try atomic.file.writePositionalAll(io, buf[0..n], offset);
+        atomic.file.writePositionalAll(io, buf[0..n], offset) catch |err| return destinationError(err);
         offset += n;
     }
-    try atomic.replace(io);
+    atomic.replace(io) catch |err| return destinationError(err);
     return st.permissions;
+}
+
+/// A failure to write the copy. An access error there is about the workspace,
+/// not about the source, so it must not read as an unreadable source entry
+/// (which a walk may skip): it is reported as `error.WorkspaceNotWritable`.
+fn destinationError(err: anyerror) anyerror {
+    return if (isAccessError(err)) error.WorkspaceNotWritable else err;
 }
 
 /// Whether permissions mark a file executable (POSIX only; Windows has no
@@ -1198,6 +1212,11 @@ pub const SnapshotOptions = struct {
     digest: bool = true,
     /// Receives what the snapshot left out, which every workspace then lacks.
     skips: ?*CopySkips = null,
+    /// Receives, in addition, each file or directory left out because this
+    /// process may not read it, so the caller can warn about each one. An
+    /// unreadable `required` path, or a directory holding one, fails the
+    /// snapshot instead.
+    unreadable: ?*CopySkips = null,
     /// Receives the path and cause when the snapshot fails.
     failure: ?*CopyFailure = null,
 };
@@ -1258,6 +1277,8 @@ pub fn createSnapshot(
         dst: std.Io.Dir,
         td: *TreeDigest,
         skips: ?*CopySkips,
+        unreadable_list: ?*CopySkips,
+        required: *const std.StringHashMapUnmanaged(void),
         buf: []u8,
         digest: bool,
         fn file(self: @This(), e: WalkEntry) !void {
@@ -1279,8 +1300,17 @@ pub fn createSnapshot(
         fn skipped(self: @This(), path: []const u8, reason: SkipReason) !void {
             if (self.skips) |list| try list.note(self.gpa, path, reason);
         }
-        fn unreadable(_: @This(), _: WalkEntry, _: std.Io.File.Kind, err: anyerror) !void {
-            return err;
+        /// Not in the snapshot, so in no workspace and not in the key: a test
+        /// could not read it in the project either. A source that cannot be
+        /// read cannot be mutated, so that fails the run.
+        fn unreadable(self: @This(), e: WalkEntry, kind: std.Io.File.Kind, err: anyerror) !void {
+            if (self.required.contains(e.path)) return err;
+            if (kind == .directory) {
+                var it = self.required.keyIterator();
+                while (it.next()) |kept| if (isBeneath(kept.*, e.path)) return err;
+            }
+            if (self.skips) |list| try list.note(self.gpa, e.path, .unreadable);
+            if (self.unreadable_list) |list| try list.note(self.gpa, e.path, .unreadable);
         }
     };
     try walkCopyable(io, arena, root_dir, rules, Snapshotter{
@@ -1289,6 +1319,8 @@ pub fn createSnapshot(
         .dst = snap_dir,
         .td = &td,
         .skips = options.skips,
+        .unreadable_list = options.unreadable,
+        .required = &required,
         .buf = buf,
         .digest = options.digest,
     });

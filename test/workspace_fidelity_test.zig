@@ -468,6 +468,26 @@ test "a patched file keeps its permissions in the mutant workspace, the read-onl
     try expectEqualStrings("pub const x = 1;\n", try snapshot.dir.readFileAlloc(io, "src/main.zig", a, .limited(64)));
 }
 
+// Some filesystems (XFS without ftype, some FUSE and network filesystems)
+// report every entry's kind as unknown. The walk dropped such entries, so a
+// workspace copy of a project there was empty.
+test "an entry whose kind the filesystem does not report is statted, not dropped" {
+    if (!symlinks_available) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.txt", .data = "x" });
+    try tmp.dir.symLink(io, "sub", "link", .{});
+
+    try expectEqual(std.Io.File.Kind.directory, try wp.effectiveKind(io, tmp.dir, "sub", .unknown));
+    try expectEqual(std.Io.File.Kind.file, try wp.effectiveKind(io, tmp.dir, "file.txt", .unknown));
+    // A link is reported as a link, never followed.
+    try expectEqual(std.Io.File.Kind.sym_link, try wp.effectiveKind(io, tmp.dir, "link", .unknown));
+    // A reported kind is taken as is.
+    try expectEqual(std.Io.File.Kind.file, try wp.effectiveKind(io, tmp.dir, "sub", .file));
+}
+
 // --- Workspace siblings: the key covers what a test reads through the link -----
 
 fn siblingDigest(io: std.Io, a: std.mem.Allocator, root: std.Io.Dir) ![32]u8 {

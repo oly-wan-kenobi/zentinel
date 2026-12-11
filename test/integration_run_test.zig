@@ -2307,3 +2307,79 @@ test "regression: a read-only source is mutated in its workspace copy, not repor
     try expectEqual(@as(u8, 0), run.exit_code);
     try expectEqualStrings("killed", try onlyMutantStatus(run.report));
 }
+
+// One unreadable file or directory anywhere in the project stopped the run
+// with exit 4 and a bare `AccessDenied`. Outside the sources it is now left
+// out, with a warning naming it; a test that needs it fails the baseline.
+test "regression: an unreadable file or directory outside the sources is left out with a warning naming it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    const none = std.Io.File.Permissions.fromMode(0);
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/private.txt", .data = "secret\n" });
+    try tmp.dir.setFilePermissions(io, "docs/private.txt", none, .{});
+    try tmp.dir.createDirPath(io, "locked/inner");
+    try tmp.dir.setFilePermissions(io, "locked", none, .{});
+    defer tmp.dir.setFilePermissions(io, "locked", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+    const run = try runProjectAs(a, io, tmp.dir, prefix);
+    try expectEqual(@as(u8, 0), run.exit_code);
+    try expectEqualStrings("survived", try onlyMutantStatus(run.report));
+    try expect(std.mem.indexOf(u8, run.stderr, "warning: docs/private.txt is not readable") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "warning: locked is not readable") != null);
+}
+
+test "an unreadable source stops the run with a coded error naming it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX permissions and shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prefix = (try permissionsEnforcedPrefix(io, tmp.dir)) orelse return error.SkipZigTest;
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    try tmp.dir.setFilePermissions(io, "src/calc.zig", std.Io.File.Permissions.fromMode(0), .{});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, prefix);
+    try argv.appendSlice(a, &.{ try exePath(a), "run" });
+    const result = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .dir = tmp.dir }, .stdout_limit = read_limit, .stderr_limit = read_limit });
+    try expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try expect(std.mem.indexOf(u8, result.stderr, "ZNTL_SOURCE_READ_FAILED") != null);
+    try expect(std.mem.indexOf(u8, result.stderr, "src/calc.zig") != null);
+}
+
+// The hint that names `project.workspace_siblings` was printed only when the
+// copy left nothing out, which never happened: the root `.zig-cache` holding
+// the run's own workspaces was always listed as left out instead.
+test "regression: a test that reads beside the project root is pointed at project.workspace_siblings" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "beside.txt", .data = "7\n" });
+    try tmp.dir.createDirPath(io, "proj");
+    var proj = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer proj.close(io);
+    try writeScriptProject(a, io, proj, "test -f ../beside.txt || exit 1\n", 30000);
+
+    const run = try runProjectIn(a, io, proj);
+    try expectEqual(@as(u8, 3), run.exit_code);
+    try expect(std.mem.indexOf(u8, run.stderr, "passes in the project root but fails in an unmutated workspace copy") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "nothing inside the project root was left out of the copy") != null);
+    try expect(std.mem.indexOf(u8, run.stderr, "`project.workspace_siblings`") != null);
+}
