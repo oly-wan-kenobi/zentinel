@@ -74,6 +74,15 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **A long operator chain no longer crashes zentinel.** The parser,
+  AstRlAnnotate and AstGen recurse once per level of an expression, so a few
+  thousand `+`, `and`, `orelse` or `else if` links, all of which
+  `zig ast-check` accepts, ended `run` and `list-mutants` (and the ZIR
+  backend) with a segmentation fault. Parsing and lowering now run on a
+  thread whose stack is sized from a token-level bound on the file's
+  expression depth, and a file whose bound exceeds 32768 levels (past where
+  `zig ast-check` itself overflows) is refused with `ZNTL_BACKEND_PARSE_ERROR`
+  (`expression_too_deep`, exit `2`) instead of being parsed.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended

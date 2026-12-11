@@ -420,6 +420,7 @@ Such a mutant can only ever be a `compile_error`, so it is not generated. For ea
 
 - Only these three operators are checked. The other stable operators exchange one operator or literal for another and cannot orphan a name.
 - A file that does not lower even unmutated keeps all its candidates: the failure is then not evidence about the mutation.
+- A file over the AST backend's depth limits (docs/AST_BACKEND.md) is not lowered; `run` and `list-mutants` refuse it with `ZNTL_BACKEND_PARSE_ERROR` anyway.
 - Only AstGen-level rejections are filtered. A mutant that fails later, in semantic analysis (a type error, for example), is still generated and reported as `compile_error`.
 
 This does not make `expected_compile` decide existence: the label stays a reporting hint, and the filter acts only on the compiler front end's actual verdict for the mutated file.

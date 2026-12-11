@@ -23,8 +23,8 @@ const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes);
 
 /// Print `ZNTL_BACKEND_PARSE_ERROR` for the first source file the backend
 /// refused, with the location and label of its first diagnostic. A file nested
-/// deeper than the backend's limit gets the limit spelled out: unlike a syntax
-/// error, that is a file Zig itself may still accept.
+/// deeper than one of the backend's limits gets the limit spelled out: unlike a
+/// syntax error, that is a file Zig itself may still accept.
 fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_command.FileSource, stderr: *std.Io.Writer) !void {
     const failure = (try zentinel.run_command.firstBackendParseFailure(gpa, files)) orelse {
         try stderr.writeAll("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse one or more source files\n");
@@ -33,6 +33,8 @@ fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_c
     try stderr.print("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse source file {s}:{d}:{d}: {s}", .{ failure.path, failure.line, failure.column, failure.message });
     if (std.mem.eql(u8, failure.message, "nesting_too_deep")) {
         try stderr.print(" (brackets nested deeper than {d} levels; list the file under `project.exclude` to skip it)", .{zentinel.ast_backend.max_nesting_depth});
+    } else if (std.mem.eql(u8, failure.message, "expression_too_deep")) {
+        try stderr.print(" (an expression or operator chain deeper than {d} levels; list the file under `project.exclude` to skip it)", .{zentinel.ast_backend.max_expression_depth});
     }
     try stderr.writeAll("\n");
 }

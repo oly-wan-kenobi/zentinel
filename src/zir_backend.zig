@@ -466,7 +466,9 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
     // to a partial/empty ZIR instruction stream. Any compile errors make the
     // instruction set unreliable for candidate extraction, so treat them as a
     // parse failure instead of producing a wrong/different candidate set.
-    const code = std.zig.AstGen.generate(arena, tree) catch return error.BackendParseError;
+    // AstGen recurses once per expression level: lower on the large stack the
+    // parse used (ast_backend.runOnLargeStack).
+    const code = ast_backend.runOnLargeStack(parsed.depth_bound, std.zig.AstGen.generate, .{ arena, tree }) catch return error.BackendParseError;
     if (code.loweringFailed() or code.hasCompileErrors()) return error.BackendParseError;
     const inst_tags = code.instructions.items(.tag);
     const inst_datas = code.instructions.items(.data);

@@ -27,6 +27,7 @@
 // Pure: in-memory parse and lowering only. No I/O, no `zig` process.
 const std = @import("std");
 const mutant = @import("mutant.zig");
+const ast_backend = @import("ast_backend.zig");
 const optional = @import("mutators/optional.zig");
 const error_path = @import("mutators/error_path.zig");
 
@@ -47,10 +48,21 @@ pub fn isCheckedOperator(operator: []const u8) bool {
 }
 
 /// Whether `source` parses and lowers to ZIR without a compile error -- what
-/// `zig ast-check` reports. Allocates only from `gpa`; pass an arena.
+/// `zig ast-check` reports. Allocates only from `gpa`; pass an arena. Runs on a
+/// large stack; a source over the AST backend's depth limits does not pass.
 pub fn sourcePasses(gpa: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!bool {
     const owned = try gpa.dupeSentinel(u8, source, 0);
-    return lowers(gpa, owned);
+    return lowersBounded(gpa, owned);
+}
+
+/// `lowers` on a thread whose stack is sized for `source`: parsing and
+/// lowering recurse once per expression level (`ast_backend.runOnLargeStack`).
+fn lowersBounded(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!bool {
+    const bound = switch (ast_backend.scanDepth(source)) {
+        .hit => return false,
+        .bound => |bound| bound,
+    };
+    return ast_backend.runOnLargeStack(bound, lowers, .{ gpa, source });
 }
 
 fn lowers(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!bool {
@@ -100,7 +112,7 @@ fn mutatedPasses(scratch: std.mem.Allocator, source: []const u8, candidate: muta
     @memcpy(mutated[0..start], source[0..start]);
     @memcpy(mutated[start..][0..candidate.replacement.len], candidate.replacement);
     @memcpy(mutated[start + candidate.replacement.len ..], source[end..]);
-    return lowers(scratch, mutated);
+    return lowersBounded(scratch, mutated);
 }
 
 /// Drop every candidate of a checked operator whose mutated file no longer
