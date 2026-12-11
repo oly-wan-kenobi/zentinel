@@ -1995,6 +1995,10 @@ const AiReport = struct {
 };
 
 fn loadAiReport(arena: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!AiReport {
+    // Look before reading: a FIFO at the report path would block the read
+    // forever, so only a regular file is read.
+    const st = root_dir.statFile(io, path, .{}) catch |err| return .{ .problem = zentinel.ai.command.reportProblemFromReadError(err) };
+    if (zentinel.ai.command.reportProblemFromKind(st.kind)) |problem| return .{ .problem = problem };
     const bytes = root_dir.readFileAlloc(io, path, arena, ai_report_read_limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return .{ .problem = zentinel.ai.command.reportProblemFromReadError(e) },

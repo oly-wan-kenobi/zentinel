@@ -741,3 +741,10 @@ test "a quoted report value does not launder a marker the answer itself writes" 
     // Without quoted values nothing changes.
     try expect(command.unsafeText("Mutant 1 in src/jailbreak.zig is survived."));
 }
+
+test "only a regular file is a readable AI report" {
+    try expectEqual(@as(?command.ReportProblem, null), command.reportProblemFromKind(.file));
+    for ([_]std.Io.File.Kind{ .named_pipe, .directory, .character_device, .block_device, .unix_domain_socket, .unknown }) |kind| {
+        try expectEqual(@as(?command.ReportProblem, .unreadable), command.reportProblemFromKind(kind));
+    }
+}

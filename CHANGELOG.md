@@ -389,6 +389,11 @@ change between minor versions; breaking changes are called out here.
   project with `output_dir = "build/mutation"` got `ZNTL_AI_REPORT_NOT_FOUND`
   right after a successful `run`. The default is now
   `<report.output_dir>/report.json`.
+- **An AI report path that is a named pipe fails instead of hanging.** An
+  `--input-report` naming a FIFO blocked the AI command forever in its read,
+  waiting for a writer that never came. The path is now checked before it is
+  opened: anything but a regular file fails at once with
+  `ZNTL_AI_REPORT_UNREADABLE`, like a directory.
 
 ### Added
 

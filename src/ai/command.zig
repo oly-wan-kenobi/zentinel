@@ -166,6 +166,13 @@ pub fn reportProblemFromReadError(err: anyerror) ReportProblem {
     };
 }
 
+/// Classify a report path by what it is: only a regular file is a report. A
+/// named pipe or a device would block the read (or never end it), and a
+/// directory cannot be read, so each is unreadable before any read starts.
+pub fn reportProblemFromKind(kind: std.Io.File.Kind) ?ReportProblem {
+    return if (kind == .file) null else .unreadable;
+}
+
 /// Parse report bytes into a JSON value whose top level is an object carrying
 /// the array `list_key` (`mutants` for a mutation report, `cases` for a doctest
 /// report). Anything else is `AiReportInvalid`.

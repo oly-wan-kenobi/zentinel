@@ -954,6 +954,42 @@ test "mutation AI commands read the report from report.output_dir by default" {
     }
 }
 
+test "an AI report path that is a FIFO is unreadable, not a hang" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/x.md", .data = "# x\n" });
+    const fifo = try absTmpPath(a, tmp, "proj/report.fifo");
+    const made = std.process.run(a, io, .{ .argv = &.{ "mkfifo", fifo } }) catch return error.SkipZigTest;
+    if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "review-tests", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "explain", ai_failed_case_id, "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "report.fifo" },
+        &.{ "doctest", "explain-survivor", "ds_r9qfctqhapf725ygw81ma0k074", "--ai-provider", "stub", "--input-report", "report.fifo" },
+    }) |args| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(a, &.{ try exePath(a), "--root", try absTmpPath(a, tmp, "proj") });
+        try argv.appendSlice(a, args);
+        // A read that blocks on the FIFO would never end: bound the wait.
+        const result = try std.process.run(a, io, .{
+            .argv = argv.items,
+            .stdout_limit = read_limit,
+            .stderr_limit = read_limit,
+            .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(20_000), .clock = .awake } },
+        });
+        try expectAiFailure(.{ .code = result.term.exited, .stdout = result.stdout, .stderr = result.stderr }, "error[ZNTL_AI_REPORT_UNREADABLE]");
+    }
+}
+
 test "doctest suggest and suggest-missing point at the documentation's own gap" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

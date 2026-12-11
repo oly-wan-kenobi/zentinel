@@ -67,7 +67,7 @@ INTERNAL
 | `ZNTL_AI_PROVIDER_NOT_ALLOWED` | AI | Requested AI provider is not allowed by config, policy, or command options. |
 | `ZNTL_AI_PROVIDER_UNAVAILABLE` | AI | The selected provider mode is allowed but has no adapter in this zentinel version (`local`, `remote`); the command fails instead of answering with stub output. |
 | `ZNTL_AI_REPORT_NOT_FOUND` | AI | AI command requires a deterministic report path that does not exist. |
-| `ZNTL_AI_REPORT_UNREADABLE` | AI | The selected report path exists but could not be read (for example a directory or a permission error). |
+| `ZNTL_AI_REPORT_UNREADABLE` | AI | The selected report path exists but could not be read (for example a directory, a named pipe or other file that is not a regular file, or a permission error). |
 | `ZNTL_AI_REPORT_TOO_LARGE` | AI | The selected report exceeds the advisory AI report size limit (256 MiB). |
 | `ZNTL_AI_REPORT_INVALID` | AI | The selected report was read but is not a well-formed zentinel report of the kind the command reads: not JSON, a `schema_version` other than `zentinel.report.v1` (mutation commands) or `zentinel.doctest.report.v1` (doctest commands), missing the `mutants` / `cases` list, or carrying a field the command needs with a missing value, a wrong type, a value outside its enum, a value the report schema does not pair with another, a non-conforming ID, or control characters. Never defaulted, and never reported as `ZNTL_AI_CONTEXT_INVALID`. |
 | `ZNTL_AI_TARGET_NOT_FOUND` | AI | AI command target, such as a mutant ref, does not resolve to exactly one entry in the selected report. |
