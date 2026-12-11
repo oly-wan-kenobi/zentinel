@@ -72,7 +72,7 @@ pub const DiskResultStore = struct {
         // A read is a use: `prune` evicts by modification time, so an entry
         // served on every run must look recent, or it is evicted while unused
         // ones stay. Best effort.
-        self.root_dir.setTimestamps(self.io, path, .{ .modify_timestamp = .now }) catch {};
+        setModifiedTime(self.io, self.root_dir, path, .now) catch {};
         self.markUsed(key);
         return bytes;
     }
@@ -168,6 +168,16 @@ pub const DiskResultStore = struct {
 /// has persisted this run's entries. Fully catch-ignored: a prune failure must
 /// never affect the run. `gpa` is a scratch allocator for the listing (caller
 /// owns its lifetime / reset).
+/// Set the modification time of the file at `path`. Through an open handle:
+/// `Dir.setTimestamps` panics on Windows in Zig 0.17.1 ("TODO implement
+/// dirSetTimestamps windows"), while `File.setTimestamps` is implemented on
+/// every platform zentinel supports.
+pub fn setModifiedTime(io: std.Io, dir: std.Io.Dir, path: []const u8, time: std.Io.File.SetTimestamp) !void {
+    var file = try dir.openFile(io, path, .{ .mode = .write_only, .allow_directory = false });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = time });
+}
+
 pub fn prune(io: std.Io, root_dir: std.Io.Dir, dir_path: []const u8, gpa: std.mem.Allocator, max: usize) void {
     pruneKeeping(io, root_dir, dir_path, gpa, max, null);
 }

@@ -146,7 +146,7 @@ test "result store: remove deletes an entry, so a later get misses" {
 }
 
 fn setAge(io: std.Io, dir: std.Io.Dir, path: []const u8, seconds: i96) !void {
-    try dir.setTimestamps(io, path, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
+    try zentinel.result_store.setModifiedTime(io, dir, path, .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } });
 }
 
 fn exists(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
