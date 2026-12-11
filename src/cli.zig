@@ -1260,12 +1260,15 @@ fn runRun(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    var unknown_option: ?[]const u8 = null;
-    var options = zentinel.run_command.parseArgsNoting(inv.args, &unknown_option) catch |err| {
+    var problem: zentinel.run_command.ParseProblem = .{};
+    var options = zentinel.run_command.parseArgsReporting(inv.args, &problem) catch |err| {
         const detail = switch (err) {
-            error.MissingValue => "missing option value",
+            error.MissingValue => {
+                try printUsageError(stderr, .{ .detail = problem.missing_value_for orelse "", .reason = zentinel.missing_value_reason });
+                return 2;
+            },
             error.UnknownOption => {
-                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown run option: {s}\n", .{unknown_option orelse ""});
+                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown run option: {s}\n", .{problem.unknown_option orelse ""});
                 return 2;
             },
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
@@ -1666,10 +1669,17 @@ fn runListMutants(
     stderr: *std.Io.Writer,
     parent_env: *const std.process.Environ.Map,
 ) !u8 {
-    const options = zentinel.list_mutants_command.parseArgs(inv.args) catch |err| {
+    var problem: zentinel.list_mutants_command.ParseProblem = .{};
+    const options = zentinel.list_mutants_command.parseArgsReporting(inv.args, &problem) catch |err| {
         const detail = switch (err) {
-            error.MissingValue => "missing option value",
-            error.UnknownOption => "unknown list-mutants option",
+            error.MissingValue => {
+                try printUsageError(stderr, .{ .detail = problem.missing_value_for orelse "", .reason = zentinel.missing_value_reason });
+                return 2;
+            },
+            error.UnknownOption => {
+                try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: unknown list-mutants option: {s}\n", .{problem.unknown_option orelse ""});
+                return 2;
+            },
             error.UnknownOperator => "--operator is not a known operator name; see docs/MUTATOR_SPEC.md for the operator list",
             error.PreviewOperator => "--operator names a preview operator that is not emitted yet; see docs/MUTATOR_SPEC.md for the stable operators",
             error.DuplicateOption => "a value-taking option was given more than once; specify each of --config/--root/--operator/--format/--backend at most once",
@@ -2335,7 +2345,7 @@ fn runDoctest(
             error.UnknownOption => "unknown doctest option",
             error.InvalidFormat => "--format must be 'text' or 'json'",
             error.DuplicateOption => "a value-taking option was given more than once; specify each of --file/--format/--case at most once",
-            error.UnsupportedSubcommand => "doctest subcommand not implemented yet",
+            error.UnsupportedSubcommand => "unknown doctest subcommand or option",
         };
         try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: {s}\n", .{detail});
         return 2;

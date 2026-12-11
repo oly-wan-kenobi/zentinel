@@ -739,6 +739,9 @@ pub fn dispatch(args: []const []const u8, config_exists: bool) Outcome {
     }
 
     if (i >= args.len) {
+        // `zentinel --config ci.toml` names a config for no command: say so
+        // rather than print help and exit 0 as if nothing were wrong.
+        if (unowned) |opt| return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = opt, .reason = no_command_reason };
         // No command: show help.
         return .{ .stdout = help_text };
     }
@@ -772,8 +775,12 @@ pub fn dispatch(args: []const []const u8, config_exists: bool) Outcome {
 /// `ZNTL_CLI_INVALID_OPTION` covers duplicated options). Letting the last value
 /// win would silently discard the first.
 pub const duplicate_option_reason = "option given more than once";
-/// Reason text for an option that needs a value but has none.
+/// Reason text for an option that needs a value but has none. An argument that
+/// looks like an option (`isOption`) is not taken as a value: `--config --quiet`
+/// and `init --name -h` are missing their value.
 pub const missing_value_reason = "missing option value";
+/// Reason text for a leading `--config`/`--root` with no command after it.
+pub const no_command_reason = "given without a command";
 
 fn initUsage(detail: []const u8, reason: []const u8) Outcome {
     return .{ .exit_code = 2, .error_code = .cli_invalid_option, .detail = detail, .reason = reason };
@@ -794,7 +801,7 @@ fn dispatchInit(rest: []const []const u8, config_exists: bool) Outcome {
         } else if (eq(arg, "--name")) {
             if (name != null) return initUsage(arg, duplicate_option_reason);
             i += 1;
-            if (i >= rest.len) return initUsage("--name", missing_value_reason);
+            if (i >= rest.len or isOption(rest[i])) return initUsage("--name", missing_value_reason);
             // A name the TOML writer cannot represent (empty, or carrying a
             // control byte) is rejected; `"` and `\` are escaped on write.
             if (!projectNameEmbeddable(rest[i])) return initUsage("--name", "must be non-empty and contain no double quote or control character");
@@ -802,7 +809,7 @@ fn dispatchInit(rest: []const []const u8, config_exists: bool) Outcome {
         } else if (eq(arg, "--test-command")) {
             if (test_command != null) return initUsage(arg, duplicate_option_reason);
             i += 1;
-            if (i >= rest.len) return initUsage("--test-command", missing_value_reason);
+            if (i >= rest.len or isOption(rest[i])) return initUsage("--test-command", missing_value_reason);
             // The command must be one `check` and `run` will accept: a config
             // that fails its own validation is never written.
             if (!testCommandEmbeddable(rest[i])) return initUsage("--test-command", "must be a shell-free command without control characters (docs/CONFIG_SPEC.md, Test Section)");
@@ -811,7 +818,7 @@ fn dispatchInit(rest: []const []const u8, config_exists: bool) Outcome {
             if (seen_backend) return initUsage(arg, duplicate_option_reason);
             seen_backend = true;
             i += 1;
-            if (i >= rest.len) return initUsage("--backend", missing_value_reason);
+            if (i >= rest.len or isOption(rest[i])) return initUsage("--backend", missing_value_reason);
             const value = rest[i];
             // init only writes the stable AST backend; it never enables experimental backends.
             if (!eq(value, "ast")) return initUsage(value, "init writes only the stable ast backend");
@@ -1023,6 +1030,36 @@ fn containsHelpOption(rest: []const []const u8) bool {
     return false;
 }
 
+/// The value-taking options of the commands whose parsers treat an
+/// option-looking next argument as a missing value (`isOption`). Null for a
+/// command whose own parser decides what its option values may be.
+fn valueOptions(cmd: []const u8) ?[]const []const u8 {
+    if (eq(cmd, "init")) return &.{ "--name", "--test-command", "--backend" };
+    if (eq(cmd, "check")) return &.{ "--config", "--root" };
+    if (eq(cmd, "run")) return &.{ "--operator", "--config", "--root", "--mutant", "--report", "--output", "--jobs", "--mode", "--diff", "--scope-files" };
+    if (eq(cmd, "list-mutants")) return &.{ "--operator", "--format", "--backend", "--config", "--root" };
+    return null;
+}
+
+/// `containsHelpOption`, except that a help token where a value-taking option
+/// of `cmd` expects its value is that option's (missing) value, not a help
+/// request: `init --name -h` reports `--name: missing option value`, as the
+/// top-level `--config --help check` does, instead of printing help.
+fn containsHelpRequest(cmd: []const u8, rest: []const []const u8) bool {
+    const takes_value = valueOptions(cmd) orelse return containsHelpOption(rest);
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (isHelpOption(rest[i])) return true;
+        for (takes_value) |opt| {
+            if (eq(rest[i], opt)) {
+                i += 1;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 /// Decide how to handle argv. `check` and `version` need environment inputs
 /// (config bytes, discovered Zig) that only the adapter can gather, so routing
 /// is kept separate from the pure `dispatch`. Global options `--config`/`--root`
@@ -1069,7 +1106,7 @@ pub fn route(args: []const []const u8) Route {
     // Per-command help is routed before any command-local parsing so
     // `<command> --help` can never fail with ZNTL_CLI_INVALID_OPTION.
     if (helpTopicForCommand(cmd)) |topic| {
-        if (containsHelpOption(args[i + 1 ..])) return .{ .command_help = topic };
+        if (containsHelpRequest(cmd, args[i + 1 ..])) return .{ .command_help = topic };
     }
     if (eq(cmd, "check")) return routeCheck(globals, args[i + 1 ..]);
     if (eq(cmd, "run")) return .{ .run = .{ .globals = globals, .args = args[i + 1 ..] } };

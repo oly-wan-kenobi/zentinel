@@ -55,6 +55,8 @@ zentinel embeds the `std.zig.Ast` parser and the `std.zig.AstGen` lowering pass,
 
 Global options parse before command dispatch. Unknown options fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION`; that includes an unknown short option such as `-x` (anything beginning with `-` is an option, never a command name). `-h` is the short form of `--help` at the top level and after a command.
 
+An option that takes a value never takes an argument that looks like an option (one that begins with `-` and is longer than a bare `-`) as that value. This holds for `--config` and `--root` wherever they are written and for every value-taking option of `init`, `check`, `run` and `list-mutants`: `zentinel run --config --quiet` and `zentinel init --name -h` fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--config: missing option value`) instead of reading a config file named `--quiet` or printing help, and a `-h`/`--help` in such a value position is not a help request. Write `./-name` for a path that begins with `-`. `run --jobs -1` is reported as not a positive integer. An unknown option after `run` or `list-mutants` is named in the error (`unknown list-mutants option: --frob`); an unknown `doctest` subcommand or bare argument is `unknown doctest subcommand or option`.
+
 | Option | Applies to | Notes |
 | --- | --- | --- |
 | `--no-color` | every command | zentinel output carries no ANSI color, so the flag changes nothing; it is accepted before the command and after it (`init`, `version`, `check`, `run`, `list-mutants`, `doctest`) so scripts can pass it uniformly. |
@@ -66,6 +68,7 @@ Placement and repetition:
 - `--config` and `--root` may be written before the command (`zentinel --config ci.toml run`) or, for `check`, `run` and `list-mutants`, after it (`zentinel run --config ci.toml`). Both spellings mean the same thing.
 - Each may be given at most once. A repeat on either side of the command, or the same option on both sides, fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` — never a silent last-one-wins.
 - A command that does not own them (`init`, `version`) rejects them with `ZNTL_CLI_INVALID_OPTION`.
+- Without a command (`zentinel --config ci.toml`) they fail with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--config: given without a command`) instead of printing help and exiting `0`; `zentinel --config ci.toml --help` still prints help.
 - A `--root` that is empty or cannot be opened fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (`--root: could not open <path>: <reason>`) for every command, before any config is read.
 
 `--verbose` and `--quiet` are **not** global options: they are command-local to `zentinel run` (parsed after the subcommand, e.g. `zentinel run --verbose`) and select the text-report verbosity; `--quiet` additionally suppresses the per-mutant progress lines on stderr. They must not change deterministic JSON fields or hide errors/required evidence. See the `run` section below.
@@ -135,7 +138,7 @@ Help output is snapshot-tested and lists the doctest subcommands and report form
 
 Every command with a documented option surface — `run`, `init`, `check`, `list-mutants`, `doctest`, `explain`, `suggest`, `review-tests`, and `version` — accepts `--help` (or `-h`) after the command name. It prints that command's usage block to stdout and exits `0`. Each block contains a one-line description, a usage line, and the command's options with one-line explanations; option lists mirror the owning parsers exactly, so a flag must exist in the parser before it is documented in help.
 
-A help request anywhere after the command name takes precedence over option parsing, so `zentinel run --report json --help` prints help instead of running and `zentinel run --help` never fails with `ZNTL_CLI_INVALID_OPTION`. Per-command help is deterministic plain text (no ANSI) and is routed before config loading, so it works without a `zentinel.toml`. An unknown command keeps its deterministic `ZNTL_CLI_UNKNOWN_COMMAND` failure even when `--help` follows it.
+A help request anywhere after the command name takes precedence over option parsing, so `zentinel run --report json --help` prints help instead of running and `zentinel run --help` never fails with `ZNTL_CLI_INVALID_OPTION`. The one exception is a help token where an option of `init`, `check`, `run` or `list-mutants` expects its value (`init --name -h`): that is the option's missing value (Global Options above). Per-command help is deterministic plain text (no ANSI) and is routed before config loading, so it works without a `zentinel.toml`. An unknown command keeps its deterministic `ZNTL_CLI_UNKNOWN_COMMAND` failure even when `--help` follows it.
 
 ## `version`
 

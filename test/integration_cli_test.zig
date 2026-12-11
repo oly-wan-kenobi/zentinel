@@ -1132,3 +1132,42 @@ test "regression: version prints the Zig on PATH, and the required one when they
         if (case.stderr_code) |code| try expectContains(out.stderr, code) else try expectEqualStrings("", out.stderr);
     }
 }
+
+// --- Option parsing: name the option, a value position is not a help request ------
+
+test "regression: option errors name the option, and an option is never taken as a value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const Case = struct { argv: []const []const u8, needle: []const u8 };
+    for ([_]Case{
+        .{ .argv = &.{ "list-mutants", "--frob" }, .needle = "unknown list-mutants option: --frob" },
+        .{ .argv = &.{ "list-mutants", "--config", "--no-color" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "run", "--config", "--quiet" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "run", "--output", "-h" }, .needle = "--output: missing option value" },
+        .{ .argv = &.{ "run", "--jobs" }, .needle = "--jobs: missing option value" },
+        .{ .argv = &.{ "check", "--config", "-h" }, .needle = "--config: missing option value" },
+        .{ .argv = &.{ "--config", "zentinel.toml" }, .needle = "--config: given without a command" },
+        .{ .argv = &.{ "--root", "." }, .needle = "--root: given without a command" },
+        .{ .argv = &.{ "doctest", "frob" }, .needle = "unknown doctest subcommand or option" },
+        .{ .argv = &.{ "doctest", "-x" }, .needle = "unknown doctest subcommand or option" },
+    }) |case| {
+        const out = try zentinel(a, tmp.dir, case.argv);
+        try expectCoded(out, 2, "ZNTL_CLI_INVALID_OPTION");
+        try expectContains(out.stderr, case.needle);
+        try expectEqualStrings("", out.stdout);
+    }
+
+    // `init --name -h` is a missing name, not a request for help, and writes nothing.
+    var empty = std.testing.tmpDir(.{});
+    defer empty.cleanup();
+    const init = try zentinel(a, empty.dir, &.{ "init", "--name", "-h" });
+    try expectCoded(init, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(init.stderr, "--name: missing option value");
+    try expectEqualStrings("", init.stdout);
+    try expect(!exists(empty.dir, "zentinel.toml"));
+}

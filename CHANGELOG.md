@@ -115,6 +115,19 @@ change between minor versions; breaking changes are called out here.
   every command zentinel recognizes is implemented, so nothing returns it. The
   error-code parity test now also fails when a reserved code appears in `src/`,
   which is how this one passed as emitted.
+- **An option never takes another option as its value.** `run --config
+  --quiet` read a config file named `--quiet` (`check` already reported a
+  missing value), and `init --name -h` printed help instead of reporting the
+  missing name. A value-taking option of `init`, `check`, `run` or
+  `list-mutants` followed by an argument that begins with `-` now fails with
+  `ZNTL_CLI_INVALID_OPTION` (`--config: missing option value`).
+- **`zentinel --config ci.toml` with no command is a usage error.** It printed
+  help and exited `0`, silently ignoring the option; it now exits `2` with
+  `ZNTL_CLI_INVALID_OPTION` (`--config: given without a command`).
+- `list-mutants` names an unknown option (`unknown list-mutants option:
+  --frob`) and the option a value is missing for, as `run` does. `doctest
+  frob` and `doctest -x` say `unknown doctest subcommand or option` instead of
+  "doctest subcommand not implemented yet".
 - **A large `zentinel.toml` no longer takes minutes to load.** Every key and
   table header was compared with every earlier one to find duplicates, so a
   file of 30,000 keys took over half a minute before being rejected. The

@@ -306,3 +306,95 @@ test "the text listing is one line per mutant even when the original spans lines
     // One line per mutant plus the trailing count line.
     try expectEqual(candidates.len + 1, std.mem.count(u8, text, "\n"));
 }
+
+// --- Round 2: value positions, missing values, a global without a command --------
+
+test "regression: --config or --root without a command is a usage error, not help" {
+    for ([_][]const []const u8{
+        &.{ "--config", "x.toml" },
+        &.{ "--root", "sub" },
+        &.{ "--no-color", "--root", "sub", "--no-color" },
+    }) |argv| {
+        try expect(std.meta.activeTag(zentinel.route(argv)) == .passthrough);
+        const out = zentinel.dispatch(argv, false);
+        try expectEqual(@as(u8, 2), out.exit_code);
+        try expect(out.error_code == .cli_invalid_option);
+        try expect(out.stdout.len == 0);
+        try expect(std.mem.startsWith(u8, out.detail, "--"));
+        try expect(std.mem.find(u8, out.reason, "command") != null);
+    }
+    // A help request still wins, and a bare --no-color is still just help.
+    try expectEqualStrings(zentinel.help_text, zentinel.dispatch(&.{ "--config", "x.toml", "--help" }, false).stdout);
+    try expectEqualStrings(zentinel.help_text, zentinel.dispatch(&.{"--no-color"}, false).stdout);
+}
+
+test "regression: a help token where an init option expects its value is a missing value" {
+    for ([_][]const []const u8{
+        &.{ "init", "--name", "-h" },
+        &.{ "init", "--name", "--help" },
+        &.{ "init", "--test-command", "-h" },
+        &.{ "init", "--backend", "--help" },
+        &.{ "init", "--force", "--name", "--force" },
+    }) |argv| {
+        try expect(std.meta.activeTag(zentinel.route(argv)) == .passthrough);
+        const out = zentinel.dispatch(argv, false);
+        try expectEqual(@as(u8, 2), out.exit_code);
+        try expect(!out.write_config);
+        try expect(out.stdout.len == 0);
+        try expectEqualStrings(argv[argv.len - 2], out.detail);
+        try expectEqualStrings(zentinel.missing_value_reason, out.reason);
+    }
+    // A help token after a complete option still asks for help.
+    const help = zentinel.route(&.{ "init", "--name", "demo", "-h" });
+    try expect(std.meta.activeTag(help) == .command_help);
+}
+
+test "regression: a help token in a value position of check, run or list-mutants is not a help request" {
+    const check = zentinel.route(&.{ "check", "--config", "-h" });
+    try expectEqualStrings("--config", check.usage_error.detail);
+    try expectEqualStrings(zentinel.missing_value_reason, check.usage_error.reason);
+    try expect(std.meta.activeTag(zentinel.route(&.{ "run", "--config", "--help" })) == .run);
+    try expect(std.meta.activeTag(zentinel.route(&.{ "run", "--output", "-h" })) == .run);
+    try expect(std.meta.activeTag(zentinel.route(&.{ "list-mutants", "--format", "-h" })) == .list_mutants);
+    // Help still wins anywhere else after the command.
+    try expect(std.meta.activeTag(zentinel.route(&.{ "run", "--config", "ci.toml", "--help" })) == .command_help);
+    try expect(std.meta.activeTag(zentinel.route(&.{ "run", "--quiet", "-h", "--config" })) == .command_help);
+    try expect(std.meta.activeTag(zentinel.route(&.{ "list-mutants", "--frob", "-h" })) == .command_help);
+}
+
+const run_value_options = [_][]const u8{ "--operator", "--config", "--root", "--mutant", "--report", "--output", "--jobs", "--mode", "--diff", "--scope-files" };
+
+test "regression: a run option followed by another option is missing its value, and the error names it" {
+    for (run_value_options) |opt| {
+        for ([_][]const []const u8{
+            &.{opt},
+            &.{ opt, "--quiet" },
+            &.{ opt, "-h" },
+            &.{ "--verbose", opt, "--no-cache" },
+        }) |argv| {
+            var problem: run_command.ParseProblem = .{};
+            try expectError(error.MissingValue, run_command.parseArgsReporting(argv, &problem));
+            try expectEqualStrings(opt, problem.missing_value_for.?);
+        }
+    }
+    // A value that merely contains or is a single `-` is still a value.
+    var problem: run_command.ParseProblem = .{};
+    const opts = try run_command.parseArgsReporting(&.{ "--config", "./-odd.toml", "--output", "-" }, &problem);
+    try expectEqualStrings("./-odd.toml", opts.local_config.?);
+    try expectEqualStrings("-", opts.output.?);
+    try expectError(error.UnknownOption, run_command.parseArgsReporting(&.{"--frob"}, &problem));
+    try expectEqualStrings("--frob", problem.unknown_option.?);
+}
+
+test "regression: list-mutants names an unknown option and the option a value is missing for" {
+    var problem: lm.ParseProblem = .{};
+    try expectError(error.UnknownOption, lm.parseArgsReporting(&.{ "--format", "json", "--frob" }, &problem));
+    try expectEqualStrings("--frob", problem.unknown_option.?);
+    for ([_][]const u8{ "--operator", "--format", "--backend", "--config", "--root" }) |opt| {
+        for ([_][]const []const u8{ &.{opt}, &.{ opt, "--no-color" }, &.{ opt, "-h" } }) |argv| {
+            problem = .{};
+            try expectError(error.MissingValue, lm.parseArgsReporting(argv, &problem));
+            try expectEqualStrings(opt, problem.missing_value_for.?);
+        }
+    }
+}
