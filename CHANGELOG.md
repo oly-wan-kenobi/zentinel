@@ -383,6 +383,12 @@ change between minor versions; breaking changes are called out here.
   reserved for provider output. A marker that lies wholly inside a report
   identifier or path the context carries is now the report's text quoted
   back; one the answer writes itself is still rejected.
+- **AI commands read the report where `run` wrote it.** Without
+  `--input-report`, `explain`, `suggest` and `review-tests` read
+  `zig-out/zentinel/report.json` whatever `report.output_dir` said, so a
+  project with `output_dir = "build/mutation"` got `ZNTL_AI_REPORT_NOT_FOUND`
+  right after a successful `run`. The default is now
+  `<report.output_dir>/report.json`.
 
 ### Added
 

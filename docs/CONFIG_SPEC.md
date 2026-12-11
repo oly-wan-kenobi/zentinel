@@ -329,7 +329,7 @@ Config validation must reject non-positive worker counts with `ZNTL_CONFIG_INVAL
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `formats` | list(enum) | `["text", "json"]` | Report artifact files `run` writes to `output_dir`, one per listed format: `text` → `report.txt`, `json` → `report.json`, `jsonl` → `report.jsonl`, `junit` → `report.junit.xml`. Must not be empty. |
-| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). |
+| `output_dir` | string | `zig-out/zentinel` | Report artifact directory, relative to the project root, stored in canonical form. Must stay within the project root and must not be the project root itself (an empty value or `.` is rejected with `ZNTL_CONFIG_INVALID_VALUE`). The mutation AI commands read `<output_dir>/report.json` when `--input-report` is omitted. |
 
 What `formats` does and does not control:
 

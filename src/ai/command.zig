@@ -20,7 +20,11 @@ const zig_policy = @import("../zig_version.zig");
 pub const Mode = provider.Mode;
 
 /// Default mutation-AI report path when `--input-report` is omitted (docs/CLI_SPEC.md).
-pub const default_report_path = "zig-out/zentinel/report.json";
+pub const default_report_path = default_report_dir ++ "/report.json";
+/// The default `report.output_dir` (docs/CONFIG_SPEC.md). Without
+/// `--input-report`, the mutation AI commands read
+/// `<report.output_dir>/report.json`, the report `run` wrote.
+pub const default_report_dir = "zig-out/zentinel";
 
 /// Default redaction patterns mirrored from config (docs/CONFIG_SPEC.md). Used by
 /// the CLI adapter when no config file is present.

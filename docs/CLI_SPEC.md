@@ -349,7 +349,7 @@ Only the deterministic `stub` provider has an adapter in this version. Selecting
 
 AI commands load the config exactly like `check` and `run`. Without `--config`, an absent `zentinel.toml` keeps the defaults (AI disabled). A `zentinel.toml` that exists but is invalid or cannot be read is a config error with the config's own `ZNTL_CONFIG_*` code and exit code `2`: the config carries `ai.redact_patterns` and `ai.remote_allowed`, so an AI command never runs with a broken config silently replaced by defaults.
 
-For mutation AI commands, `--input-report <path>` points to a deterministic mutation report and defaults to `zig-out/zentinel/report.json` when omitted. A missing default mutation report is a usage error, not an AI provider error.
+For mutation AI commands, `--input-report <path>` points to a deterministic mutation report and defaults, when omitted, to `<report.output_dir>/report.json` (`zig-out/zentinel/report.json` without a config or with the default `report.output_dir`): the canonical report `run` writes. A report `run` wrote elsewhere with `--output <path>` is named with `--input-report`. A missing default mutation report is a usage error, not an AI provider error.
 
 Report loading failures are distinct, for mutation and doctest AI commands alike, and all exit `2`:
 

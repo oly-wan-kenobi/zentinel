@@ -1930,7 +1930,8 @@ fn runAiCommand(
     var roots = (try openEffectiveProjectRoot(io, dir, inv.globals.root, ai_cfg.project_root, stderr)) orelse return 2;
     defer roots.close(io);
     const root_dir = roots.dir();
-    const report_path = input_report orelse zentinel.ai.command.default_report_path;
+    // The default is the report `run` wrote: `<report.output_dir>/report.json`.
+    const report_path = input_report orelse try arena.print("{s}/report.json", .{ai_cfg.report_output_dir});
     if (zentinel.config.pathEscapesRoot(io, root_dir, report_path)) {
         return aiOptionError(stderr, "--input-report must stay within the project root");
     }
@@ -2018,6 +2019,9 @@ fn emitAiOutput(arena: std.mem.Allocator, stdout: *std.Io.Writer, stderr: *std.I
 const AiCliSettings = struct {
     settings: zentinel.ai.command.Settings,
     project_root: []const u8,
+    /// `report.output_dir`, where `run` writes the mutation report the AI
+    /// commands read by default.
+    report_output_dir: []const u8 = zentinel.ai.command.default_report_dir,
 };
 
 /// Build advisory AI settings from normalized config. Only a config that does not
@@ -2085,7 +2089,7 @@ fn aiSettings(
     // ai.source_context_lines is validated >= 0; clamp to u32 for the context
     // window so a huge configured value cannot overflow the cast.
     settings.source_context_lines = @intCast(@min(cfg.ai_source_context_lines, @as(i64, std.math.maxInt(u32))));
-    return .{ .settings = settings, .project_root = cfg.project_root };
+    return .{ .settings = settings, .project_root = cfg.project_root, .report_output_dir = cfg.report_output_dir };
 }
 
 /// Adapter for the advisory doctest-AI subcommands. Parses

@@ -930,6 +930,30 @@ test "doctest AI subcommands reject targets and options they cannot use" {
     }
 }
 
+test "mutation AI commands read the report from report.output_dir by default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/build/mutation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/zentinel.toml", .data = ai_stub_config ++ "[report]\noutput_dir = \"build/mutation\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/build/mutation/report.json", .data = ai_mutation_report });
+
+    for ([_][]const []const u8{
+        &.{ "explain", "1" },
+        &.{ "suggest", "1" },
+        &.{"review-tests"},
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("argv: {s}\nstderr: {s}\n", .{ argv[0], run.stderr });
+        try expectEqual(@as(u8, 0), run.code);
+        try expectEqualStrings(ai_provider_note, run.stderr);
+    }
+}
+
 test "doctest suggest and suggest-missing point at the documentation's own gap" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
