@@ -1533,7 +1533,7 @@ fn runRun(
     if (std.Io.Dir.path.dirname(out_path)) |parent| {
         root_dir.createDirPath(io, parent) catch {};
     }
-    root_dir.writeFile(io, .{ .sub_path = out_path, .data = json }) catch |err| {
+    writeFileAtomic(gpa, io, root_dir, out_path, json) catch |err| {
         try stderr.print("error: could not write report to {s}: {s}\n", .{ out_path, @errorName(err) });
         return 2;
     };
@@ -1551,7 +1551,7 @@ fn runRun(
     const cache_path = try gpa.print("{s}/cache.json", .{cfg.cache_directory});
     if (!zentinel.config.pathEscapesRoot(io, root_dir, cache_path)) {
         if (std.Io.Dir.path.dirname(cache_path)) |parent| root_dir.createDirPath(io, parent) catch {};
-        root_dir.writeFile(io, .{ .sub_path = cache_path, .data = cache_json }) catch {};
+        writeFileAtomic(gpa, io, root_dir, cache_path, cache_json) catch {};
     }
 
     // Bound the disk result store (best-effort LRU): keep the newest entries,
@@ -1614,12 +1614,33 @@ fn writeFormatArtifacts(
         const path = try gpa.print("{s}/{s}", .{ cfg.report_output_dir, kind.fileName() });
         if (zentinel.config.pathEscapesRoot(io, root_dir, path)) return try outputDirProblem(stderr, path, .escapes);
         root_dir.createDirPath(io, cfg.report_output_dir) catch {};
-        root_dir.writeFile(io, .{ .sub_path = path, .data = rendered }) catch |err| {
+        writeFileAtomic(gpa, io, root_dir, path, rendered) catch |err| {
             try stderr.print("error: could not write report artifact {s}: {s}\n", .{ path, @errorName(err) });
             return 2;
         };
     }
     return null;
+}
+
+/// Replace the file at `path` (relative to `root_dir`) with `data` atomically,
+/// as `DiskResultStore.put` does: the bytes go to a new temporary file beside
+/// it (`<path>.<random hex>.tmp`, created exclusively, so nothing existing is
+/// written through), which is then renamed over the target. A write that fails
+/// part-way -- a full disk, a file size limit -- removes the temporary file and
+/// leaves the previous file whole, and a reader never sees a partial file.
+fn writeFileAtomic(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const tmp = try gpa.print("{s}.{x:0>16}.tmp", .{ path, std.mem.readInt(u64, &nonce, .little) });
+    root_dir.writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true } }) catch |err| {
+        // A name that already existed is not ours to delete.
+        if (err != error.PathAlreadyExists) root_dir.deleteFile(io, tmp) catch {};
+        return err;
+    };
+    root_dir.rename(tmp, root_dir, path, io) catch |err| {
+        root_dir.deleteFile(io, tmp) catch {};
+        return err;
+    };
 }
 
 /// Why a report destination can never be written.

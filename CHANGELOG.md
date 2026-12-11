@@ -157,6 +157,13 @@ change between minor versions; breaking changes are called out here.
   replaced the canonical JSON report with that file, which `explain` then
   rejected. It is now a usage error (`ZNTL_CLI_INVALID_OPTION`) before the
   baseline; spellings such as `./out//report.txt` are recognised.
+- **A failed report write no longer destroys the previous report.**
+  `report.json`, the `report.formats` artifacts and `cache.json` were
+  truncated and rewritten in place, so a full disk or a file size limit left a
+  truncated `report.json` that `explain` rejected, beside the previous run's
+  other artifacts. Each file is now written to a temporary file in the same
+  directory and renamed over the old one; a failed write leaves the previous
+  file whole.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now

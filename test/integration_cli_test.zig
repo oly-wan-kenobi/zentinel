@@ -1099,6 +1099,56 @@ test "regression: --output naming a file the run also writes is a usage error" {
     try expectOk(try zentinel(a, tmp.dir, &.{ "run", "--quiet", "--output", "out/report.json" }));
 }
 
+/// `count` functions with one `+` each: a project whose report is large.
+fn writeManyMutantsProject(a: std.mem.Allocator, dir: std.Io.Dir, count: usize, config_text: []const u8) !void {
+    const io = std.testing.io;
+    var src: std.ArrayList(u8) = .empty;
+    for (0..count) |i| try src.print(a, "pub fn f{d}(x: i32) i32 {{\n    return x + {d};\n}}\n", .{ i, i });
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = "src/calc.zig", .data = src.items });
+    try dir.writeFile(io, .{ .sub_path = "zentinel.toml", .data = config_text });
+}
+
+// Report files were rewritten in place (truncate, then write), so a write that
+// failed part-way -- a full disk, a file size limit -- left a truncated
+// report.json that `explain` could not read, beside the previous run's other
+// artifacts.
+test "regression: a report write that fails leaves the previous report whole" {
+    if (!is_posix) return error.SkipZigTest; // sh, ulimit, SIGXFSZ
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config_text = true_config ++ "\n[report]\nformats = [\"text\", \"json\"]\n";
+    try writeManyMutantsProject(a, tmp.dir, 48, config_text);
+    try expectOk(try zentinel(a, tmp.dir, &.{ "run", "--quiet", "--jobs", "4" }));
+    const before_json = try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit);
+    const before_text = try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.txt", a, read_limit);
+    // `ulimit -f 16` is 8 KiB or 16 KiB depending on the shell's block size:
+    // below the report, above every other file the run writes.
+    try expect(before_json.len > 32 * 1024);
+
+    // A different project, so a partial write could not pass for the old file.
+    try writeManyMutantsProject(a, tmp.dir, 49, config_text);
+    const limited = try spawn(a, tmp.dir, &.{ "sh", "-c", "trap '' XFSZ; ulimit -f 16; exec \"$0\" run --quiet --jobs 4", try exePath(a) });
+    try expectEqual(@as(u8, 2), limited.code);
+    try expectContains(limited.stderr, "could not write report to zig-out/zentinel/report.json");
+
+    try expectEqualStrings(before_json, try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.json", a, read_limit));
+    try expectEqualStrings(before_text, try tmp.dir.readFileAlloc(io, "zig-out/zentinel/report.txt", a, read_limit));
+    var reports = try tmp.dir.openDir(io, "zig-out/zentinel", .{ .iterate = true });
+    defer reports.close(io);
+    var it = reports.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".tmp")) {
+            std.debug.print("temporary file left behind: {s}\n", .{entry.name});
+            return error.TestTemporaryFileLeft;
+        }
+    }
+}
+
 // --- Source files the backend refuses ---------------------------------------------
 
 test "regression: a source file that does not parse is reported with its real line and column" {

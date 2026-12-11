@@ -13,6 +13,8 @@ zentinel reports are deterministic artifacts. They must support human diagnosis,
 
 `zentinel run --report <type>` prints one of these to stdout. Independently, a run writes report files to `report.output_dir` (`docs/CONFIG_SPEC.md`, Report Section): the canonical `report.json` always, plus one file per format listed in `report.formats` — `report.txt`, `report.jsonl`, `report.junit.xml`. The file contents are the same renderings described below; the text file is the default (not `--verbose`, not `--quiet`) rendering.
 
+Each file is replaced atomically: `report.json` (or the `--output` file), each `report.formats` artifact and `cache.json` are written to a new temporary file in the same directory (`<name>.<random hex>.tmp`) and then renamed over the previous file. A reader sees the previous file or the new one, never a partial one. A write that fails (a full disk, a file size limit) removes the temporary file, leaves the previous file whole and fails the run with exit `2`. `report.json` is written first and the run stops at the first file that fails, so the files after it keep the previous run's contents too. Only a process killed during the write can leave a temporary file behind.
+
 JSON is the canonical report format.
 
 ## Text Encoding

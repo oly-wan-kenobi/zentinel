@@ -315,7 +315,7 @@ A documented option must not be silently ignored; command dispatch must reject u
 
 The git-derived scopes read file names exactly as git stores them (NUL-separated, never C-quoted), so a path with a space, a quote or a non-ASCII character stays in scope. A new file is part of a change before it is ever staged, so untracked files are included unless `.gitignore` (or another git exclude) covers them.
 
-`run` writes the canonical JSON report to `report.output_dir` (or `--output`), plus one artifact file per format listed in `report.formats` (`docs/CONFIG_SPEC.md`, Report Section). `--report` selects only what is printed to stdout. When `backend.default` is not `ast`, `run` says on stderr that it uses the stable AST backend regardless.
+`run` writes the canonical JSON report to `report.output_dir` (or `--output`), plus one artifact file per format listed in `report.formats` (`docs/CONFIG_SPEC.md`, Report Section). Each report file, and `cache.json`, is replaced atomically through a temporary file and a rename in the same directory, so a failed write (`error: could not write report to <path>: <reason>`, exit `2`) leaves the previous file whole (`docs/REPORT_FORMAT.md`, Report Types). `--report` selects only what is printed to stdout. When `backend.default` is not `ast`, `run` says on stderr that it uses the stable AST backend regardless.
 
 Default text output emphasizes survivors and diagnostics, not percentages.
 
