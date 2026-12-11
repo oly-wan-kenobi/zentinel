@@ -510,9 +510,12 @@ const RunCtx = struct {
     /// `environment_policy = minimal` label truthful.
     env: *const std.process.Environ.Map,
     cleanup_failures: std.atomic.Value(u32),
-    /// The unmutated workspace copy the baseline and the selection preflight
-    /// run in (worker_pool.createBaselineWorkspace); set before any command runs.
+    /// The unmutated workspace copy the baseline runs in; set before any
+    /// command runs.
     baseline_dir: ?std.Io.Dir = null,
+    /// The run's snapshot of the project (worker_pool.createSnapshot): every
+    /// workspace of the run is copied from it.
+    snapshot_dir: ?std.Io.Dir = null,
 };
 
 /// Run one configured command via direct argv (no shell), honoring the
@@ -592,13 +595,12 @@ fn baselineRunFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.RawO
     return execProcess(rt, argv, .{ .dir = rt.baseline_dir.? });
 }
 
-/// Create the run's unmutated workspace, retrying a transient failure like
-/// `setupWorkspaceRetrying` does for mutant workspaces.
-fn setupBaselineWorkspace(rt: *RunCtx, skips: *zentinel.worker_pool.CopySkips) !Workspace {
+/// Create the run's unmutated workspace from the run's snapshot, retrying a
+/// transient failure like `setupWorkspaceRetrying` does for mutant workspaces.
+fn setupBaselineWorkspace(rt: *RunCtx) !Workspace {
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        skips.* = .{};
-        return zentinel.worker_pool.createBaselineWorkspace(rt.io, rt.gpa, rt.root_dir, rt.run_id, &rt.cleanup_failures, rt.siblings, skips) catch |err| {
+        return zentinel.worker_pool.createWorkspaceFromSnapshot(rt.io, rt.gpa, rt.root_dir, rt.snapshot_dir.?, rt.run_id, zentinel.worker_pool.baseline_workspace_name, null, &rt.cleanup_failures, rt.siblings) catch |err| {
             if (attempt + 1 >= workspace_setup_attempts) return err;
             std.Thread.yield() catch {};
             continue;
@@ -656,13 +658,13 @@ fn workspaceRunFn(ctx: *anyopaque, argv: []const []const u8) zentinel.runner.Raw
 const Workspace = zentinel.worker_pool.Workspace;
 
 /// Build an isolated per-mutant workspace under the zentinel-controlled cache
-/// location: copy the project tree (minus caches/VCS), then overwrite the
+/// location: copy the run's snapshot of the project, then overwrite the
 /// mutated file with the patched bytes. Isolated by run + content-addressed
 /// mutant id, so the developer working tree is never modified. The workspace
 /// lifecycle (creation + failure-path unwind) lives in worker_pool beside
 /// the workspace path helpers; on success the caller owns `ws.dir`/`ws.rel`.
 fn setupWorkspace(rt: *RunCtx, m: zentinel.mutant.Mutant, patched: []const u8) !Workspace {
-    return zentinel.worker_pool.createMutantWorkspace(rt.io, rt.gpa, rt.root_dir, rt.run_id, m.id, m.file, patched, &rt.cleanup_failures, rt.siblings);
+    return zentinel.worker_pool.createWorkspaceFromSnapshot(rt.io, rt.gpa, rt.root_dir, rt.snapshot_dir.?, rt.run_id, m.id, .{ .file = m.file, .bytes = patched }, &rt.cleanup_failures, rt.siblings);
 }
 
 /// Number of times to attempt the per-mutant workspace copy before giving up.
@@ -828,19 +830,16 @@ fn mutantRunModesFn(
     }
 }
 
-/// Build the run observation metadata (run id, ISO timestamp, config hash).
 /// Hex SHA-256 of every input a mutant's workspace can observe beyond the
-/// discovered sources (`run_command.Observation.workspace_inputs_hash`): the files
-/// `worker_pool.copyProjectTree` copies into each workspace (and the symlinks and
-/// empty directories it recreates there), plus the contents of
-/// each `project.workspace_siblings` entry, which workspaces reach through a link.
-/// zentinel's own result-cache and report directories are skipped, since they
-/// change on every run and would otherwise defeat all reuse.
-fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, cfg: zentinel.config.Config) ![]const u8 {
+/// discovered sources (`run_command.Observation.workspace_inputs_hash`): the
+/// digest of the run's snapshot of the project (`worker_pool.createSnapshot`:
+/// exactly what every workspace is copied from, so the key and the copies agree
+/// by construction), plus the contents of each `project.workspace_siblings`
+/// entry, which workspaces reach through a link.
+fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, cfg: zentinel.config.Config, snapshot_digest: [32]u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("zentinel.workspace-inputs.v2\n");
-    const skip = [_][]const u8{ cfg.cache_directory, cfg.report_output_dir };
-    try zentinel.worker_pool.hashProjectTree(io, gpa, root_dir, zentinel.worker_pool.excludedCopyPath, &skip, "", &h);
+    h.update("zentinel.workspace-inputs.v3\n");
+    h.update(&snapshot_digest);
     for (cfg.workspace_siblings) |entry| {
         h.update("sibling\n");
         h.update(entry);
@@ -863,6 +862,7 @@ fn workspaceInputsHash(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir,
     return gpa.dupe(u8, &std.fmt.bytesToHex(out, .lower));
 }
 
+/// Build the run observation metadata (run id, ISO timestamp, config hash).
 fn buildObservation(gpa: std.mem.Allocator, io: std.Io, cfg_bytes: []const u8, zig_label: []const u8, root_label: []const u8) !zentinel.run_command.Observation {
     const ts = std.Io.Timestamp.now(io, .real).toMilliseconds();
     const run_id = try zentinel.allocRunId(gpa, io, "run", ts);
@@ -1125,15 +1125,23 @@ fn gitChangedFiles(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, bas
 /// Keep the discovered source paths that appear in `changed`. A changed file
 /// outside the include globs (a doc, a build script) has no candidates anyway, so
 /// intersecting against discovered files is what bounds mutation to eligible code.
-fn intersectScope(gpa: std.mem.Allocator, changed: []const []const u8, files: []const zentinel.run_command.FileSource) ![]const []const u8 {
+fn intersectScope(gpa: std.mem.Allocator, changed: []const []const u8, sources: []const []const u8) ![]const []const u8 {
     var set = std.StringHashMap(void).init(gpa);
     defer set.deinit();
     for (changed) |c| try set.put(c, {});
     var list: std.ArrayList([]const u8) = .empty;
-    for (files) |f| {
-        if (set.contains(f.path)) try list.append(gpa, f.path);
+    for (sources) |path| {
+        if (set.contains(path)) try list.append(gpa, path);
     }
     return list.toOwnedSlice(gpa);
+}
+
+/// Whether `path` is one of `paths`.
+fn containsPath(paths: []const []const u8, path: []const u8) bool {
+    for (paths) |p| {
+        if (std.mem.eql(u8, p, path)) return true;
+    }
+    return false;
 }
 
 /// Resolve the diff-scope CLI inputs into `opts.scope_files` (the project-relative
@@ -1146,13 +1154,13 @@ fn resolveScopeFiles(
     io: std.Io,
     root_dir: std.Io.Dir,
     opts: *zentinel.run_command.Options,
-    files: []const zentinel.run_command.FileSource,
+    sources: []const []const u8,
     stderr: *std.Io.Writer,
 ) !?u8 {
     var scope: []const []const u8 = undefined;
     if (opts.scope_files_csv) |csv| {
         const requested = try splitScopeCsv(gpa, csv);
-        scope = try intersectScope(gpa, requested, files);
+        scope = try intersectScope(gpa, requested, sources);
         // An explicit entry that names no eligible source file is most often a
         // typo; say so instead of silently running a narrower scope.
         for (requested) |entry| {
@@ -1169,7 +1177,7 @@ fn resolveScopeFiles(
             try stderr.flush();
             return 2;
         };
-        scope = try intersectScope(gpa, changed, files);
+        scope = try intersectScope(gpa, changed, sources);
     } else {
         return null; // no diff-scope requested -> full run
     }
@@ -1306,21 +1314,18 @@ fn runRun(
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
     const discovered = (try discoverSources(gpa, io, root_dir, cfg, stderr)) orelse return 2;
-    var files: std.ArrayList(zentinel.run_command.FileSource) = .empty;
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
             return 2;
         }
-        const bytes = (try readSourceFile(gpa, io, root_dir, rel, stderr)) orelse return 2;
-        try files.append(gpa, .{ .path = rel, .source = bytes });
     }
 
     // Resolve opt-in diff-scoping (--changed-only/--diff/--scope-files) into the
     // project-relative set the deterministic core filters candidates by. Git lives
     // here in the adapter, never in the core (I-022); no scope flag leaves the run
     // unscoped (today's behavior, byte-for-byte).
-    if (try resolveScopeFiles(gpa, io, root_dir, &options, files.items, stderr)) |code| return code;
+    if (try resolveScopeFiles(gpa, io, root_dir, &options, discovered, stderr)) |code| return code;
 
     // A sibling that is not there makes every workspace link dangle and every
     // mutant fail to build, which the gate reads as nothing decided; refuse first.
@@ -1340,18 +1345,6 @@ fn runRun(
     const run_start_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
     var obs = try buildObservation(gpa, io, cfg_bytes, zig_label, "<project>");
     obs.environment_hash = try zentinel.cache.environmentHash(gpa, &minimal_env);
-    // The result-cache key must cover everything a mutant's workspace can observe,
-    // not only the mutated sources: tests, build.zig, helpers and sibling trees.
-    // If any input cannot be read, the run gets no result cache at all (neither
-    // reuse nor persistence) rather than a key that might miss a change.
-    if (!options.no_cache and cfg.cache_enabled) {
-        if (workspaceInputsHash(gpa, io, root_dir, cfg)) |digest| {
-            obs.workspace_inputs_hash = digest;
-        } else |err| {
-            options.no_cache = true;
-            if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs ({s})\n", .{@errorName(err)}) catch {};
-        }
-    }
 
     // The parallel mutant phase (worker_pool.run with --jobs > 1) has worker
     // threads allocate concurrently through rt.gpa (sandbox.apply, std.process.run
@@ -1398,6 +1391,66 @@ fn runRun(
     // workspace, so an aborted run's full-tree copies cannot accumulate under
     // the cache namespace; a live run's container is locked and kept.
     sweepStaleRunWorkspaces(io, gpa, root_dir, rt.run_id);
+
+    // One snapshot of the project, taken now: every workspace of this run (the
+    // baseline, each selection preflight, each mutant) is copied from it, the
+    // sources are read from it, and the result-cache key is its digest. A file
+    // saved while the run is going therefore reaches no workspace and cannot be
+    // cached under a key that does not describe it. zentinel's own outputs are
+    // left out of both copy and key (docs/PERFORMANCE_STRATEGY.md).
+    const output_dirs = [_][]const u8{ cfg.cache_directory, cfg.report_output_dir };
+    var output_file_buf: [1][]const u8 = undefined;
+    var output_files: []const []const u8 = &.{};
+    if (options.output) |out| {
+        output_file_buf[0] = try zentinel.project_model.canonicalRelativePath(gpa, out);
+        output_files = output_file_buf[0..1];
+    }
+    const want_digest = !options.no_cache and cfg.cache_enabled;
+    var copy_skips: zentinel.worker_pool.CopySkips = .{};
+    var snapshot_failure: zentinel.worker_pool.CopyFailure = .{};
+    const snapshot = zentinel.worker_pool.createSnapshot(io, gpa, root_dir, rt.run_id, cfg.workspace_siblings, .{
+        .output_dirs = &output_dirs,
+        .output_files = output_files,
+        .required = discovered,
+        .digest = want_digest,
+        .skips = &copy_skips,
+        .failure = &snapshot_failure,
+    }) catch |err| {
+        const at = snapshot_failure.path();
+        if (at.len != 0 and containsPath(discovered, at)) {
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ at, @errorName(snapshot_failure.cause) });
+            return 2;
+        }
+        if (at.len != 0) {
+            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not copy the project for this run: {s}: {s}\n", .{ at, @errorName(snapshot_failure.cause) });
+        } else {
+            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not copy the project for this run ({s})\n", .{@errorName(err)});
+        }
+        return 4;
+    };
+    rt.snapshot_dir = snapshot.dir;
+    // Closed before the container is removed (the success path closes it itself).
+    var snapshot_open = true;
+    defer if (snapshot_open) snapshot.dir.close(io);
+
+    var files: std.ArrayList(zentinel.run_command.FileSource) = .empty;
+    for (discovered) |rel| {
+        const bytes = (try readSourceFile(gpa, io, snapshot.dir, rel, stderr)) orelse return 2;
+        try files.append(gpa, .{ .path = rel, .source = bytes });
+    }
+
+    // The result-cache key must cover everything a mutant's workspace can observe,
+    // not only the mutated sources: tests, build.zig, helpers and sibling trees.
+    // If any input cannot be read, the run gets no result cache at all (neither
+    // reuse nor persistence) rather than a key that might miss a change.
+    if (want_digest) {
+        if (workspaceInputsHash(gpa, io, root_dir, cfg, snapshot.digest)) |digest| {
+            obs.workspace_inputs_hash = digest;
+        } else |err| {
+            options.no_cache = true;
+            if (!options.quiet) stderr.print("note: result cache disabled for this run: could not hash the workspace inputs ({s})\n", .{@errorName(err)}) catch {};
+        }
+    }
     const baseline_executor = zentinel.runner.Executor{ .ctx = &rt, .runFn = baselineRunFn };
     const mutant_executor = zentinel.run_command.MutantRunner{ .ctx = &rt, .runFn = mutantRunFn, .runSpecsFn = mutantRunSpecsFn, .runModesFn = mutantRunModesFn };
 
@@ -1438,16 +1491,7 @@ fn runRun(
 
     // The unmutated workspace the baseline runs in. Without it nothing can be
     // judged, so a failure here stops the run (docs/FAILURE_MODES.md F-010).
-    var copy_skips: zentinel.worker_pool.CopySkips = .{};
-    const baseline_ws = setupBaselineWorkspace(&rt, &copy_skips) catch |err| {
-        // Workspaces are never created through a symlink that leaves the project
-        // (an untrusted checkout must not direct writes elsewhere), and for the
-        // same reason nothing is cleaned up through one. Name that cause: the
-        // bare error says only that creation failed.
-        if (zentinel.config.pathEscapesRoot(io, root_dir, workspaces_parent)) {
-            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project: {s} leaves the project root through a symlink\n", .{workspaces_parent});
-            return 4;
-        }
+    const baseline_ws = setupBaselineWorkspace(&rt) catch |err| {
         try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not create the unmutated workspace copy of the project ({s})\n", .{@errorName(err)});
         return 4;
     };
@@ -1497,6 +1541,8 @@ fn runRun(
     {
         baseline_ws.dir.close(io);
         baseline_dir_open = false;
+        snapshot.dir.close(io);
+        snapshot_open = false;
         container_live = false;
         if (!container.release(rt.io, rt.root_dir)) {
             _ = rt.cleanup_failures.fetchAdd(1, .monotonic);

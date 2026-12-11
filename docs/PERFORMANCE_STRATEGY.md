@@ -21,11 +21,27 @@ Cache keys must include:
 - backend name and backend version
 - operator name
 - source file content hash
-- project hash: every discovered source, plus a digest of every other input a mutant's workspace can observe. That means each file the workspace copy receives (tests, `build.zig`, `build.zig.zon`, helpers, data files) and the contents of each `project.workspace_siblings` entry, minus zentinel's own `cache.directory` and `report.output_dir`. A verdict depends on the tests as much as on the mutated source: without this, strengthening a test would keep serving the old `survived`. If any input cannot be read, the run uses no result cache rather than a key that could miss a change.
+- project hash: every discovered source, plus a digest of every other input a mutant's workspace can observe (see "What the project hash covers" below). A verdict depends on the tests as much as on the mutated source: without this, strengthening a test would keep serving the old `survived`. If any input cannot be read, the run uses no result cache rather than a key that could miss a change.
 - config hash
 - test command
 - mode
 - relevant environment normalization
+
+### What the project hash covers
+
+At its start a run copies the project once, into `.zig-cache/zentinel/workspaces/<run_id>/snapshot`. Every workspace of the run (the baseline, each selection preflight, each mutant) is copied from that snapshot, the discovered sources are read from it, and its digest is computed in the same pass from the bytes written. Copy and key are one walk with one exclusion list, so the key covers exactly what a workspace receives:
+
+- each regular file: its path, its content, and whether it is executable;
+- each symlink the copy recreates (a relative target that stays inside the project): its path and target;
+- each directory that is empty in the copy: its path.
+
+Left out of the snapshot, and therefore of every workspace and of the key:
+
+- directories named `.zig-cache`, `zig-out` or `.git`, at any depth;
+- symlinks with an absolute target or one that leaves the project, and entries that are not regular files, directories or symlinks;
+- zentinel's own outputs: `cache.directory`, `report.output_dir`, and an explicit `--output` file together with the files beside it named `<output>.<suffix>` (the temporary files of a write). A test that reads under these locations does not find them in a workspace.
+
+A file saved while a run is going (an editor, a `git checkout`) reaches no workspace of that run and does not change its key: the run tests, and caches, the tree it started with.
 
 Cache keys use `backend_version` values such as `ast.v1.zig-0.17.1` rather than a loose backend name when backend mapping, patch generation, or Zig coupling can affect observable results.
 

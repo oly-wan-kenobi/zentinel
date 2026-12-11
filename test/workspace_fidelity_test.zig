@@ -349,3 +349,94 @@ test "the workspace-inputs hash does not depend on whether a directory is implie
     const dir_digest = try treeDigest(io, gpa, two.dir, &.{});
     try expect(!std.mem.eql(u8, &file_digest, &dir_digest));
 }
+
+// --- The run snapshot -----------------------------------------------------------
+
+fn snapshotHas(io: std.Io, snap: std.Io.Dir, path: []const u8) bool {
+    return kindOf(io, snap, path) != null;
+}
+
+test "regression: the run snapshot leaves zentinel's outputs out and its digest describes exactly what it holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub const x = 1;\n" });
+    // `report.output_dir = "reports"`: a test reading reports/limit.txt used to
+    // see it in every workspace while the cache key ignored it, so editing it
+    // served a stale verdict.
+    try tmp.dir.createDirPath(io, "reports");
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/limit.txt", .data = "5\n" });
+    try tmp.dir.createDirPath(io, "reports-old");
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports-old/keep.txt", .data = "k\n" });
+    // `--output ci.json`, and a temporary file a write of it left behind.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json.1a2b.tmp", .data = "{" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.jsonl", .data = "not ours\n" });
+    // A discovered source under an output directory is still copied.
+    try tmp.dir.createDirPath(io, "gen");
+    try tmp.dir.writeFile(io, .{ .sub_path = "gen/table.zig", .data = "pub const t = 0;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gen/other.txt", .data = "o\n" });
+    try tmp.dir.createDirPath(io, "scratch");
+
+    const options: wp.SnapshotOptions = .{
+        .output_dirs = &.{ "reports", "gen" },
+        .output_files = &.{"ci.json"},
+        .required = &.{ "src/main.zig", "gen/table.zig" },
+    };
+    const first = try wp.createSnapshot(io, a, tmp.dir, "run_s1000000000000000000", &.{}, options);
+    defer first.dir.close(io);
+
+    try expect(snapshotHas(io, first.dir, "src/main.zig"));
+    try expect(snapshotHas(io, first.dir, "reports-old/keep.txt"));
+    try expect(snapshotHas(io, first.dir, "ci.jsonl"));
+    try expect(snapshotHas(io, first.dir, "gen/table.zig"));
+    try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, first.dir, "scratch"));
+    try expect(!snapshotHas(io, first.dir, "reports"));
+    try expect(!snapshotHas(io, first.dir, "ci.json"));
+    try expect(!snapshotHas(io, first.dir, "ci.json.1a2b.tmp"));
+    try expect(!snapshotHas(io, first.dir, "gen/other.txt"));
+    // The run's own container is under .zig-cache and never copied into itself.
+    try expect(!snapshotHas(io, first.dir, ".zig-cache"));
+
+    // The key is the digest of exactly what the snapshot holds.
+    try expectEqual(try treeDigest(io, std.testing.allocator, first.dir, &.{}), first.digest);
+
+    // A later run's outputs do not change the key...
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports/report.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci.json", .data = "{\"run\": 2}" });
+    const second = try wp.createSnapshot(io, a, tmp.dir, "run_s2000000000000000000", &.{}, options);
+    defer second.dir.close(io);
+    try expectEqual(first.digest, second.digest);
+    // ...an input does.
+    try tmp.dir.writeFile(io, .{ .sub_path = "reports-old/keep.txt", .data = "changed\n" });
+    const third = try wp.createSnapshot(io, a, tmp.dir, "run_s3000000000000000000", &.{}, options);
+    defer third.dir.close(io);
+    try expect(!std.mem.eql(u8, &first.digest, &third.digest));
+}
+
+test "the run snapshot keeps a file's executable bit, and the key covers it" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tools/check.sh", .data = "exit 0\n" });
+    const plain = try wp.createSnapshot(io, a, tmp.dir, "run_x1000000000000000000", &.{}, .{});
+    defer plain.dir.close(io);
+
+    try tmp.dir.setFilePermissions(io, "tools/check.sh", std.Io.File.Permissions.fromMode(0o755), .{});
+    const executable = try wp.createSnapshot(io, a, tmp.dir, "run_x2000000000000000000", &.{}, .{});
+    defer executable.dir.close(io);
+    const st = try executable.dir.statFile(io, "tools/check.sh", .{});
+    try expect(st.permissions.toMode() & 0o111 != 0);
+    try expect(!std.mem.eql(u8, &plain.digest, &executable.digest));
+}

@@ -318,6 +318,21 @@ change between minor versions; breaking changes are called out here.
   or its mutants were reported (and cached) as `killed`. Each run now holds an
   OS file lock on its container for its whole life, and a run removes only
   containers whose lock it can take or that have no lock file.
+- **Editing the project during a run no longer leaks into it or into the
+  cache.** Each mutant workspace was copied from the live project when it was
+  created, while the cache key was computed once at the start: a file saved
+  mid-run changed the remaining verdicts, which were then cached as if they
+  belonged to the original tree. A run now copies the project once, at its
+  start, builds every workspace from that snapshot, and computes the key from
+  the same snapshot.
+- **The cache key and the workspace copy agree on which files count.**
+  `cache.directory` and `report.output_dir` were copied into every workspace
+  but left out of the key, so a test reading data there was served a stale
+  verdict after the data changed. An `--output` file inside the project was
+  copied and hashed, so every run changed the key and the cache never hit
+  (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
+  now neither copied nor hashed, and the key is computed in the same walk as
+  the copy. It also covers each file's executable bit, which the copy keeps.
 
 ### Added
 

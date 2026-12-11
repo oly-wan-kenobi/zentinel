@@ -2006,3 +2006,89 @@ test "regression: a second run in the same project leaves the first run's worksp
     try expectEqualStrings("survived", try onlyMutantStatus(report));
     try expectEqual(@as(u8, 0), term.exited);
 }
+
+// Every workspace used to be copied from the live project when it was created,
+// while the cache key was computed once at the start. A file saved during a run
+// (an editor, a `git checkout`) reached every later mutant workspace, and the
+// verdicts it produced were cached under the key of the tree before the edit.
+test "regression: a file edited while a run is going reaches none of its workspaces" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "signals");
+    var project = try tmp.dir.openDir(io, "project", .{ .iterate = true });
+    defer project.close(io);
+
+    // The suite passes while data.txt holds 1, whatever the mutation does, so
+    // its one mutant survives -- in a copy of the tree the run started with.
+    const started = try absTmpPath(a, tmp, "signals/started");
+    const go = try absTmpPath(a, tmp, "signals/go");
+    try writeScriptProject(a, io, project, try a.print(
+        \\touch "{s}"
+        \\while [ ! -f "{s}" ]; do sleep 0.05; done
+        \\test "$(cat data.txt)" = 1
+        \\
+    , .{ started, go }), 120000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "1\n" });
+
+    const exe = try exePath(a);
+    var run = try std.process.spawn(io, .{
+        .argv = &.{ exe, "run", "--quiet", "--output", "out.json" },
+        .cwd = .{ .dir = project },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) {
+        tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" }) catch {};
+        _ = run.wait(io) catch {};
+    };
+
+    // The baseline is running; the mutant's workspace does not exist yet.
+    try waitForFile(io, tmp.dir, "signals/started", 60_000);
+    try project.writeFile(io, .{ .sub_path = "data.txt", .data = "2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "signals/go", .data = "" });
+
+    const term = try run.wait(io);
+    reaped = true;
+    try expect(term == .exited);
+    const bytes = try project.readFileAlloc(io, "out.json", a, read_limit);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try expectEqualStrings("passed", baselineCommand(report).get("status").?.string);
+    try expectEqualStrings("survived", try onlyMutantStatus(report));
+    try expectEqual(@as(u8, 0), term.exited);
+}
+
+// `--output ci.json` inside the project put the previous run's report into the
+// tree the cache key was computed from, so every run had a new key and the
+// cache never hit, the example docs/CLI_SPEC.md gives included.
+test "regression: a report written with --output inside the project does not defeat the result cache" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell script
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeScriptProject(a, io, tmp.dir, "exit 0\n", 30000);
+    const exe = try exePath(a);
+    for (0..2) |_| {
+        const result = try std.process.run(a, io, .{
+            .argv = &.{ exe, "run", "--quiet", "--output", "ci.json" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdout_limit = read_limit,
+            .stderr_limit = read_limit,
+        });
+        try expectExit(result, 0);
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "ci.json", a, read_limit);
+    try expect(std.mem.find(u8, bytes, "\"hits\": 1") != null);
+}

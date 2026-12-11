@@ -427,7 +427,220 @@ pub const CopySkips = struct {
     }
 };
 
-/// Whether the symlink at project-relative `link_path` with target `target` can
+/// Where a copy or digest walk failed: the project-relative path (`/`
+/// separators; `.` for the root) and the error, so a diagnostic can name the
+/// entry rather than print a bare error name. Holds its own copy of the path.
+pub const CopyFailure = struct {
+    buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    cause: anyerror = error.Unexpected,
+
+    pub fn path(failure: *const CopyFailure) []const u8 {
+        return failure.buf[0..failure.len];
+    }
+
+    fn set(failure: *CopyFailure, at: []const u8, err: anyerror) void {
+        const n = @min(at.len, failure.buf.len);
+        @memcpy(failure.buf[0..n], at[0..n]);
+        failure.len = n;
+        failure.cause = err;
+    }
+};
+
+/// Record `err` at `at` in `failure` (when given) and return it.
+fn failAt(failure: ?*CopyFailure, at: []const u8, err: anyerror) anyerror {
+    if (failure) |f| f.set(at, err);
+    return err;
+}
+
+/// What a walk leaves out besides the `excluded_descent_dirs` (which it never
+/// enters) and the entries it cannot reproduce (`SkipReason`).
+pub const WalkRules = struct {
+    /// A raw filter owned by the caller (`excludedCopyPath`).
+    copy_excluded: *const fn (path: []const u8) bool = noneExcluded,
+    /// zentinel's own output directories (`cache.directory`,
+    /// `report.output_dir`), project-relative with `/` separators: never
+    /// entered, so neither copied nor hashed, and not reported as skipped.
+    output_dirs: []const []const u8 = &.{},
+    /// zentinel's own output files (an explicit `--output`). Each is left out
+    /// together with the files beside it whose names extend it with a `.`
+    /// suffix (`ci.json.tmp`: the temporary files a write leaves behind).
+    output_files: []const []const u8 = &.{},
+    /// Paths an output rule never removes (the discovered sources). A
+    /// directory holding one is entered even when it is an output directory.
+    required: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Receives the path and cause of a failure.
+    failure: ?*CopyFailure = null,
+
+    fn isOutput(rules: WalkRules, path: []const u8, is_dir: bool) bool {
+        var hit = false;
+        for (rules.output_dirs) |out_dir| {
+            if (out_dir.len == 0) continue;
+            if (std.mem.eql(u8, path, out_dir) or isBeneath(path, out_dir)) hit = true;
+        }
+        if (!is_dir) for (rules.output_files) |out_file| {
+            if (out_file.len == 0) continue;
+            if (std.mem.eql(u8, path, out_file)) hit = true;
+            if (std.mem.startsWith(u8, path, out_file) and path.len > out_file.len and path[out_file.len] == '.' and
+                std.mem.findScalar(u8, path[out_file.len..], '/') == null) hit = true;
+        };
+        if (!hit) return false;
+        const required = rules.required orelse return true;
+        if (!is_dir) return !required.contains(path);
+        var it = required.keyIterator();
+        while (it.next()) |kept| {
+            if (isBeneath(kept.*, path)) return false;
+        }
+        return true;
+    }
+
+    /// Whether an output lies beneath directory `dir`: zentinel creates such a
+    /// directory itself, so it does not count as an (empty) input.
+    fn holdsOutput(rules: WalkRules, dir: []const u8) bool {
+        for (rules.output_dirs) |o| {
+            if (isBeneath(o, dir)) return true;
+        }
+        for (rules.output_files) |o| {
+            if (isBeneath(o, dir)) return true;
+        }
+        return false;
+    }
+};
+
+/// Whether `path` lies strictly beneath directory `dir` (both `/`-separated).
+fn isBeneath(path: []const u8, dir: []const u8) bool {
+    return dir.len > 0 and path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+/// One entry of a walk: its project-relative `path` (`/` separators), and the
+/// open directory holding it with its `name` there. Every access goes through
+/// `parent`, never through `path`, so no path component is ever followed as a
+/// symlink.
+pub const WalkEntry = struct {
+    parent: std.Io.Dir,
+    name: []const u8,
+    path: []const u8,
+};
+
+/// The kind of a directory entry, statted (without following a link) when the
+/// filesystem does not report it (`DT_UNKNOWN`: some network, FUSE and older
+/// filesystems), so such an entry is copied as what it is instead of dropped.
+pub fn effectiveKind(io: std.Io, parent: std.Io.Dir, name: []const u8, reported: std.Io.File.Kind) !std.Io.File.Kind {
+    if (reported != .unknown) return reported;
+    const st = try parent.statFile(io, name, .{ .follow_symlinks = false });
+    return st.kind;
+}
+
+/// Visit exactly what a workspace copy reproduces: descend into every directory
+/// except `excluded_descent_dirs` and zentinel's own output directories, and
+/// report each directory, each regular file and each in-project symlink that the
+/// rules keep; everything else is reported as skipped. Shared by the copy, the
+/// run snapshot and `hashProjectTree`, so the result-cache key covers precisely
+/// what a mutant's workspace receives and the two can never drift apart.
+///
+/// The walk opens every directory and file through its parent's handle without
+/// following a symlink, so an entry swapped for a link during the walk is
+/// refused rather than followed out of `src`. It iterates its own handle on
+/// `src`, so concurrent walks of one directory (parallel workspace copies) do
+/// not share a directory read position. A directory or file the process may not
+/// read is passed to `visitor.unreadable`, which decides whether that is fatal.
+/// Any other failure is recorded in `rules.failure` with its path.
+fn walkCopyable(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    src: std.Io.Dir,
+    rules: WalkRules,
+    visitor: anytype,
+) !void {
+    const Frame = struct { dir: std.Io.Dir, iter: std.Io.Dir.Iterator, path_len: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    var path: std.ArrayList(u8) = .empty;
+    defer {
+        for (stack.items) |frame| frame.dir.close(io);
+        stack.deinit(gpa);
+        path.deinit(gpa);
+    }
+    {
+        const root = src.openDir(io, ".", .{ .iterate = true }) catch |err| return failAt(rules.failure, ".", err);
+        stack.append(gpa, .{ .dir = root, .iter = root.iterate(), .path_len = 0 }) catch |err| {
+            root.close(io);
+            return err;
+        };
+    }
+    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const maybe = top.iter.next(io) catch |err|
+            return failAt(rules.failure, if (top.path_len == 0) "." else path.items[0..top.path_len], err);
+        const raw = maybe orelse {
+            const done = stack.pop().?;
+            done.dir.close(io);
+            continue;
+        };
+        path.shrinkRetainingCapacity(top.path_len);
+        if (top.path_len != 0) try path.append(gpa, '/');
+        try path.appendSlice(gpa, raw.name);
+        const rel = path.items;
+        // `raw.name` lives in the iterator inside `stack`: use it before any
+        // push can move the stack.
+        const entry = WalkEntry{ .parent = top.dir, .name = raw.name, .path = rel };
+        const kind = effectiveKind(io, top.dir, raw.name, raw.kind) catch |err| return failAt(rules.failure, rel, err);
+        switch (kind) {
+            .directory => {
+                // Never enter the cache / build output / VCS trees, nor
+                // zentinel's own output directories.
+                if (isExcludedDescentDir(raw.name)) {
+                    visitor.skipped(rel, .excluded_directory) catch |err| return failAt(rules.failure, rel, err);
+                    continue;
+                }
+                if (rules.isOutput(rel, true)) continue;
+                const sub = top.dir.openDir(io, raw.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+                    if (!isAccessError(err)) return failAt(rules.failure, rel, err);
+                    visitor.unreadable(entry, .directory, err) catch |e| return failAt(rules.failure, rel, e);
+                    continue;
+                };
+                if (!rules.copy_excluded(rel)) visitor.dir(entry) catch |err| {
+                    sub.close(io);
+                    return failAt(rules.failure, rel, err);
+                };
+                stack.append(gpa, .{ .dir = sub, .iter = sub.iterate(), .path_len = path.items.len }) catch |err| {
+                    sub.close(io);
+                    return err;
+                };
+            },
+            .file => {
+                if (rules.copy_excluded(rel) or rules.isOutput(rel, false)) continue;
+                visitor.file(entry) catch |err| {
+                    if (!isAccessError(err)) return failAt(rules.failure, rel, err);
+                    visitor.unreadable(entry, .file, err) catch |e| return failAt(rules.failure, rel, e);
+                };
+            },
+            .sym_link => {
+                if (rules.copy_excluded(rel) or rules.isOutput(rel, false)) continue;
+                const len = top.dir.readLink(io, raw.name, &link_buf) catch |err| return failAt(rules.failure, rel, err);
+                const target = link_buf[0..len];
+                if (linkSkipReason(rel, target)) |reason| {
+                    visitor.skipped(rel, reason) catch |err| return failAt(rules.failure, rel, err);
+                } else {
+                    visitor.link(entry, target) catch |err| return failAt(rules.failure, rel, err);
+                }
+            },
+            else => visitor.skipped(rel, .special_file) catch |err| return failAt(rules.failure, rel, err),
+        }
+    }
+}
+
+/// Whether `err` says the process may not read an entry (as opposed to the
+/// entry being missing or the walk failing).
+fn isAccessError(err: anyerror) bool {
+    return err == error.AccessDenied or err == error.PermissionDenied;
+}
+
+fn noneExcluded(_: []const u8) bool {
+    return false;
+}
+
+/// Whether symlink at project-relative `link_path` with target `target` can
 /// be recreated verbatim in a copy of the project and still mean the same thing
 /// there: the target must be relative and, resolved lexically from the link's
 /// own directory, must stay inside the project root. Such a link points at the
@@ -451,6 +664,46 @@ pub fn linkSkipReason(link_path: []const u8, target: []const u8) ?SkipReason {
     return null;
 }
 
+/// Copy one regular file `entry` to `rel` under `dst`, with the source's
+/// permissions (so an executable script stays executable and a read-only file
+/// stays read-only). The source is opened through its parent without following
+/// a link. When `content` is given, every byte written is also fed to it, so a
+/// digest describes exactly the bytes of the copy even if the source changes
+/// meanwhile. Returns the copied file's permissions.
+fn copyRegular(
+    io: std.Io,
+    entry: WalkEntry,
+    dst: std.Io.Dir,
+    rel: []const u8,
+    buf: []u8,
+    content: ?*std.crypto.hash.sha2.Sha256,
+) !std.Io.File.Permissions {
+    const src_file = try entry.parent.openFile(io, entry.name, .{ .follow_symlinks = false });
+    defer src_file.close(io);
+    const st = try src_file.stat(io);
+    var atomic = try dst.createFileAtomic(io, rel, .{ .permissions = st.permissions, .make_path = true, .replace = true });
+    defer atomic.deinit(io);
+    var offset: u64 = 0;
+    while (true) {
+        const n = try src_file.readPositional(io, &.{buf}, offset);
+        if (n == 0) break;
+        if (content) |h| h.update(buf[0..n]);
+        try atomic.file.writePositionalAll(io, buf[0..n], offset);
+        offset += n;
+    }
+    try atomic.replace(io);
+    return st.permissions;
+}
+
+/// Whether permissions mark a file executable (POSIX only; Windows has no
+/// executable bit).
+fn isExecutable(permissions: std.Io.File.Permissions) bool {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return false;
+    return permissions.toMode() & 0o111 != 0;
+}
+
+const copy_buffer_len = 64 * 1024;
+
 /// Copy the project tree from `src` into `dst`, descending into every directory
 /// EXCEPT `excluded_descent_dirs`. The walker never enters those dirs, which is
 /// what keeps a parallel run's per-mutant workspace builders from racing sibling
@@ -463,10 +716,10 @@ pub fn linkSkipReason(link_path: []const u8, target: []const u8) ?SkipReason {
 /// exists in the workspace too) and every symlink that stays inside the project
 /// (`linkSkipReason`); tests that reach fixtures through such a link or expect a
 /// scratch directory to exist then behave in the copy as they do in the project.
+/// Files keep their permissions.
 ///
 /// A file whose path matches `copyExcluded` (a raw-prefix legacy filter owned by
-/// the caller) is still skipped; an entry that escapes `src` by symlink is
-/// rejected. `src` must be opened with `iterate = true`.
+/// the caller) is still skipped. `src` must be opened with `iterate = true`.
 pub fn copyProjectTree(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -486,99 +739,149 @@ pub fn copyProjectTreeNoting(
     copyExcluded: *const fn (path: []const u8) bool,
     skips: ?*CopySkips,
 ) !void {
+    return copyTree(io, gpa, src, dst, .{ .copy_excluded = copyExcluded }, skips);
+}
+
+fn copyTree(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    src: std.Io.Dir,
+    dst: std.Io.Dir,
+    rules: WalkRules,
+    skips: ?*CopySkips,
+) !void {
+    const buf = try gpa.alloc(u8, copy_buffer_len);
+    defer gpa.free(buf);
     const Copier = struct {
         io: std.Io,
         gpa: std.mem.Allocator,
-        src: std.Io.Dir,
         dst: std.Io.Dir,
         skips: ?*CopySkips,
-        fn file(self: @This(), path: []const u8) !void {
-            try self.src.copyFile(path, self.dst, path, self.io, .{ .make_path = true });
+        buf: []u8,
+        fn file(self: @This(), e: WalkEntry) !void {
+            _ = try copyRegular(self.io, e, self.dst, e.path, self.buf, null);
         }
-        fn dir(self: @This(), path: []const u8) !void {
-            try self.dst.createDirPath(self.io, path);
+        fn dir(self: @This(), e: WalkEntry) !void {
+            try self.dst.createDirPath(self.io, e.path);
         }
-        fn link(self: @This(), path: []const u8, target: []const u8) !void {
-            if (std.Io.Dir.path.dirname(path)) |parent| try self.dst.createDirPath(self.io, parent);
-            try self.dst.symLink(self.io, target, path, .{});
+        fn link(self: @This(), e: WalkEntry, target: []const u8) !void {
+            if (std.Io.Dir.path.dirname(e.path)) |parent| try self.dst.createDirPath(self.io, parent);
+            try self.dst.symLink(self.io, target, e.path, .{});
         }
         fn skipped(self: @This(), path: []const u8, reason: SkipReason) !void {
             if (self.skips) |list| try list.note(self.gpa, path, reason);
         }
+        fn unreadable(_: @This(), _: WalkEntry, _: std.Io.File.Kind, err: anyerror) !void {
+            return err;
+        }
     };
-    try walkCopyable(io, gpa, src, copyExcluded, Copier{ .io = io, .gpa = gpa, .src = src, .dst = dst, .skips = skips });
+    try walkCopyable(io, gpa, src, rules, Copier{ .io = io, .gpa = gpa, .dst = dst, .skips = skips, .buf = buf });
 }
 
-/// Visit exactly what `copyProjectTree` reproduces: descend into every directory
-/// except `excluded_descent_dirs`, and report each directory, each regular file
-/// and each in-project symlink that `copyExcluded` does not reject; everything
-/// else is reported as skipped. An entry that escapes `src` by symlink is
-/// rejected. Shared by the copy and by `hashProjectTree`, so the result-cache key
-/// covers precisely what a mutant's workspace receives and the two can never
-/// drift apart.
-fn walkCopyable(
-    io: std.Io,
+/// The digest of what a copy of a tree contains, assembled from the entries a
+/// walk reports and folded in sorted path order, so it does not depend on
+/// directory iteration order:
+///
+/// - each regular file: its path, whether it is executable, and the SHA-256 of
+///   its content;
+/// - each recreated symlink: its path and its target;
+/// - each directory that is EMPTY in the copy: its path. A directory with
+///   content is implied by the paths beneath it, and a directory that holds
+///   only zentinel's own outputs is created by zentinel, not an input.
+const TreeDigest = struct {
+    const Kind = enum { file, link, dir };
+    const Item = struct {
+        path: []const u8,
+        kind: Kind,
+        target: []const u8 = "",
+        content: [32]u8 = @splat(0),
+        executable: bool = false,
+    };
+
     gpa: std.mem.Allocator,
-    src: std.Io.Dir,
-    copyExcluded: *const fn (path: []const u8) bool,
-    visitor: anytype,
-) !void {
-    var walker = try src.walkSelectively(gpa);
-    defer walker.deinit();
-    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    while (try walker.next(io)) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                // Descend only into non-excluded dirs: never enter the cache /
-                // build output / VCS trees. This removes the sibling-teardown
-                // race and the O(N^2) re-walk that a full `walk()` suffered.
-                if (isExcludedDescentDir(entry.basename)) {
-                    try visitor.skipped(entry.path, .excluded_directory);
-                    continue;
-                }
-                if (!copyExcluded(entry.path)) try visitor.dir(entry.path);
-                try walker.enter(io, entry);
-            },
-            .file => {
-                if (copyExcluded(entry.path)) continue;
-                if (config.pathEscapesRoot(io, src, entry.path)) return error.WorkspaceCreateFailed;
-                try visitor.file(entry.path);
-            },
-            .sym_link => {
-                if (copyExcluded(entry.path)) continue;
-                const len = src.readLink(io, entry.path, &link_buf) catch return error.WorkspaceCreateFailed;
-                const target = link_buf[0..len];
-                if (linkSkipReason(entry.path, target)) |reason| {
-                    try visitor.skipped(entry.path, reason);
-                } else {
-                    try visitor.link(entry.path, target);
-                }
-            },
-            else => try visitor.skipped(entry.path, .special_file),
+    rules: WalkRules,
+    items: std.ArrayList(Item) = .empty,
+    /// Directories known to contain something the copy reproduces.
+    occupied: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(td: *TreeDigest) void {
+        td.occupied.deinit(td.gpa);
+        for (td.items.items) |item| {
+            td.gpa.free(item.path);
+            td.gpa.free(item.target);
+        }
+        td.items.deinit(td.gpa);
+    }
+
+    fn add(td: *TreeDigest, path: []const u8, item: Item) !void {
+        if (item.kind == .dir and td.rules.holdsOutput(path)) return;
+        const owned = try td.gpa.dupe(u8, path);
+        errdefer td.gpa.free(owned);
+        // Reserve first: once the item is listed `deinit` frees its strings,
+        // so nothing may fail after that.
+        try td.items.ensureUnusedCapacity(td.gpa, 1);
+        try td.occupied.ensureUnusedCapacity(td.gpa, 1);
+        const owned_target = try td.gpa.dupe(u8, item.target);
+        var listed = item;
+        listed.path = owned;
+        listed.target = owned_target;
+        td.items.appendAssumeCapacity(listed);
+        // `owned` outlives the map (both are freed together in `deinit`).
+        if (std.Io.Dir.path.dirname(owned)) |parent| td.occupied.putAssumeCapacity(parent, {});
+    }
+
+    /// Whether `item` is a directory the copy holds with nothing in it.
+    fn isEmptyDir(td: *const TreeDigest, item: Item) bool {
+        return item.kind == .dir and !td.occupied.contains(item.path);
+    }
+
+    fn sort(td: *TreeDigest) void {
+        std.mem.sort(Item, td.items.items, {}, struct {
+            fn lessThan(_: void, a: Item, b: Item) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.lessThan);
+    }
+
+    /// Fold every item into `hasher`, with `prefix` prepended to each path.
+    fn fold(td: *TreeDigest, prefix: []const u8, hasher: *std.crypto.hash.sha2.Sha256) void {
+        td.sort();
+        var numbuf: [20]u8 = undefined;
+        for (td.items.items) |item| {
+            if (item.kind == .dir and !td.isEmptyDir(item)) continue;
+            // A kind tag and length-prefixed fields keep the encoding injective.
+            hasher.update(switch (item.kind) {
+                .file => if (item.executable) "X" else "F",
+                .link => "L",
+                .dir => "D",
+            });
+            const full_len = prefix.len + item.path.len;
+            hasher.update(std.fmt.bufPrint(&numbuf, "{d}", .{full_len}) catch unreachable);
+            hasher.update("\n");
+            hasher.update(prefix);
+            hasher.update(item.path);
+            switch (item.kind) {
+                .dir => {},
+                .link => {
+                    hasher.update(std.fmt.bufPrint(&numbuf, "{d}", .{item.target.len}) catch unreachable);
+                    hasher.update("\n");
+                    hasher.update(item.target);
+                },
+                .file => hasher.update(&item.content),
+            }
         }
     }
-}
-
-fn noneExcluded(_: []const u8) bool {
-    return false;
-}
+};
 
 /// Fold into `hasher` everything a workspace copy of `src` would contain (the
-/// `walkCopyable` set), minus paths `skip` rejects, in sorted path order so the
-/// digest is independent of directory iteration order:
-///
-/// - each regular file: its relative path (with `prefix` prepended) and the
-///   SHA-256 of its content;
-/// - each recreated symlink: its path and its target;
-/// - each directory that would be EMPTY in the copy: its path. A directory with
-///   content is already implied by the paths beneath it.
-///
-/// A file, link or empty directory that is added, removed or renamed, and a file
-/// or link that is edited, changes the digest. `skip` exempts zentinel's own
-/// output directories, which change on every run; their ancestors are not
-/// treated as empty directories either, since zentinel itself creates them. Pass
-/// `copyExcluded = null` for a tree that is linked rather than copied (a
-/// workspace sibling), which still skips the excluded descent dirs.
+/// `walkCopyable` set), minus the directories `skip` names, as `TreeDigest`
+/// describes. A file, link or empty directory that is added, removed or
+/// renamed, and a file or link that is edited, changes the digest. `skip`
+/// exempts zentinel's own output directories, which change on every run; their
+/// ancestors are not treated as empty directories either, since zentinel
+/// itself creates them. A run keys its cache on the digest its snapshot
+/// computes while copying (`createSnapshot`), which equals this digest of the
+/// snapshot's source taken at the same moment.
 pub fn hashProjectTree(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -588,118 +891,184 @@ pub fn hashProjectTree(
     prefix: []const u8,
     hasher: *std.crypto.hash.sha2.Sha256,
 ) !void {
-    const Kind = enum { file, link, dir };
-    const Item = struct { path: []const u8, kind: Kind, target: []const u8 = "" };
+    const rules = WalkRules{ .copy_excluded = copyExcluded orelse noneExcluded, .output_dirs = skip };
+    var td = TreeDigest{ .gpa = gpa, .rules = rules };
+    defer td.deinit();
+    const buf = try gpa.alloc(u8, copy_buffer_len);
+    defer gpa.free(buf);
     const Collector = struct {
-        gpa: std.mem.Allocator,
-        items: *std.ArrayList(Item),
-        /// Directories known to contain something the copy reproduces.
-        occupied: *std.StringHashMapUnmanaged(void),
-        skip: []const []const u8,
-
-        fn isSkipped(self: @This(), path: []const u8) bool {
-            for (self.skip) |skipped_dir| {
-                if (skipped_dir.len == 0) continue;
-                if (std.mem.eql(u8, path, skipped_dir)) return true;
-                if (std.mem.startsWith(u8, path, skipped_dir) and path.len > skipped_dir.len and path[skipped_dir.len] == '/') return true;
+        io: std.Io,
+        td: *TreeDigest,
+        buf: []u8,
+        fn file(self: @This(), e: WalkEntry) !void {
+            const f = try e.parent.openFile(self.io, e.name, .{ .follow_symlinks = false });
+            defer f.close(self.io);
+            const st = try f.stat(self.io);
+            var content = std.crypto.hash.sha2.Sha256.init(.{});
+            var offset: u64 = 0;
+            while (true) {
+                const n = try f.readPositional(self.io, &.{self.buf}, offset);
+                if (n == 0) break;
+                content.update(self.buf[0..n]);
+                offset += n;
             }
-            return false;
+            var item: TreeDigest.Item = .{ .path = "", .kind = .file, .executable = isExecutable(st.permissions) };
+            content.final(&item.content);
+            try self.td.add(e.path, item);
         }
-        /// Whether a skipped directory is `path` itself or lies beneath it.
-        fn holdsSkipped(self: @This(), path: []const u8) bool {
-            for (self.skip) |skipped_dir| {
-                if (std.mem.startsWith(u8, skipped_dir, path) and skipped_dir.len > path.len and skipped_dir[path.len] == '/') return true;
-            }
-            return false;
+        fn link(self: @This(), e: WalkEntry, target: []const u8) !void {
+            try self.td.add(e.path, .{ .path = "", .kind = .link, .target = target });
         }
-        fn add(self: @This(), native_path: []const u8, kind: Kind, target: []const u8) !void {
-            const owned = try self.gpa.dupe(u8, native_path);
-            errdefer self.gpa.free(owned);
-            // The walker yields the platform's separator. The skip list, the
-            // sort order and the digest use `/`, so a Windows path is rewritten;
-            // on POSIX a backslash is an ordinary file-name byte and stays.
-            if (std.Io.Dir.path.sep == '\\') std.mem.replaceScalar(u8, owned, '\\', '/');
-            if (self.isSkipped(owned) or (kind == .dir and self.holdsSkipped(owned))) {
-                self.gpa.free(owned);
-                return;
-            }
-            // Reserve first: once the item is listed the caller frees its
-            // strings, so nothing may fail after that.
-            try self.items.ensureUnusedCapacity(self.gpa, 1);
-            try self.occupied.ensureUnusedCapacity(self.gpa, 1);
-            const owned_target = try self.gpa.dupe(u8, target);
-            self.items.appendAssumeCapacity(.{ .path = owned, .kind = kind, .target = owned_target });
-            // `owned` outlives the map (both are freed together by the caller).
-            if (std.Io.Dir.path.dirname(owned)) |parent| self.occupied.putAssumeCapacity(parent, {});
-        }
-        fn file(self: @This(), path: []const u8) !void {
-            try self.add(path, .file, "");
-        }
-        fn link(self: @This(), path: []const u8, target: []const u8) !void {
-            try self.add(path, .link, target);
-        }
-        fn dir(self: @This(), path: []const u8) !void {
-            try self.add(path, .dir, "");
+        fn dir(self: @This(), e: WalkEntry) !void {
+            try self.td.add(e.path, .{ .path = "", .kind = .dir });
         }
         fn skipped(_: @This(), _: []const u8, _: SkipReason) !void {}
+        fn unreadable(_: @This(), _: WalkEntry, _: std.Io.File.Kind, err: anyerror) !void {
+            return err;
+        }
     };
-    var items: std.ArrayList(Item) = .empty;
-    var occupied: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        occupied.deinit(gpa);
-        for (items.items) |item| {
-            gpa.free(item.path);
-            gpa.free(item.target);
-        }
-        items.deinit(gpa);
-    }
-    try walkCopyable(io, gpa, src, copyExcluded orelse noneExcluded, Collector{ .gpa = gpa, .items = &items, .occupied = &occupied, .skip = skip });
-    std.mem.sort(Item, items.items, {}, struct {
-        fn lessThan(_: void, a: Item, b: Item) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
-        }
-    }.lessThan);
+    try walkCopyable(io, gpa, src, rules, Collector{ .io = io, .td = &td, .buf = buf });
+    td.fold(prefix, hasher);
+}
 
-    var numbuf: [20]u8 = undefined;
-    var read_buf: [64 * 1024]u8 = undefined;
-    var chunk: [64 * 1024]u8 = undefined;
-    for (items.items) |item| {
-        if (item.kind == .dir and occupied.contains(item.path)) continue;
-        // A kind tag and length-prefixed fields keep the encoding injective.
-        hasher.update(switch (item.kind) {
-            .file => "F",
-            .link => "L",
-            .dir => "D",
-        });
-        const full_len = prefix.len + item.path.len;
-        hasher.update(std.mem.print(&numbuf, "{d}", .{full_len}) catch unreachable);
-        hasher.update("\n");
-        hasher.update(prefix);
-        hasher.update(item.path);
+/// Leaf name of a run's snapshot of the project (`createSnapshot`). Mutant ids
+/// are `m_...`, so it cannot collide with a per-mutant workspace.
+pub const snapshot_name = "snapshot";
 
-        switch (item.kind) {
-            .dir => {},
-            .link => {
-                hasher.update(std.mem.print(&numbuf, "{d}", .{item.target.len}) catch unreachable);
-                hasher.update("\n");
-                hasher.update(item.target);
-            },
-            .file => {
-                var file = try src.openFile(io, item.path, .{});
-                defer file.close(io);
-                var reader = file.reader(io, &read_buf);
-                var content = std.crypto.hash.sha2.Sha256.init(.{});
-                while (true) {
-                    const n = try reader.interface.readSliceShort(&chunk);
-                    content.update(chunk[0..n]);
-                    if (n < chunk.len) break;
-                }
-                var digest: [32]u8 = undefined;
-                content.final(&digest);
-                hasher.update(&digest);
-            },
+/// Leaf name of the fresh workspace a selection preflight runs in.
+pub const preflight_workspace_name = "preflight";
+
+/// Names inside a run container that a `project.workspace_siblings` link may
+/// not take.
+const reserved_leaf_names = [_][]const u8{ snapshot_name, baseline_workspace_name, preflight_workspace_name };
+
+fn checkSiblingNames(siblings: []const []const u8) !void {
+    for (siblings) |entry| {
+        const name = config.siblingName(entry) orelse return error.WorkspaceCreateFailed;
+        for (reserved_leaf_names) |reserved| {
+            if (std.mem.eql(u8, name, reserved)) return error.WorkspaceCreateFailed;
         }
     }
+}
+
+pub const SnapshotOptions = struct {
+    /// zentinel's own output directories (`cache.directory`,
+    /// `report.output_dir`): left out of the snapshot and its digest.
+    output_dirs: []const []const u8 = &.{},
+    /// zentinel's own output files (an explicit `--output`), with the files
+    /// beside them that extend their name with a `.` suffix.
+    output_files: []const []const u8 = &.{},
+    /// Paths that must be in the snapshot (the discovered sources): no output
+    /// rule removes one.
+    required: []const []const u8 = &.{},
+    /// Compute `Snapshot.digest` (needed only for the result cache).
+    digest: bool = true,
+    /// Receives what the snapshot left out, which every workspace then lacks.
+    skips: ?*CopySkips = null,
+    /// Receives the path and cause when the snapshot fails.
+    failure: ?*CopyFailure = null,
+};
+
+/// A run's copy of the project, taken once at the start of the run. Every
+/// workspace of the run (baseline, selection preflight, mutants) is copied from
+/// it, and the result-cache key is computed from it, so a file edited, added or
+/// removed in the project while the run is going reaches neither.
+pub const Snapshot = struct {
+    /// `{workspaceRunBase}/snapshot`, project-relative.
+    rel: []const u8,
+    dir: std.Io.Dir,
+    /// `TreeDigest` of exactly what the snapshot holds (zero when not asked).
+    digest: [32]u8,
+};
+
+/// Copy the project at `root_dir` into run `run_id`'s container, as a workspace
+/// copy would (`walkCopyable`) minus zentinel's own outputs, and compute in the
+/// same pass the digest of what was copied: the content hash of each file is
+/// taken from the bytes written, so key and copy cannot disagree even if the
+/// project changes during the copy. Directories are created only where the
+/// digest lists them (empty) or something is copied into them.
+pub fn createSnapshot(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    run_id: []const u8,
+    siblings: []const []const u8,
+    options: SnapshotOptions,
+) !Snapshot {
+    // A sibling link of a reserved name would occupy a workspace's own path.
+    try checkSiblingNames(siblings);
+    const rel = try workspaceRoot(arena, run_id, snapshot_name);
+    if (config.pathEscapesRoot(io, root_dir, rel)) return error.WorkspaceCreateFailed;
+    try root_dir.createDirPath(io, rel);
+    errdefer root_dir.deleteTree(io, rel) catch {};
+    var snap_dir = try root_dir.openDir(io, rel, .{ .iterate = true });
+    errdefer snap_dir.close(io);
+
+    var required: std.StringHashMapUnmanaged(void) = .empty;
+    defer required.deinit(arena);
+    for (options.required) |path| try required.put(arena, path, {});
+    const rules = WalkRules{
+        .copy_excluded = excludedCopyPath,
+        .output_dirs = options.output_dirs,
+        .output_files = options.output_files,
+        .required = &required,
+        .failure = options.failure,
+    };
+    var td = TreeDigest{ .gpa = arena, .rules = rules };
+    defer td.deinit();
+    const buf = try arena.alloc(u8, copy_buffer_len);
+    defer arena.free(buf);
+
+    const Snapshotter = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        dst: std.Io.Dir,
+        td: *TreeDigest,
+        skips: ?*CopySkips,
+        buf: []u8,
+        digest: bool,
+        fn file(self: @This(), e: WalkEntry) !void {
+            var content = std.crypto.hash.sha2.Sha256.init(.{});
+            const permissions = try copyRegular(self.io, e, self.dst, e.path, self.buf, if (self.digest) &content else null);
+            var item: TreeDigest.Item = .{ .path = "", .kind = .file, .executable = isExecutable(permissions) };
+            content.final(&item.content);
+            try self.td.add(e.path, item);
+        }
+        fn link(self: @This(), e: WalkEntry, target: []const u8) !void {
+            if (std.Io.Dir.path.dirname(e.path)) |parent| try self.dst.createDirPath(self.io, parent);
+            try self.dst.symLink(self.io, target, e.path, .{});
+            try self.td.add(e.path, .{ .path = "", .kind = .link, .target = target });
+        }
+        fn dir(self: @This(), e: WalkEntry) !void {
+            // Created after the walk, only if it ends up empty (see below).
+            try self.td.add(e.path, .{ .path = "", .kind = .dir });
+        }
+        fn skipped(self: @This(), path: []const u8, reason: SkipReason) !void {
+            if (self.skips) |list| try list.note(self.gpa, path, reason);
+        }
+        fn unreadable(_: @This(), _: WalkEntry, _: std.Io.File.Kind, err: anyerror) !void {
+            return err;
+        }
+    };
+    try walkCopyable(io, arena, root_dir, rules, Snapshotter{
+        .io = io,
+        .gpa = arena,
+        .dst = snap_dir,
+        .td = &td,
+        .skips = options.skips,
+        .buf = buf,
+        .digest = options.digest,
+    });
+    for (td.items.items) |item| {
+        if (td.isEmptyDir(item)) snap_dir.createDirPath(io, item.path) catch |err| return failAt(options.failure, item.path, err);
+    }
+    var digest: [32]u8 = @splat(0);
+    if (options.digest) {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        td.fold("", &h);
+        h.final(&digest);
+    }
+    return .{ .rel = rel, .dir = snap_dir, .digest = digest };
 }
 
 /// An isolated per-mutant workspace: the project-relative `rel` path and an open
@@ -729,7 +1098,7 @@ pub fn createMutantWorkspace(
     cleanup_failures: *std.atomic.Value(u32),
     siblings: []const []const u8,
 ) !Workspace {
-    return createWorkspace(io, arena, root_dir, run_id, mutant_id, .{ .file = mutant_file, .bytes = patched }, cleanup_failures, siblings, null);
+    return createWorkspace(io, arena, root_dir, root_dir, run_id, mutant_id, .{ .file = mutant_file, .bytes = patched }, cleanup_failures, siblings, null);
 }
 
 /// Workspace leaf name of the unmutated copy. Mutant ids are `m_...`, so it
@@ -737,12 +1106,11 @@ pub fn createMutantWorkspace(
 pub const baseline_workspace_name = "baseline";
 
 /// Build the UNMUTATED workspace of a run: the same copy every mutant workspace
-/// starts from, with no patch applied. The baseline and the selection preflight
-/// run here rather than in the developer's tree, so "the tests pass without a
-/// mutation" is established in exactly the environment mutants are judged in. A
-/// test that depends on something the copy lacks then fails the baseline instead
-/// of being counted as a kill of every mutant. `skips`, when given, receives what
-/// the copy left out.
+/// starts from, with no patch applied. The baseline runs here rather than in the
+/// developer's tree, so "the tests pass without a mutation" is established in
+/// exactly the environment mutants are judged in. A test that depends on
+/// something the copy lacks then fails the baseline instead of being counted as
+/// a kill of every mutant. `skips`, when given, receives what the copy left out.
 pub fn createBaselineWorkspace(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -753,19 +1121,38 @@ pub fn createBaselineWorkspace(
     skips: ?*CopySkips,
 ) !Workspace {
     // A sibling link of the same name would occupy the workspace's own path.
-    for (siblings) |entry| {
-        const name = config.siblingName(entry) orelse return error.WorkspaceCreateFailed;
-        if (std.mem.eql(u8, name, baseline_workspace_name)) return error.WorkspaceCreateFailed;
-    }
-    return createWorkspace(io, arena, root_dir, run_id, baseline_workspace_name, null, cleanup_failures, siblings, skips);
+    try checkSiblingNames(siblings);
+    return createWorkspace(io, arena, root_dir, root_dir, run_id, baseline_workspace_name, null, cleanup_failures, siblings, skips);
 }
 
-const Patch = struct { file: []const u8, bytes: []const u8 };
+/// Build workspace `leaf` of run `run_id` as a copy of the run's `snapshot`
+/// (`createSnapshot`), with `patch` applied when given: the baseline
+/// (`baseline_workspace_name`), a selection preflight
+/// (`preflight_workspace_name`) or a mutant (its id). Same lifecycle as
+/// `createMutantWorkspace`.
+pub fn createWorkspaceFromSnapshot(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    snapshot: std.Io.Dir,
+    run_id: []const u8,
+    leaf: []const u8,
+    patch: ?Patch,
+    cleanup_failures: *std.atomic.Value(u32),
+    siblings: []const []const u8,
+) !Workspace {
+    try checkSiblingNames(siblings);
+    return createWorkspace(io, arena, root_dir, snapshot, run_id, leaf, patch, cleanup_failures, siblings, null);
+}
+
+/// The mutated file of a workspace and its new content.
+pub const Patch = struct { file: []const u8, bytes: []const u8 };
 
 fn createWorkspace(
     io: std.Io,
     arena: std.mem.Allocator,
     root_dir: std.Io.Dir,
+    source: std.Io.Dir,
     run_id: []const u8,
     leaf: []const u8,
     patch: ?Patch,
@@ -803,7 +1190,7 @@ fn createWorkspace(
         };
     }
 
-    try copyProjectTreeNoting(io, arena, root_dir, dir, excludedCopyPath, skips);
+    try copyProjectTreeNoting(io, arena, source, dir, excludedCopyPath, skips);
     if (patch) |p| {
         // Refuses any symlinked component, so a link recreated by the copy can
         // never redirect the patched write.
