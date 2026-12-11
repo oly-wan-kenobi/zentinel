@@ -58,7 +58,7 @@ Global options parse before command dispatch. Unknown options fail with exit cod
 | Option | Applies to | Notes |
 | --- | --- | --- |
 | `--no-color` | every command | zentinel output carries no ANSI color, so the flag changes nothing; it is accepted before the command and after it (`init`, `version`, `check`, `run`, `list-mutants`, `doctest`) so scripts can pass it uniformly. |
-| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path and a symlink leading outside are refused). |
+| `--config <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | Path of the config file, relative to the selected root. It must stay inside the selected root (`..` segments, an absolute path, a leading `\`, a drive prefix such as `C:` — drive-relative `C:ci.toml` included — and a symlink leading outside are refused; `docs/CONFIG_SPEC.md`, Validation Rules). |
 | `--root <path>` | `check`, `run`, `list-mutants`, `doctest`, and the advisory AI commands | The selected root: the directory the config path and `project.root` are resolved against. Default: the current directory. Any spelling that names an existing directory is accepted (relative, absolute, with `..`, or a symlink). |
 
 Placement and repetition:

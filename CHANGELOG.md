@@ -87,6 +87,17 @@ change between minor versions; breaking changes are called out here.
   `.zig-cache`/`zig-out` was therefore hashed, so each run changed the key the
   next run looked up. Paths are now compared and hashed with `/` on every
   platform.
+- **On Windows, a drive-relative path no longer passes the in-root check.**
+  `report.output_dir = "C:out"`, `cache.directory`, `project.root`,
+  `--output`, `--config`, `--input-report` and `doctest --file` accepted
+  `C:x`, which Windows resolves against drive C's own current directory, not
+  the project. Any `<letter>:` prefix and any leading `\` or `/` is now outside
+  the project root, on every platform.
+- **On POSIX, a backslash in `include`, `exclude` or a configured directory is
+  kept.** It was rewritten to `/`, while discovery keeps it in file names, so
+  `exclude = ["src/gen\\x.zig"]` did not exclude the file `src/gen\x.zig` and
+  the same pattern in `include` selected nothing. A backslash is now a
+  separator only on Windows, as `docs/CONFIG_SPEC.md` says.
 - **On Windows, test commands can start programs by name again.** The minimal
   command environment carried `PATH` but not `PATHEXT`, and Windows resolves a
   bare name (`zig` to `zig.exe`) through `PATHEXT` as the spawning process

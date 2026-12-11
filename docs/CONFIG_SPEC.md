@@ -177,7 +177,7 @@ ZNTL_CONFIG_UNKNOWN_KEY
 | `exclude` | list(string) | `[".zig-cache/**", "zig-out/**", "test/**"]` | Paths excluded from mutation. |
 | `workspace_siblings` | list(string) | `[]` | Entries of the exact form `../<name>`: one directory or file beside the project root that the package's build reads through `..` (a `build.zig.zon` path dependency, a `b.path("../x")`). Each per-mutant workspace is a copy of the project root alone, so without this such a build fails in every workspace. zentinel links each entry beside the run's workspaces (a relative symlink, never a copy) so `../<name>` resolves from inside every copy; `zentinel check` and `zentinel run` refuse with `ZNTL_CONFIG_INVALID_VALUE` when an entry is not present beside the project root, and a link that cannot be made classifies the mutant `invalid`, never `killed`. Any other shape (`core`, `../../x`, `../x/y`, `..`, an absolute path) is rejected. |
 
-Paths are interpreted relative to project root and normalized to `/`.
+Paths are interpreted relative to project root and normalized to `/`. A backslash is rewritten to `/` only on Windows, where it is the path separator; on POSIX it is an ordinary file-name character and is kept, so a pattern or directory name matches the file name discovery reports.
 
 `project.root` is resolved against the selected root, not against the directory that holds the config file. In the default layout (`zentinel.toml` in the directory zentinel runs in, no `--root`) the two are the same directory. They differ only when `--config` names a file in a subdirectory: `zentinel --config ci/zentinel.toml run` with `root = "."` mutates the current directory, not `ci/`. This is what lets one repository keep several configs (a dogfood config under `test/fixtures/`, a CI config under `ci/`) that all describe the same tree.
 
@@ -386,6 +386,8 @@ Config validation must reject:
 - non-positive worker counts
 - a `test.env_passthrough` entry that is empty or carries `=`
 - a `project.workspace_siblings` entry that is not exactly `../<name>`
+
+A path is outside the project root when it is absolute, starts with `/` or `\`, starts with a drive prefix `<letter>:` (including a drive-relative path such as `C:out`, which Windows resolves against that drive's own current directory), or has a `..` segment. The rule is the same on every platform, so a config `check` accepts on one platform stays contained on Windows.
 
 The CLI `--output <path>` override inherits this same project-root restriction as `report.output_dir`; CLI and config output paths must not diverge on sandbox boundary behavior.
 

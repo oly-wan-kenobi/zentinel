@@ -252,3 +252,101 @@ test "an omitted project.name defaults to the project root directory name" {
     try expect(named.project_name_set);
     try expectEqualStrings("chosen", config.effectiveProjectName(named, "widgets"));
 }
+
+// --- Round 2: paths, containment, encoding, diagnostics ------------------------------
+
+const backslash_is_separator = std.Io.Dir.path.sep == '\\';
+
+test "regression: a backslash in a configured path is a separator only where the platform says so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg = try loadOk(arena.allocator(),
+        \\[project]
+        \\root = "pkg\\sub"
+        \\include = ["src\\gen\\*.zig"]
+        \\exclude = ["src/gen\\x.zig"]
+        \\
+        \\[cache]
+        \\directory = "cache\\z"
+        \\
+        \\[report]
+        \\output_dir = "out\\reports"
+        \\
+    );
+    if (backslash_is_separator) {
+        try expectEqualStrings("pkg/sub", cfg.project_root);
+        try expectEqualStrings("src/gen/*.zig", cfg.include[0]);
+        try expectEqualStrings("src/gen/x.zig", cfg.exclude[0]);
+        try expectEqualStrings("cache/z", cfg.cache_directory);
+        try expectEqualStrings("out/reports", cfg.report_output_dir);
+    } else {
+        // On POSIX `\` is an ordinary file-name character (docs/CONFIG_SPEC.md).
+        try expectEqualStrings("pkg\\sub", cfg.project_root);
+        try expectEqualStrings("src\\gen\\*.zig", cfg.include[0]);
+        try expectEqualStrings("src/gen\\x.zig", cfg.exclude[0]);
+        try expectEqualStrings("cache\\z", cfg.cache_directory);
+        try expectEqualStrings("out\\reports", cfg.report_output_dir);
+    }
+}
+
+test "regression: on POSIX an exclude naming a file with a backslash excludes that file" {
+    if (backslash_is_separator) return error.SkipZigTest; // `\` cannot be in a Windows file name
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/gen\\x.zig", .data = "pub fn f() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/keep.zig", .data = "pub fn f() void {}\n" });
+
+    const excluded = try loadOk(a, "[project]\nexclude = [\"src/gen\\\\x.zig\"]\n");
+    const kept = try zentinel.project_model.discover(a, io, tmp.dir, excluded.include, excluded.exclude);
+    try expectEqual(@as(usize, 1), kept.len);
+    try expectEqualStrings("src/keep.zig", kept[0]);
+
+    const included = try loadOk(a, "[project]\ninclude = [\"src/gen\\\\x.zig\"]\n");
+    const only = try zentinel.project_model.discover(a, io, tmp.dir, included.include, included.exclude);
+    try expectEqual(@as(usize, 1), only.len);
+    try expectEqualStrings("src/gen\\x.zig", only[0]);
+}
+
+test "regression: a drive-relative or rooted path is outside the project root on every platform" {
+    // Windows resolves `C:out` against drive C's own current directory, ignoring
+    // the directory handle the path is opened through, and `\out` against the
+    // root of the current drive. Neither may pass an in-root check; the check is
+    // the same on every platform, so a config `check` accepts on Linux CI is
+    // contained on Windows too.
+    for ([_][]const u8{ "C:out", "c:", "z:report.json", "C:/x", "C:\\x", "\\out", "\\\\server\\share", "/out", "\\", "/" }) |path| {
+        if (!config.isOutsideRoot(path)) {
+            std.debug.print("in-root check accepted {s}\n", .{path});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "out", "out/C:x", "zig-out/zentinel", "1:x", "::x", "ab:c" }) |path| {
+        if (config.isOutsideRoot(path)) {
+            std.debug.print("in-root check refused {s}\n", .{path});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "regression: every configured and command-line path refuses a drive-relative path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "[report]\noutput_dir = \"C:out\"\n",
+        "[cache]\ndirectory = \"d:cache\"\n",
+        "[project]\nroot = \"C:pkg\"\n",
+        "[report]\noutput_dir = \"\\\\out\"\n",
+    }) |toml| {
+        const diag = try loadFails(a, toml);
+        try expectEqual(config.Code.invalid_value, diag.code);
+    }
+    // --config, --input-report and doctest --file.
+    try std.testing.expectError(error.ConfigOutsideRoot, zentinel.resolveConfigPathForRoot(a, .{ .config_path = "C:ci.toml", .config_explicit = true }));
+    try expectEqualStrings("--input-report", zentinel.readPathOutsideRootOption(&.{ "--input-report", "C:report.json" }).?);
+    try expectEqualStrings("--file", zentinel.readPathOutsideRootOption(&.{ "--file", "D:README.md" }).?);
+}
