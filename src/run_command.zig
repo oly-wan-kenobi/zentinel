@@ -172,10 +172,12 @@ pub const Observation = struct {
     /// Hash of the minimal command environment actually used for execution.
     environment_hash: []const u8 = "",
     /// Hex SHA-256 of every input a mutant's workspace can observe beyond the
-    /// discovered sources: the full workspace copy (tests, build.zig, helpers,
-    /// data files) and the contents of `project.workspace_siblings`. Computed by
-    /// the adapter (src/cli.zig, worker_pool.hashProjectTree) and folded into the
-    /// result-cache `project_hash`, so editing a test invalidates cached verdicts.
+    /// discovered sources: the run's snapshot of the project, which every
+    /// workspace is copied from (tests, build.zig, helpers, data files), and
+    /// everything readable through `project.workspace_siblings`. Computed by
+    /// the adapter (src/cli.zig: the snapshot digest and
+    /// worker_pool.siblingsDigest) and folded into the result-cache
+    /// `project_hash`, so editing a test invalidates cached verdicts.
     /// Empty only where no workspace exists (unit tests with a mock executor).
     workspace_inputs_hash: []const u8 = "",
     duration_ms: u64 = 0,
