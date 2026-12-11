@@ -127,6 +127,9 @@ change between minor versions; breaking changes are called out here.
   load as before.
 - `docs/CONFIG_SPEC.md` no longer tells users to write NUL or ESC in a string
   as an escape: the subset has no escape for them.
+- `docs/CONFIG_SPEC.md` says what `project.name` is for: the project name in
+  the advisory AI commands' context, nothing else. Reports, ids and the result
+  cache do not read it, which the spec did not say.
 - `docs/ERROR_CODES.md` marks `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` reserved:
   every command zentinel recognizes is implemented, so nothing returns it. The
   error-code parity test now also fails when a reserved code appears in `src/`,

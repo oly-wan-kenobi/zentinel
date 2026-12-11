@@ -61,7 +61,8 @@ Unsupported TOML syntax must fail with `ZNTL_CONFIG_PARSE_ERROR` or `ZNTL_CONFIG
 
 # Project source set and identity.
 [project]
-# Human-readable project name (default: the project root directory name).
+# Human-readable project name (default: the project root directory name);
+# the advisory AI commands use it, reports do not.
 name = "example"
 # Project root, relative to the directory zentinel runs in (or --root).
 root = "."
@@ -174,7 +175,7 @@ ZNTL_CONFIG_UNKNOWN_KEY
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). |
+| `name` | string | directory name | Human-readable project name. When omitted, the name is the basename of the project root directory (`example` only when no directory name is available). It is the `project.name` of the context the advisory AI commands build (`docs/AI_CONTEXT_SCHEMA.md`) and is used nowhere else: mutation and doctest reports, mutant and case ids, the result cache and test commands do not read it. Like any edit to the file, changing it changes the report's `config_hash`, so earlier cached results are not reused. |
 | `root` | string | `.` | Project root, relative to the selected root: the directory given by `--root`, by default the directory zentinel runs in. Must not be empty, and must stay inside the selected root: a symlink that resolves inside it is followed, one that leads outside is refused with `ZNTL_CONFIG_INVALID_VALUE`. |
 | `include` | list(string) | `["src/**/*.zig"]` | Source files eligible for mutation. |
 | `exclude` | list(string) | `[".zig-cache/**", "zig-out/**", "test/**"]` | Paths excluded from mutation. |
