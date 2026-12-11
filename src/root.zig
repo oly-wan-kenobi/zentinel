@@ -553,7 +553,9 @@ pub fn commandHelpText(topic: HelpTopic) []const u8 {
     };
 }
 
-/// Deterministic `version` output: zentinel version plus pinned Zig policy label.
+/// `version` output when the discovered Zig is the pinned release. The adapter
+/// prints the discovered Zig (`zig_version.versionLine`), which is this text
+/// exactly when Zig is supported; the pure `dispatch` fallback uses it as is.
 pub const version_text = "zentinel " ++ version ++ "\nzig " ++ supported_zig_version ++ "\n";
 
 /// Deterministic default `zentinel.toml` template written by `init`.

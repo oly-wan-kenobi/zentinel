@@ -148,9 +148,9 @@ zentinel 0.1.0
 zig 0.17.1
 ```
 
-`zentinel version` reports discovered Zig status as environment information, while `zentinel check` treats unsupported or missing Zig as a fatal environment validation failure.
+The second line names the Zig that `zig version` reports on `PATH` (probed with the minimal command environment, see `docs/ZIG_VERSION_POLICY.md`), not the pinned version: `zig 0.17.1` when it is the pinned release, `zig 0.17.0 (zentinel requires 0.17.1)` when it is another one, and `zig unavailable (zentinel requires 0.17.1)` when no version could be read. `zentinel version` reports discovered Zig status as environment information, while `zentinel check` treats unsupported or missing Zig as a fatal environment validation failure.
 
-When Zig is missing, `zentinel version` exits `0`, prints zentinel version on stdout, and reports `ZNTL_ZIG_NOT_FOUND` on stderr because Zig is not required to print the tool version. When Zig is unsupported, `zentinel version` still exits `0`, prints zentinel version on stdout, and reports `ZNTL_ZIG_UNSUPPORTED_VERSION` with detected and required versions on stderr.
+When Zig is missing, `zentinel version` exits `0`, prints the zentinel version and the `zig unavailable` line on stdout, and reports `ZNTL_ZIG_NOT_FOUND` on stderr because Zig is not required to print the tool version. When Zig is unsupported, `zentinel version` still exits `0` and reports `ZNTL_ZIG_UNSUPPORTED_VERSION` with detected and required versions on stderr.
 
 When Zig is missing, `zentinel check` exits `2` with `ZNTL_ZIG_NOT_FOUND`. When Zig is unsupported, `zentinel check` exits `2` with `ZNTL_ZIG_UNSUPPORTED_VERSION`.
 

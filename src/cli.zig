@@ -97,10 +97,13 @@ pub fn run(
     switch (zentinel.route(args)) {
         .passthrough => return runPassthrough(gpa, io, dir, args, stdout, stderr),
         .version => {
-            // stdout stays the policy-only version text; discovered Zig status
-            // is environment information on stderr and never makes `version` fatal.
-            try stdout.writeAll(zentinel.version_text);
-            if (try zentinel.zig_version.statusLine(gpa, discoverZig(gpa, io, dir, parent_env))) |line| {
+            // stdout names the zentinel version and the Zig `zig version`
+            // reports, with the required one beside it when they differ; why a
+            // Zig is unusable is environment information on stderr and never
+            // makes `version` fatal.
+            const zig = discoverZig(gpa, io, dir, parent_env);
+            try stdout.print("zentinel {s}\n{s}\n", .{ zentinel.version, try zentinel.zig_version.versionLine(gpa, zig) });
+            if (try zentinel.zig_version.statusLine(gpa, zig)) |line| {
                 try stderr.print("{s}\n", .{line});
             }
             return 0;
@@ -416,8 +419,10 @@ fn childCwd(dir: std.Io.Dir) std.process.Child.Cwd {
     return if (dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = dir };
 }
 
-/// Run `zig version` and classify the result. Any failure to obtain a version
-/// (executable missing, non-zero exit, empty output) is reported as not found.
+/// Run `zig version` and classify the result. A `zig` that cannot be found is
+/// `not_found`; one that starts but does not answer with a version (it times
+/// out, exits non-zero, is killed, prints nothing or too much) is `failed` with
+/// what happened, so the diagnostic says that instead of "not found".
 ///
 /// Discovery runs Zig the way test commands run it: with cwd = `cwd_dir` (the
 /// effective project root, where the baseline runs) and the minimal command
@@ -425,30 +430,45 @@ fn childCwd(dir: std.Io.Dir) std.process.Child.Cwd {
 /// per-directory toolchain shim (asdf, mise, a `.zig-version` wrapper) or a
 /// `--root` that differs from the process cwd could validate and record one
 /// compiler while the tests run another, and the full developer environment would
-/// leak into the probe. Output is bounded: a version string is a few bytes.
+/// leak into the probe.
+///
+/// It runs through `exec.run`, like every test command: the timeout is a
+/// wall-clock deadline on the whole command, including a `zig` that has closed
+/// its output and keeps running, and on expiry the probe's whole process group
+/// is killed. (`std.process.run` applies its timeout per read and then waits
+/// without bound.) Output is bounded: a version string is a few bytes.
 fn discoverZig(gpa: std.mem.Allocator, io: std.Io, cwd_dir: std.Io.Dir, parent_env: *const std.process.Environ.Map) zentinel.zig_version.Discovery {
-    var env = zentinel.runner.minimalEnviron(gpa, parent_env) catch return .not_found;
+    var env = zentinel.runner.minimalEnviron(gpa, parent_env) catch return .{ .failed = .{ .start_failed = "OutOfMemory" } };
     defer env.deinit();
-    const result = std.process.run(gpa, io, .{
+    const result = exec.run(gpa, io, .{
         .argv = &.{ "zig", "version" },
         .cwd = childCwd(cwd_dir),
         .environ_map = &env,
-        .stdout_limit = zig_version_output_limit,
-        .stderr_limit = zig_version_output_limit,
-        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(5000), .clock = .awake } },
-    }) catch return .not_found;
+        .stdout_limit = .limited(zig_version_output_limit),
+        .stderr_limit = .limited(zig_version_output_limit),
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(zig_discovery_timeout_ms), .clock = .awake } },
+    }) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .{ .failed = .{ .start_failed = @errorName(err) } },
+    };
+    if (result.timed_out) return .{ .failed = .{ .timed_out = zig_discovery_timeout_ms } };
     switch (result.term) {
-        .exited => |code| if (code != 0) return .not_found,
-        else => return .not_found,
+        .exited => |code| if (code != 0) return .{ .failed = .{ .exited = .{ .code = code, .stderr = result.stderr } } },
+        .signal => |sig| return .{ .failed = .{ .signaled = @backingInt(sig) } },
+        else => return .{ .failed = .abnormal },
     }
+    if (result.stdout_omitted > 0) return .{ .failed = .{ .output_too_large = zig_version_output_limit } };
     const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return .not_found;
+    if (trimmed.len == 0) return .{ .failed = .no_output };
     return .{ .version = trimmed };
 }
 
-/// Bound for `zig version` output: a version string is a few dozen bytes, so
-/// anything larger is not a Zig version and is reported as not found.
-const zig_version_output_limit = std.Io.Limit.limited(4096);
+/// Bound for `zig version` output in bytes: a version string is a few dozen
+/// bytes, so anything larger is not a Zig version.
+const zig_version_output_limit: usize = 4096;
+
+/// Wall-clock bound on one `zig version` probe (docs/ZIG_VERSION_POLICY.md).
+const zig_discovery_timeout_ms: u64 = 5000;
 
 /// `discoverZig` in the effective project root (`selected_root` joined with the
 /// config's `project_root`) for commands that need the version before, or without,
@@ -1747,8 +1767,9 @@ fn runListMutants(
                 // The ZIR path's src_node decoding is version-coupled (zir_backend.backend_version); a
                 // different toolchain would silently mis-resolve, so it declines.
                 switch (zig_disc) {
-                    .version => |detected| try stderr.print("error[{s}]: the zir backend requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, detected }),
+                    .version => |detected| try stderr.print("error[{s}]: the zir backend requires Zig {s}; detected {s} (the ZIR backend's source mapping is version-coupled)\n", .{ zentinel.zig_version.Code.unsupported.token(), zentinel.zig_version.supported_version, try zentinel.zig_version.displayLine(gpa, detected) }),
                     .not_found => try stderr.print("error[{s}]: the zir backend requires Zig {s} on PATH to confirm the toolchain its source mapping is coupled to; none was found (the stable ast backend needs no zig)\n", .{ zentinel.zig_version.Code.not_found.token(), zentinel.zig_version.supported_version }),
+                    .failed => try stderr.print("error[{s}]: the zir backend requires Zig {s} on PATH to confirm the toolchain its source mapping is coupled to; {s} (the stable ast backend needs no zig)\n", .{ zentinel.zig_version.Code.not_found.token(), zentinel.zig_version.supported_version, try zentinel.zig_version.describe(gpa, zig_disc) }),
                 }
                 return 2;
             },

@@ -100,6 +100,23 @@ change between minor versions; breaking changes are called out here.
   a Debug build panicked and a release build reported
   `ZNTL_ZIG_NOT_FOUND` with Zig installed. The same happened to any command
   whose `--root` could not be opened.
+- **Zig discovery can no longer hang a command.** `check`, `version`, `run`
+  and `doctest` probed `zig version` with a timeout that applied to each read
+  and then waited for the exit without bound, so a `zig` (or toolchain shim)
+  that printed a version and kept running held the command forever and was
+  left running. The probe now runs under a 5-second wall-clock deadline, like
+  every test command, and on expiry its whole process group is killed.
+- **Zig version diagnostics say what happened.** A `zig version` that timed
+  out, exited non-zero or was killed was reported as "Zig executable not
+  found"; it is now `` `zig version` timed out after 5000 ms`` or
+  `` `zig version` exited 3: <first stderr line>`` (still
+  `ZNTL_ZIG_NOT_FOUND`). Output quoted in a diagnostic is its first line, with
+  control bytes escaped, so a shim's banner or color codes can no longer
+  break the one-line message or reach the terminal raw.
+- **`zentinel version` prints the Zig on `PATH`.** Its second line was always
+  the pinned `zig 0.17.1`, whatever was installed. It now prints what
+  `zig version` reports, with the required version beside it when they differ
+  (`zig 0.17.0 (zentinel requires 0.17.1)`), or `zig unavailable (...)`.
 - **`zentinel doctest` no longer ignores a broken `zentinel.toml`.** Without
   `--config`, an invalid or unreadable config was silently replaced by the
   defaults, so the documentation ran under a timeout and a Zig pin the project

@@ -65,7 +65,7 @@ kind of input is missing.
 | `zentinel list-mutants` | list generated mutants without running tests |
 | `zentinel run` | run mutation testing |
 | `zentinel doctest` | verify the code examples in your docs actually compile and pass |
-| `zentinel version` | print zentinel and Zig versions |
+| `zentinel version` | print the zentinel version and the version of the `zig` on `PATH` (with the required one when they differ) |
 | `zentinel explain` / `suggest` / `review-tests` | advisory AI review of mutants/survivors (opt-in) |
 
 Run `zentinel <command> --help` for per-command flags.

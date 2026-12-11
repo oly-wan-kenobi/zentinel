@@ -62,11 +62,7 @@ pub fn run(arena: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Resul
     // 3. Zig version policy: missing or unsupported Zig is a fatal environment error.
     const zstatus = zig_version.classify(input.zig);
     if (zstatus != .supported) {
-        const detected = switch (input.zig) {
-            .version => |v| v,
-            .not_found => "",
-        };
-        return fail(zig_version.codeFor(zstatus).token(), try zig_version.message(arena, zstatus, detected));
+        return fail(zig_version.codeFor(zstatus).token(), try zig_version.discoveryMessage(arena, input.zig));
     }
 
     // 4. Include/exclude paths must stay within the project root.
