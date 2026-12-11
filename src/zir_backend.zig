@@ -29,6 +29,7 @@ const source_map = @import("source_map.zig");
 const run_command = @import("run_command.zig");
 const zig_version = @import("zig_version.zig");
 const optional = @import("mutators/optional.zig");
+const logical = @import("mutators/logical.zig");
 
 /// Internal deterministic backend contract string for the experimental ZIR
 /// prototype under the pinned Zig. It participates in durable identity (so a ZIR
@@ -506,6 +507,7 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
     }
     const matching = try matchInstructions(arena, tree, is_base, recognized.items, node_count);
     const li = try source_map.LineIndex.init(arena, tree.source);
+    var logical_ctx: ?[]logical.Context = null;
 
     for (recognized.items, 0..) |_, ri| {
         const n = matching.match_inst[ri] orelse {
@@ -534,10 +536,21 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
             if (optional.isNullOperand(tree, operands[0]) or
                 optional.isNullOperand(tree, operands[1])) continue;
         }
-        const op_text = tree.tokenSlice(op_tok);
-        const op_end = op_start + @as(u32, @intCast(op_text.len));
-        const start_pos = li.locate(op_start) orelse continue;
-        const end_pos = li.locate(op_end) orelse continue;
+        // The edit is the operator token, except for an `and`/`or` swap that
+        // needs parentheses to keep the tree's shape: that one comes from the
+        // AST recognizer's own `logical.edit`, so both backends emit the same
+        // span and replacement.
+        var edit: logical.Edit = .{
+            .start = op_start,
+            .end = op_start + @as(u32, @intCast(tree.tokenSlice(op_tok).len)),
+            .replacement = mut.replacement,
+        };
+        if (std.mem.eql(u8, mut.operator, logical.operator)) {
+            if (logical_ctx == null) logical_ctx = try logical.contexts(arena, tree);
+            edit = (try logical.edit(arena, tree, logical_ctx.?, node)).?;
+        }
+        const start_pos = li.locate(edit.start) orelse continue;
+        const end_pos = li.locate(edit.end) orelse continue;
         // The one refinement ZIR adds over the AST recognizers: a site inside a
         // comptime block gets a comptime-aware `expected_compile` (strict evaluation),
         // not the AST's runtime-context bucket.
@@ -554,15 +567,15 @@ pub fn fromTree(arena: std.mem.Allocator, file: []const u8, source: []const u8) 
             .operator_stability = .stable,
             .file = file,
             .span = .{
-                .byte_start = op_start,
-                .byte_end = op_end,
+                .byte_start = edit.start,
+                .byte_end = edit.end,
                 .line_start = start_pos.line,
                 .column_start = start_pos.column,
                 .line_end = end_pos.line,
                 .column_end = end_pos.column,
             },
-            .original = op_text,
-            .replacement = mut.replacement,
+            .original = tree.source[edit.start..edit.end],
+            .replacement = edit.replacement,
             .expected_compile = expected_compile,
             .equivalent_risks = mut.risks,
         });

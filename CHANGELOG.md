@@ -72,6 +72,14 @@ change between minor versions; breaking changes are called out here.
   workspace copy. Existing cache entries are re-keyed automatically and miss
   once.
 
+- **`logical_and_or` swaps one operator, not a chain.** Exchanging `and` and
+  `or` as text regrouped their neighbours: `a and b and c` became
+  `a or b and c`, which Zig reads as `a or (b and c)`. The replacement now
+  adds parentheses where the swapped operator would bind differently
+  (`(a or b) and c`, `a or (b or c)`), so those mutants' span, `original`,
+  `replacement` and durable id change. Mutants of an operator that needs no
+  parentheses are unchanged.
+
 ### Fixed
 
 - **A long operator chain no longer crashes zentinel.** The parser,

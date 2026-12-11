@@ -167,12 +167,40 @@ fn lt(a: i32, b: i32) bool {
 | Field | Contract |
 | --- | --- |
 | Before | `a and b`, `a or b` |
-| After | `a or b`, `a and b` |
+| After | `a or b`, `a and b`, with parentheses where precedence needs them (below). |
 | Allowed contexts | Boolean `and`/`or` keyword operations with short-circuit semantics. |
 | Forbidden contexts | Bitwise `&` and `\|`; non-boolean operands; code inside tests by default. |
 | Equivalent risks | One operand constant; guards where later code makes branches equivalent; tests not covering short-circuit side effects. |
 | Compile expectation | `compiles`. |
 | Fixture requirements | Include short-circuit side-effect fixture and pure boolean fixture. |
+
+`and` binds tighter than `or`, and both are left-associative, so exchanging one keyword inside a chain can regroup its neighbours: `a and b and c` is `(a and b) and c`, and swapping its first `and` as text gives `a or b and c`, which is `a or (b and c)`. A mutant changes only the one operator node, so the replacement adds parentheses wherever the swapped operator would otherwise bind differently (docs/ZIG_SEMANTICS.md, "Source Formatting"):
+
+- an `and` that becomes `or` is wrapped when it is an operand of another `and`, or the right operand of an `or`;
+- an `or` that becomes `and` wraps a left operand that is an `or`, and a right operand that is an `and` or an `or`.
+
+```text
+a and b and c  ->  (a or b) and c     the first `and`
+a or b and c   ->  a or (b or c)      the `and`
+a or b and c   ->  a and (b and c)    the `or`
+a or b or c    ->  (a or b) and c     the second `or`
+```
+
+The mutant's span then runs from the first inserted parenthesis to the last, so its `original` and `replacement` show the regrouped text (`a or b or` -> `(a or b) and`); without parentheses the span is the keyword alone.
+
+Executable contract:
+
+```zig before
+fn all(a: bool, b: bool, c: bool) bool {
+    return a and b and c;
+}
+```
+
+```zig after
+fn all(a: bool, b: bool, c: bool) bool {
+    return (a or b) and c;
+}
+```
 
 ### `boolean_literal`
 

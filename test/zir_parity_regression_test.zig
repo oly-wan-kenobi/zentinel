@@ -195,3 +195,34 @@ test "a site the AST backend lists and ZIR does not recover is reported, never d
     }
     try expect(reported);
 }
+
+test "regression: ZIR emits the same parenthesized and/or edit as the AST backend" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A swapped keyword that binds differently from its neighbours gets
+    // parentheses (docs/MUTATOR_SPEC.md `logical_and_or`); both backends share
+    // `logical.edit`, so the ZIR candidate is byte-for-byte the AST one.
+    const src =
+        \\pub fn f(a: bool, b: bool, c: bool, d: bool) bool {
+        \\    return (a or b or c) and (a and b and d) and (a or b and c);
+        \\}
+        \\
+    ;
+    try expectParity(arena, src);
+    const result = try zir.fromTree(arena, "p.zig", src);
+    var wrapped: usize = 0;
+    for (result.candidates) |c| {
+        if (std.mem.eql(u8, c.original, "a or b or")) {
+            try expectEqualStrings("(a or b) and", c.replacement);
+            wrapped += 1;
+        } else if (std.mem.eql(u8, c.original, "a and b")) {
+            try expectEqualStrings("(a or b)", c.replacement);
+            wrapped += 1;
+        }
+        // Arithmetic and logical metadata come from the AST recognizers too.
+        try expect(c.equivalent_risks.len > 0);
+    }
+    try expectEqual(@as(usize, 2), wrapped);
+}
