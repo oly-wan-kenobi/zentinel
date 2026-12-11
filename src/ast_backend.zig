@@ -365,6 +365,71 @@ pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Pars
     };
 }
 
+/// Whether tokens `first` through `last` of `tree` are exactly the tokens of
+/// `canonical`, once any parentheses wrapping the whole range are dropped.
+/// Comments and whitespace are not tokens, so `( // why` + newline +
+/// `unreachable)` spells `unreachable` and `errdefer { // none }` spells
+/// `errdefer {}`. Mutators use this to skip a site that already is their
+/// replacement: re-mutating it would emit a mutant that changes nothing.
+pub fn tokensSpell(tree: std.zig.Ast, first: std.zig.Ast.TokenIndex, last: std.zig.Ast.TokenIndex, canonical: [:0]const u8) bool {
+    const tags = tree.tokens.items(.tag);
+    var lo = first;
+    var hi = last;
+    while (lo < hi and tags[lo] == .l_paren and tags[hi] == .r_paren and parenMatches(tags, lo, hi)) {
+        lo += 1;
+        hi -= 1;
+    }
+    var tokenizer = std.zig.Tokenizer.init(canonical);
+    var t = lo;
+    while (true) : (t += 1) {
+        const want = tokenizer.next();
+        if (want.tag == .eof) return t == hi + 1;
+        if (t > hi or tags[t] != want.tag) return false;
+        if (!std.mem.eql(u8, tree.tokenSlice(t), canonical[want.loc.start..want.loc.end])) return false;
+    }
+}
+
+/// Whether the `(` at token `open` is closed by the `)` at token `close`.
+fn parenMatches(tags: []const std.zig.Token.Tag, open: u32, close: u32) bool {
+    var depth: u32 = 0;
+    var t = open;
+    while (t <= close) : (t += 1) {
+        switch (tags[t]) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) return t == close;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn isIdentifierByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The expression `expr` as a replacement for the source bytes `[start, end)`:
+/// parenthesized where it would otherwise fuse with a neighbouring keyword or
+/// name into one token. In code that never went through `zig fmt`,
+/// `(x)orelse(0)` must become `(x)orelse(unreachable)`: `(x)orelseunreachable`
+/// is one identifier, and a space would leave `orelse` with whitespace on one
+/// side only, which Zig rejects.
+pub fn separatedExpression(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    start: usize,
+    end: usize,
+    expr: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (expr.len == 0) return expr;
+    const fuses_before = start > 0 and isIdentifierByte(source[start - 1]) and isIdentifierByte(expr[0]);
+    const fuses_after = end < source.len and isIdentifierByte(source[end]) and isIdentifierByte(expr[expr.len - 1]);
+    if (!fuses_before and !fuses_after) return expr;
+    return std.mem.concat(arena, u8, &.{ "(", expr, ")" });
+}
+
 /// A candidate is a shared mutant whose durable id is assigned during collection.
 pub const Candidate = mutant.Mutant;
 

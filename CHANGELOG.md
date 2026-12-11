@@ -79,6 +79,13 @@ change between minor versions; breaking changes are called out here.
   (`(a or b) and c`, `a or (b or c)`), so those mutants' span, `original`,
   `replacement` and durable id change. Mutants of an operator that needs no
   parentheses are unchanged.
+- **A fallback or handler glued to `orelse`/`catch` is replaced by
+  `(unreachable)`.** In code that never went through `zig fmt`,
+  `(x)orelse(0)` became `(x)orelseunreachable`, one identifier, and the
+  mutant was a parse error reported as `compile_error`; `(x)catch|e| ...` was
+  dropped by the AstGen filter. These mutants now read
+  `(x)orelse(unreachable)` and `(x)catch(unreachable)`, with a new
+  replacement and id.
 
 ### Fixed
 
@@ -98,6 +105,10 @@ change between minor versions; breaking changes are called out here.
   declaration, with the file lowered once. The filter keeps and drops
   exactly the same candidates as before (an identical `list-mutants --format
   json` over the Zig standard library), and that file takes 0.1 s.
+- **A body holding only a comment is not re-mutated into itself.**
+  `errdefer { // nothing }` and `orelse unreachable // why` were compared to
+  the replacement with whitespace stripped but comments kept, so they yielded
+  a mutant that changed nothing. Sites are now compared token by token.
 - **A deeply nested source file no longer crashes zentinel.** Zig's parser
   recurses once per nesting level, so a file with a few thousand nested
   parentheses, brackets or braces (generated tables, fuzz corpora) ended

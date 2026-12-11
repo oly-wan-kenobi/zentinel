@@ -15,6 +15,8 @@ All mutators must:
 - avoid mutating generated files unless explicitly included
 - include a stable operator name in reports
 - include `expected_compile` as `compiles`, `may_fail`, or `must_fail`
+- skip a site whose tokens already spell the replacement: comments, whitespace and parentheses around the whole site do not count, so `orelse (unreachable)`, `orelse unreachable // why` and `errdefer { // nothing to undo }` are not mutated; such a mutant would change nothing
+- keep an expression replacement a separate token: where it would run into an adjacent keyword or name, as in unformatted `(x)orelse(0)`, it is wrapped in parentheses (`(x)orelse(unreachable)`). A space would not do, because Zig rejects a binary operator with whitespace on one side only
 
 All mutators must not:
 
