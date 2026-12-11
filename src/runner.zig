@@ -139,12 +139,9 @@ pub fn statusCode(status: report.CommandStatus) []const u8 {
     };
 }
 
-/// Normalize then bound a captured command-output excerpt. Normalization happens
-/// BEFORE truncation so the cut point is itself deterministic: ASLR addresses of
-/// different widths would otherwise shift the truncation boundary between runs.
-/// The normalizer (report.normalizeExcerpt) replaces hex pointer addresses and
-/// absolute machine paths with stable placeholders so repeated runs over the same
-/// project produce identical excerpts (docs/REPORT_FORMAT.md).
+/// Length of the longest prefix of `text` that is at most `max_bytes` long and
+/// does not end inside a UTF-8 sequence: the cut walks back off continuation
+/// bytes, so the kept prefix is well-formed.
 pub fn utf8BoundaryLen(text: []const u8, max_bytes: usize) usize {
     if (text.len <= max_bytes) return text.len;
     var end = max_bytes;
@@ -152,16 +149,85 @@ pub fn utf8BoundaryLen(text: []const u8, max_bytes: usize) usize {
     return end;
 }
 
-/// Normalize-then-bound a captured stream into a long-lived excerpt without
-/// retaining the full (up to ~1 MiB) normalized buffer in `arena`. Normalization
-/// is done in a caller-provided `scratch` allocator (reset per command, see
-/// `classifyCommand`); only the bounded `<= excerpt_limit` slice is duped into the
-/// long-lived `arena`. Keeping normalize-before-truncate preserves the
-/// deterministic cut point (see the `utf8BoundaryLen` doc comment above).
+/// The line that stands for the middle of an over-long excerpt; `{d}` is the
+/// number of bytes left out (docs/REPORT_FORMAT.md, Command Evidence). It always
+/// stands on a line of its own.
+pub const excerpt_omission_marker = "[zentinel: {d} bytes omitted]";
+
+/// `text` bounded to `limit` bytes, keeping its beginning AND its end: a failing
+/// command's first diagnostics and its final summary (or the last frames of a
+/// panic) are both evidence. When `text` is longer than `limit` the middle is
+/// replaced by one `excerpt_omission_marker` line, with a newline before and after
+/// it, and the result, marker included, is at most `limit` bytes.
+///
+/// Each kept part is cut on a line boundary when that keeps at least half of the
+/// part's budget, otherwise on a UTF-8 sequence boundary. When the kept beginning
+/// does not end with a newline, the newline before the marker is zentinel's: the
+/// text right before the marker is a cut point, like the end of an excerpt cut at
+/// `limit` by other code. Deterministic: the cut depends only on `text`.
+pub fn headTailExcerpt(arena: std.mem.Allocator, text: []const u8, limit: usize) std.mem.Allocator.Error![]const u8 {
+    if (text.len <= limit) return arena.dupe(u8, text);
+    // The marker's byte count is below text.len, so text.len's digit count
+    // bounds it; the newlines before and after are reserved too.
+    const marker_max = "\n[zentinel: ".len + decimalDigits(text.len) + " bytes omitted]\n".len;
+    if (limit <= marker_max) return arena.dupe(u8, text[0..utf8BoundaryLen(text, limit)]);
+    const budget = limit - marker_max;
+    const head_budget = budget / 2;
+    const tail_budget = budget - head_budget;
+
+    var head_len = utf8BoundaryLen(text, head_budget);
+    if (std.mem.lastIndexOfScalar(u8, text[0..head_budget], '\n')) |nl| {
+        if (nl + 1 >= head_budget / 2) head_len = nl + 1;
+    }
+    var tail_start = text.len - tail_budget;
+    if (std.mem.indexOfScalar(u8, text[tail_start..], '\n')) |nl| {
+        if (nl + 1 <= tail_budget / 2) {
+            tail_start += nl + 1;
+        } else {
+            tail_start = skipUtf8Continuation(text, tail_start);
+        }
+    } else {
+        tail_start = skipUtf8Continuation(text, tail_start);
+    }
+    const head = text[0..head_len];
+    const tail = text[tail_start..];
+    const omitted = text.len - head.len - tail.len;
+
+    var out: std.ArrayList(u8) = try .initCapacity(arena, limit);
+    out.appendSliceAssumeCapacity(head);
+    if (head.len != 0 and head[head.len - 1] != '\n') out.appendAssumeCapacity('\n');
+    try out.print(arena, excerpt_omission_marker ++ "\n", .{omitted});
+    try out.appendSlice(arena, tail);
+    std.debug.assert(out.items.len <= limit);
+    return out.items;
+}
+
+fn decimalDigits(n: usize) usize {
+    var digits: usize = 1;
+    var rest = n / 10;
+    while (rest != 0) : (rest /= 10) digits += 1;
+    return digits;
+}
+
+/// `at` moved forward past at most three UTF-8 continuation bytes, so a tail
+/// starting there begins on a sequence boundary.
+fn skipUtf8Continuation(text: []const u8, at: usize) usize {
+    var i = at;
+    while (i < text.len and i < at + 3 and (text[i] & 0xC0) == 0x80) i += 1;
+    return i;
+}
+
+/// Normalize, then bound, a captured stream into a long-lived excerpt.
+/// Normalization (report.normalizeExcerpt: hex pointer addresses and absolute
+/// machine paths replaced with stable placeholders) happens BEFORE the cut, so
+/// the cut points are themselves deterministic: ASLR addresses of different
+/// widths would otherwise move them between runs (docs/REPORT_FORMAT.md). The
+/// normalized stream (up to ~1 MiB) lives in the caller's `scratch` allocator,
+/// reset per command (see `classifyCommand`); only the bounded `<= excerpt_limit`
+/// excerpt is copied into the long-lived `arena`.
 fn boundedExcerpt(arena: std.mem.Allocator, scratch: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     const normalized = try report.normalizeExcerpt(scratch, text);
-    const len = utf8BoundaryLen(normalized, excerpt_limit);
-    return arena.dupe(u8, normalized[0..len]);
+    return headTailExcerpt(arena, normalized, excerpt_limit);
 }
 
 /// What a command's captured output says about how far it got, read from pinned

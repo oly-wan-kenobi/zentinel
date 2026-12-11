@@ -138,7 +138,7 @@ This is implemented, not aspirational: the run command builds the allowlist with
 
 ## Output Bounds
 
-Command output excerpts are bounded to 4096 bytes per stream. The bound applies independently to normalized stdout and stderr excerpts before report writing or AI context construction. Full unbounded command output must not be persisted in report v1 or sent to AI providers.
+Command output excerpts are bounded to 4096 bytes per stream. The bound applies independently to normalized stdout and stderr excerpts before report writing or AI context construction. A longer stream's excerpt keeps its beginning and its end with one `[zentinel: N bytes omitted]` line between them, all within the bound (`docs/REPORT_FORMAT.md`, Command Evidence). Full unbounded command output must not be persisted in report v1 or sent to AI providers.
 
 ## AI Security Boundary
 

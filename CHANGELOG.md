@@ -74,6 +74,11 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **Evidence excerpts keep the end of a long output.** A stdout or stderr
+  excerpt was the first 4096 bytes, which dropped a failing command's final
+  summary and the last frames of a panic. An excerpt of a longer stream now
+  keeps its beginning and its end, with one `[zentinel: N bytes omitted]` line
+  for the middle, still within 4096 bytes.
 - **A crash of the code under test kills the mutant.** A safety panic in a
   program run by `zig run`, or in a test binary run directly, ended the direct
   child with a signal, and every such ending was reported as

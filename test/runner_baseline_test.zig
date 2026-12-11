@@ -100,6 +100,10 @@ test "baseline compiler crash maps to compiler_crash, not internal error" {
     try expect(res.commands[0].exit_code == null);
 }
 
+// An over-long stream keeps its beginning and its end, with one marker line for
+// the middle, all within `excerpt_limit` (docs/REPORT_FORMAT.md). The excerpt
+// used to be the first 4096 bytes only, which dropped a failing command's final
+// summary and the last frames of a panic.
 test "captured output excerpts are bounded" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -110,8 +114,12 @@ test "captured output excerpts are bounded" {
     const outs = [_]runner.RawOutcome{outcome(0, false, false, big, big)};
     var mock = Mock{ .outcomes = &outs };
     const res = try runner.runBaseline(a, mock.exec(), &.{"zig build test"}, "<project>");
-    try expectEqual(@as(usize, runner.excerpt_limit), res.commands[0].evidence.stdout_excerpt.len);
-    try expectEqual(@as(usize, runner.excerpt_limit), res.commands[0].evidence.stderr_excerpt.len);
+    // 4096 - 32 reserved for the marker line leaves 2032 bytes for each part.
+    const part = big[0..2032];
+    const want = try std.mem.concat(a, u8, &.{ part, "\n[zentinel: 936 bytes omitted]\n", part });
+    try expectEqualStrings(want, res.commands[0].evidence.stdout_excerpt);
+    try expectEqualStrings(want, res.commands[0].evidence.stderr_excerpt);
+    try expect(want.len <= runner.excerpt_limit);
 }
 
 test "captured output excerpts are bounded on UTF-8 codepoint boundaries" {
@@ -119,16 +127,87 @@ test "captured output excerpts are bounded on UTF-8 codepoint boundaries" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const big = try a.alloc(u8, runner.excerpt_limit + 2);
-    @memset(big[0 .. runner.excerpt_limit - 1], 'x');
-    @memcpy(big[runner.excerpt_limit - 1 .. runner.excerpt_limit + 2], "€");
+    // Three-byte characters only: neither part's byte budget is a multiple of 3.
+    const big = try a.alloc(u8, 3 * 2000);
+    for (0..2000) |i| @memcpy(big[3 * i ..][0..3], "€");
 
     const outs = [_]runner.RawOutcome{outcome(0, false, false, big, big)};
     var mock = Mock{ .outcomes = &outs };
     const res = try runner.runBaseline(a, mock.exec(), &.{"zig build test"}, "<project>");
-    try expectEqual(@as(usize, runner.excerpt_limit - 1), res.commands[0].evidence.stdout_excerpt.len);
-    try expect(std.unicode.utf8ValidateSlice(res.commands[0].evidence.stdout_excerpt));
+    const excerpt = res.commands[0].evidence.stdout_excerpt;
+    try expect(excerpt.len <= runner.excerpt_limit);
+    try expect(std.unicode.utf8ValidateSlice(excerpt));
     try expect(std.unicode.utf8ValidateSlice(res.commands[0].evidence.stderr_excerpt));
+    const marker = "\n[zentinel: 1938 bytes omitted]\n";
+    const at = std.mem.find(u8, excerpt, marker) orelse return error.TestExpectedMarker;
+    // 677 characters before the marker and 677 after it.
+    try expectEqual(@as(usize, 3 * 677), at);
+    try expectEqual(@as(usize, 3 * 677), excerpt.len - at - marker.len);
+}
+
+test "regression: an over-long excerpt keeps the end of the output, cut on line boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var text: std.ArrayList(u8) = .empty;
+    for (0..1000) |i| try text.print(a, "line {d:0>4} of the test output\n", .{i});
+    try text.appendSlice(a, "0 passed; 0 skipped; 1 failed.\n");
+    const outs = [_]runner.RawOutcome{outcome(1, false, false, "", text.items)};
+    var mock = Mock{ .outcomes = &outs };
+    const res = try runner.runBaseline(a, mock.exec(), &.{"zig build test"}, "<project>");
+    const excerpt = res.commands[0].evidence.stderr_excerpt;
+
+    try expect(excerpt.len <= runner.excerpt_limit);
+    try expect(std.mem.startsWith(u8, excerpt, "line 0000 of the test output\n"));
+    // The final summary survives: the first 4096 bytes alone did not hold it.
+    try expect(std.mem.endsWith(u8, excerpt, "line 0999 of the test output\n0 passed; 0 skipped; 1 failed.\n"));
+    // Every line around the marker is whole, and the marker's count is exact.
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, excerpt, "\n"), '\n');
+    var kept: usize = 0;
+    var omitted: ?usize = null;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "[zentinel: ")) {
+            try expect(omitted == null);
+            try expect(std.mem.endsWith(u8, line, " bytes omitted]"));
+            omitted = try std.fmt.parseInt(usize, line["[zentinel: ".len .. line.len - " bytes omitted]".len], 10);
+            continue;
+        }
+        try expect(std.mem.startsWith(u8, line, "line ") or std.mem.startsWith(u8, line, "0 passed;"));
+        try expect(std.mem.find(u8, text.items, line) != null);
+        kept += line.len + 1;
+    }
+    try expectEqual(text.items.len, kept + omitted.?);
+}
+
+test "excerpts of every length stay within the bound and account for every byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lengths = [_]usize{ runner.excerpt_limit, runner.excerpt_limit + 1, 9999, 10_000, 99_999, 100_000, 1 << 20 };
+    for (lengths) |len| {
+        const text = try a.alloc(u8, len);
+        // Newlines at irregular places, so some cuts land on lines and some not.
+        for (text, 0..) |*b, i| b.* = if (i % 97 == 0 or i % 1031 == 0) '\n' else 'a' + @as(u8, @intCast(i % 26));
+        const excerpt = try runner.headTailExcerpt(a, text, runner.excerpt_limit);
+        try expect(excerpt.len <= runner.excerpt_limit);
+        if (len <= runner.excerpt_limit) {
+            try expectEqualStrings(text, excerpt);
+            continue;
+        }
+        const marker_start = std.mem.find(u8, excerpt, "\n[zentinel: ").? + 1;
+        const marker_end = std.mem.indexOfScalarPos(u8, excerpt, marker_start, '\n').?;
+        const count_text = excerpt[marker_start + "[zentinel: ".len .. marker_end - " bytes omitted]".len];
+        const omitted = try std.fmt.parseInt(usize, count_text, 10);
+        const head = excerpt[0..marker_start];
+        const tail = excerpt[marker_end + 1 ..];
+        try expect(std.mem.startsWith(u8, text, std.mem.trimEnd(u8, head, "\n")));
+        try expect(std.mem.endsWith(u8, text, tail));
+        // The head's trailing newline is the text's own or zentinel's.
+        const head_bytes = if (std.mem.startsWith(u8, text, head)) head.len else head.len - 1;
+        try expectEqual(len, head_bytes + omitted + tail.len);
+    }
 }
 
 test "commands execute in config order as parsed argv without a shell" {
