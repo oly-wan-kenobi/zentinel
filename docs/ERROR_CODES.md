@@ -74,7 +74,7 @@ INTERNAL
 | `ZNTL_AI_CONTEXT_INVALID` | AI | The context packet zentinel built from the report failed its own validation gate (for example an absolute path survived redaction); nothing is sent to a provider. |
 | `ZNTL_AI_RESPONSE_INVALID` | AI | Provider response failed schema or safety validation. Never used for a problem with the report or the context. |
 | `ZNTL_DOCTEST_CASE_NOT_FOUND` | Doctest | Doctest case ref does not resolve to exactly one case in the selected report or extraction. |
-| `ZNTL_DOCTEST_DOC_NOT_FOUND` | Doctest | Doctest suggestion target is not an existing project-relative documentation file (a directory is not a documentation file). |
+| `ZNTL_DOCTEST_DOC_NOT_FOUND` | Doctest | Doctest suggestion target is not an existing, readable, project-relative Markdown documentation file (a directory or a `.zig` source is not one), or `doctest suggest-missing` without `--file` finds no readable document of the default documentation set. |
 | `ZNTL_DOCTEST_SURVIVOR_NOT_FOUND` | Doctest | Doctest mutation survivor ref does not resolve to exactly one survived documentation mutant in the selected mutation-aware doctest report. |
 | `ZNTL_DOCTEST_INVALID_BLOCK` | Doctest | Doctest block grouping or metadata is invalid. |
 | `ZNTL_DOCTEST_UNSUPPORTED_TAG` | Doctest | Executable doctest fence uses an unsupported tag. |

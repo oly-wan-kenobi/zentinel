@@ -906,10 +906,18 @@ test "doctest AI subcommands reject targets and options they cannot use" {
         .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/missing.json" }, .code_token = "error[ZNTL_AI_REPORT_NOT_FOUND]" },
         .{ .argv = &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
         .{ .argv = &.{ "doctest", "suggest-missing", "--ai-provider", "stub", "--input-report", "reports/garbage.json" }, .code_token = "error[ZNTL_AI_REPORT_INVALID]" },
+        // Doctests come from Markdown: a source file is not documentation.
+        .{ .argv = &.{ "doctest", "suggest", "src/main.zig", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--file", "src/main.zig", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
+        // Without --file, suggest-missing scans the public-docs set, and no
+        // document of it exists yet (docs/x.md is not one).
+        .{ .argv = &.{ "doctest", "suggest-missing", "--ai-provider", "stub" }, .code_token = "error[ZNTL_DOCTEST_DOC_NOT_FOUND]" },
     };
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/main.zig", .data = "test \"x\" {}\n" });
     for (cases) |c| try expectAiFailure(try runInProject(a, tmp, c.argv), c.code_token);
 
     // The valid forms still work, with and without the optional report.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/docs/CLI_SPEC.md", .data = "# CLI\n" });
     for ([_][]const []const u8{
         &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub" },
         &.{ "doctest", "suggest", "docs/x.md", "--ai-provider", "stub", "--input-report", "reports/doctest.json" },
@@ -919,6 +927,40 @@ test "doctest AI subcommands reject targets and options they cannot use" {
         const run = try runInProject(a, tmp, argv);
         errdefer std.debug.print("stderr: {s}\n", .{run.stderr});
         try expectEqual(@as(u8, 0), run.code);
+    }
+}
+
+test "doctest suggest and suggest-missing point at the documentation's own gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/docs");
+    // `## Version` has an executable doctest; `## Help` shows a bash example
+    // (line 11) that no doctest runs.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/docs/CLI_SPEC.md",
+        .data = "# CLI\n\n## Version\n\n```bash cli\nzentinel version\n```\n\n## Help\n\n```bash\nzentinel --help\n```\n",
+    });
+
+    for ([_][]const []const u8{
+        &.{ "doctest", "suggest", "docs/CLI_SPEC.md", "--ai-provider", "stub", "--format", "json" },
+        &.{ "doctest", "suggest-missing", "--ai-provider", "stub", "--format", "json" },
+        &.{ "doctest", "suggest-missing", "--file", "docs/CLI_SPEC.md", "--ai-provider", "stub", "--format", "json" },
+    }) |argv| {
+        const run = try runInProject(a, tmp, argv);
+        errdefer std.debug.print("argv: {s}\nstderr: {s}\nstdout: {s}\n", .{ argv[1], run.stderr, run.stdout });
+        try expectEqual(@as(u8, 0), run.code);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, run.stdout, .{});
+        const suggestions = parsed.object.get("suggestions").?.array.items;
+        try expectEqual(@as(usize, 1), suggestions.len);
+        const first = suggestions[0].object;
+        try expectEqualStrings("docs/CLI_SPEC.md", first.get("target_file").?.string);
+        try expectEqual(std.json.Value{ .integer = 11 }, first.get("line_hint").?);
+        try expect(std.mem.find(u8, first.get("reason").?.string, "docs/CLI_SPEC.md:11") != null);
     }
 }
 

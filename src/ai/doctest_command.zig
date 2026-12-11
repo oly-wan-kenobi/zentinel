@@ -17,6 +17,10 @@ const command = @import("command.zig");
 const context = @import("context.zig");
 const redaction = @import("redaction.zig");
 const provider = @import("provider.zig");
+const doctest_docs = @import("doctest_docs.zig");
+
+/// A documentation file the adapter read for `suggest` / `suggest-missing`.
+pub const Doc = doctest_docs.Doc;
 
 pub const Mode = command.Mode;
 pub const Settings = command.Settings;
@@ -114,7 +118,7 @@ pub fn failureToken(err: Failure) []const u8 {
 pub fn failureMessage(err: Failure) []const u8 {
     return switch (err) {
         error.DoctestCaseNotFound => "the case ref does not select exactly one usable case in the selected doctest report",
-        error.DoctestDocNotFound => "the documentation target is not an existing file inside the project root",
+        error.DoctestDocNotFound => "the documentation target is not an existing, readable Markdown file inside the project root",
         error.DoctestSurvivorNotFound => "the survivor ref does not select exactly one survived documentation mutant in the selected doctest report",
         else => |shared| command.failureMessage(shared),
     };
@@ -537,6 +541,9 @@ pub const ContextInput = struct {
     case: ?std.json.Value = null,
     doc_path: ?[]const u8 = null,
     report: ?std.json.Value = null,
+    /// The scanned documentation of `suggest` (its target) and
+    /// `suggest-missing` (its `--file` target, or the public docs that exist).
+    scans: []const doctest_docs.Scan = &.{},
 };
 
 /// The context's `project`. With a report, the versions are the report's own
@@ -653,12 +660,14 @@ fn metaFromCase(arena: std.mem.Allocator, case: std.json.Value) (command.Failure
         .status = try caseStatus(case),
     };
 }
-fn docsTargetMeta(doc_path: ?[]const u8) DoctestMeta {
+/// The `doctest` object of a docs-target flow: no case yet, the target file,
+/// and the insertion line when there is one.
+fn docsTargetMeta(file: []const u8, line: ?u32) DoctestMeta {
     return .{
         .id = null,
-        .file = doc_path orelse "docs/",
-        .line_start = null,
-        .line_end = null,
+        .file = file,
+        .line_start = line,
+        .line_end = line,
         .source_ref = null,
         .block_refs = &.{},
         .kind = "docs_target",
@@ -666,15 +675,68 @@ fn docsTargetMeta(doc_path: ?[]const u8) DoctestMeta {
     };
 }
 
-fn isPublicDoc(path: []const u8) bool {
-    return std.mem.startsWith(u8, path, "docs/");
+/// The scan of `file`, or null when the adapter read no such document.
+fn scanOf(scans: []const doctest_docs.Scan, file: []const u8) ?doctest_docs.Scan {
+    for (scans) |sc| if (eqStr(sc.file, file)) return sc;
+    return null;
 }
-fn missingKindFor(path: []const u8) []const u8 {
-    if (std.mem.find(u8, path, "CONFIG") != null) return "config";
-    if (std.mem.find(u8, path, "CLI") != null) return "cli";
-    if (std.mem.find(u8, path, "REPORT") != null) return "report";
-    if (std.mem.find(u8, path, "MUTATOR") != null) return "mutation";
-    return "zig_test";
+
+/// Where `suggest` proposes an example: at the document's first candidate, or,
+/// when it has none, at its end under its last heading (no stable line).
+const InsertionPoint = struct { line: ?u32, section: ?usize, candidate: ?doctest_docs.Candidate };
+
+fn insertionPoint(sc: doctest_docs.Scan) InsertionPoint {
+    if (sc.candidates.len > 0) {
+        const c = sc.candidates[0];
+        return .{ .line = c.line, .section = c.section, .candidate = c };
+    }
+    return .{ .line = null, .section = if (sc.headings.len > 0) sc.headings.len - 1 else null, .candidate = null };
+}
+
+/// The redacted outline path to a section heading, outermost first.
+fn headingContext(arena: std.mem.Allocator, sc: doctest_docs.Scan, section: ?usize, patterns: []const []const u8, log: *context.RedactionLog) redaction.Error![]const []const u8 {
+    const index = section orelse return &.{};
+    const path = try doctest_docs.outlinePath(arena, sc.headings, index);
+    const out = try arena.alloc([]const u8, path.len);
+    for (path, 0..) |h, k| out[k] = try context.redactField(arena, h.text, patterns, log);
+    return out;
+}
+
+/// The redacted text of a section heading, or null before the first heading.
+fn headingAt(arena: std.mem.Allocator, sc: doctest_docs.Scan, section: ?usize, patterns: []const []const u8, log: *context.RedactionLog) redaction.Error!?[]const u8 {
+    const index = section orelse return null;
+    return try context.redactField(arena, sc.headings[index].text, patterns, log);
+}
+
+/// Why a candidate is one. Built only from the (redacted) path, a line number
+/// and an enum value: no document text.
+fn candidateReason(arena: std.mem.Allocator, file: []const u8, c: doctest_docs.Candidate) std.mem.Allocator.Error![]const u8 {
+    if (c.language) |language| return arena.print("The {s} example at {s}:{d} is not an executable doctest.", .{ language, file, c.line.? });
+    return arena.print("{s} has no executable doctest case.", .{file});
+}
+
+/// The ordinary status counts of a named report's `summary`, or null without a
+/// report. A summary that is missing or mistyped is an invalid report.
+fn reportSummary(report: ?std.json.Value) command.Failure!?ReportSummary {
+    const r = report orelse return null;
+    const sm = present(get(r, "summary")) orelse return error.AiReportInvalid;
+    if (objOf(sm) == null) return error.AiReportInvalid;
+    return .{
+        .total = try count(get(sm, "total")),
+        .passed = try count(get(sm, "passed")),
+        .failed = try count(get(sm, "failed")),
+        .compile_error = try count(get(sm, "compile_error")),
+        .expected_compile_error = try count(get(sm, "expected_compile_error")),
+        .timeout = try count(get(sm, "timeout")),
+        .skipped = try count(get(sm, "skipped")),
+        .invalid = try count(get(sm, "invalid")),
+    };
+}
+fn count(v: ?std.json.Value) command.Failure!u64 {
+    return switch (v orelse return error.AiReportInvalid) {
+        .integer => |n| if (n < 0) error.AiReportInvalid else @intCast(n),
+        else => error.AiReportInvalid,
+    };
 }
 
 /// Build the doctest AI context as a validated JSON value for the given flow.
@@ -764,36 +826,61 @@ fn buildContextWith(arena: std.mem.Allocator, flow: Flow, mode: Mode, input: Con
         },
         .suggest_doctest => blk: {
             const doc = input.doc_path orelse return error.DoctestDocNotFound;
+            const sc = scanOf(input.scans, doc) orelse return error.DoctestDocNotFound;
+            const point = insertionPoint(sc);
             const doc_red = try context.redactTokenField(arena, doc, patterns, log);
             const ev = DocsTargetEvidence{
                 .target_file = doc_red,
-                .heading_context = &.{},
-                .docs_metadata = .{ .public = isPublicDoc(doc), .has_doctests = false, .executable_case_count = 0, .nearest_heading = null },
-                .report_summary = null,
+                .heading_context = try headingContext(arena, sc, point.section, patterns, log),
+                .docs_metadata = .{
+                    .public = sc.public,
+                    .has_doctests = sc.executable_case_count > 0,
+                    .executable_case_count = sc.executable_case_count,
+                    .nearest_heading = try headingAt(arena, sc, point.section, patterns, log),
+                },
+                .report_summary = try reportSummary(input.report),
             };
             const ctx = DoctestContext(DocsTargetEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
                 .project = try projectOf(arena, settings, input.report, patterns, log),
-                .doctest = docsTargetMeta(doc_red),
+                .doctest = docsTargetMeta(doc_red, point.line),
                 .evidence = ev,
                 .privacy = privacyOf(settings, log),
             };
             break :blk try std.json.Stringify.valueAlloc(arena, ctx, .{ .whitespace = .indent_2 });
         },
         .suggest_missing_doctests => blk: {
-            const doc = input.doc_path orelse "docs/";
-            const doc_red = try context.redactTokenField(arena, doc, patterns, log);
-            const docs = try arena.alloc(DocsEntry, 1);
-            docs[0] = .{ .file = doc_red, .public = isPublicDoc(doc), .has_doctests = false, .executable_case_count = 0 };
-            const candidates = try arena.alloc(Candidate, 1);
-            candidates[0] = .{ .file = doc_red, .heading = "", .line_hint = null, .reason = "Public docs path lacks an executable doctest block.", .missing_kind = missingKindFor(doc) };
-            const ev = MissingEvidence{ .docs = docs, .candidates = candidates };
+            if (input.scans.len == 0) return error.DoctestDocNotFound;
+            const docs = try arena.alloc(DocsEntry, input.scans.len);
+            var candidates: std.ArrayList(Candidate) = .empty;
+            // The target: the first candidate's place, else the first document.
+            var target_file = try context.redactTokenField(arena, input.scans[0].file, patterns, log);
+            var target_line: ?u32 = null;
+            for (input.scans, 0..) |sc, idx| {
+                const file = try context.redactTokenField(arena, sc.file, patterns, log);
+                docs[idx] = .{ .file = file, .public = sc.public, .has_doctests = sc.executable_case_count > 0, .executable_case_count = sc.executable_case_count };
+                for (sc.candidates) |c| {
+                    if (candidates.items.len == doctest_docs.candidate_limit) break;
+                    if (candidates.items.len == 0) {
+                        target_file = file;
+                        target_line = c.line;
+                    }
+                    try candidates.append(arena, .{
+                        .file = file,
+                        .heading = (try headingAt(arena, sc, c.section, patterns, log)) orelse "",
+                        .line_hint = c.line,
+                        .reason = try candidateReason(arena, file, c),
+                        .missing_kind = @tagName(c.missing_kind),
+                    });
+                }
+            }
+            const ev = MissingEvidence{ .docs = docs, .candidates = candidates.items };
             const ctx = DoctestContext(MissingEvidence){
                 .flow = flowName(flow),
                 .provider_mode = provider_mode,
                 .project = try projectOf(arena, settings, input.report, patterns, log),
-                .doctest = docsTargetMeta(doc_red),
+                .doctest = docsTargetMeta(target_file, target_line),
                 .evidence = ev,
                 .privacy = privacyOf(settings, log),
             };
@@ -947,8 +1034,16 @@ pub fn validateContext(value: std.json.Value) ContextViolation {
         if (!enumOk(ev, "case_status", &case_statuses)) return .bad_enum;
     } else if (eqStr(kind, "docs_target")) {
         if (context.tokenHoldsAbsolutePath(ev, "target_file")) return .absolute_path;
+        const headings = arr(ev.get("heading_context")) orelse return .bad_evidence;
+        if (headings.len > doctest_docs.heading_context_limit) return .bad_constraint;
     } else {
         if (!entryFilesOk(ev.get("docs")) or !entryFilesOk(ev.get("candidates"))) return .absolute_path;
+        const candidates = arr(ev.get("candidates")) orelse return .bad_evidence;
+        if (candidates.len > doctest_docs.candidate_limit) return .bad_constraint;
+        for (candidates) |c| {
+            const o = objOf(c) orelse return .bad_evidence;
+            if (!ordinalOrNull(o, "line_hint")) return .bad_constraint;
+        }
     }
     return .ok;
 }
@@ -1130,22 +1225,54 @@ fn stubExplain(arena: std.mem.Allocator, case: std.json.Value, patterns: []const
     } };
 }
 
-fn supportedBlock(doc_path: []const u8) []const u8 {
-    if (std.mem.find(u8, doc_path, "CONFIG") != null) return "```toml config\n[project]\nname = \"example\"\n\n[test]\ncommands = [\"zig build test\"]\n```";
-    return "```bash cli\nzentinel version\n```";
+/// One complete doctest block of the kind a candidate is missing
+/// (docs/DOCTEST_BLOCK_FORMATS.md).
+fn supportedBlock(kind: doctest_docs.MissingKind) []const u8 {
+    return switch (kind) {
+        .config => "```toml config\n[project]\nname = \"example\"\n\n[test]\ncommands = [\"zig build test\"]\n```",
+        .cli, .report => "```bash cli\nzentinel version\n```",
+        .zig_test, .mutation => "```zig test\ntest \"example\" {\n    try @import(\"std\").testing.expect(1 + 1 == 2);\n}\n```",
+    };
 }
 
-fn stubSuggest(arena: std.mem.Allocator, doc_path: []const u8, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
+/// Most suggestions one response holds (the response schema's `maxItems`).
+const max_suggestions = 3;
+
+/// The stub's suggestions: one per candidate, in scan order, up to three. With
+/// no candidate it proposes one optional extra example and says that nothing
+/// is missing (docs/AI_PROMPT_CONTRACTS.md, Stub Provider).
+fn stubSuggest(arena: std.mem.Allocator, scans: []const doctest_docs.Scan, patterns: []const []const u8, known: ?*const redaction.KnownSet) redaction.Error!Response {
     var sink = context.RedactionLog.withKnown(arena, known);
-    const target = try context.redactTokenField(arena, doc_path, patterns, &sink);
-    const suggestions = try arena.alloc(Suggestion, 1);
-    suggestions[0] = .{
-        .target_file = target,
-        .line_hint = null,
-        .reason = "This public documentation path should carry an executable doctest block.",
-        .block = supportedBlock(doc_path),
-    };
-    return .{ .suggest = .{ .suggestions = suggestions } };
+    var suggestions: std.ArrayList(Suggestion) = .empty;
+    var cases: u64 = 0;
+    for (scans) |sc| {
+        cases += sc.executable_case_count;
+        const file = try context.redactTokenField(arena, sc.file, patterns, &sink);
+        for (sc.candidates) |c| {
+            if (suggestions.items.len == max_suggestions) break;
+            try suggestions.append(arena, .{
+                .target_file = file,
+                .line_hint = c.line,
+                .reason = try candidateReason(arena, file, c),
+                .block = supportedBlock(c.missing_kind),
+            });
+        }
+    }
+    if (suggestions.items.len == 0) {
+        const sc = scans[0];
+        const file = try context.redactTokenField(arena, sc.file, patterns, &sink);
+        const reason = if (scans.len == 1)
+            try arena.print("{s} already has {d} executable doctest case(s) and no section with an example that lacks one; this extra example is optional.", .{ file, cases })
+        else
+            try arena.print("No scanned document lacks an executable doctest ({d} documents, {d} cases); this extra example for {s} is optional.", .{ scans.len, cases, file });
+        try suggestions.append(arena, .{
+            .target_file = file,
+            .line_hint = null,
+            .reason = reason,
+            .block = supportedBlock(doctest_docs.kindForPath(sc.file)),
+        });
+    }
+    return .{ .suggest = .{ .suggestions = suggestions.items } };
 }
 
 fn isBlank(text: []const u8) bool {
@@ -1361,7 +1488,36 @@ pub const Input = struct {
     /// explicit `--input-report` could not be loaded.
     report_problem: ?command.ReportProblem = null,
     settings: Settings,
+    /// The documentation the adapter read: the target of `suggest` and of
+    /// `suggest-missing --file`, or, for `suggest-missing` without `--file`,
+    /// every document of the public-docs set that exists, in set order.
+    docs: []const Doc = &.{},
+    /// A document of the public-docs set that exists but could not be read:
+    /// `suggest-missing` fails rather than scan around it.
+    unreadable_doc: ?[]const u8 = null,
 };
+
+/// Scan the documentation a `suggest` / `suggest-missing` run covers. The
+/// target must be a Markdown file the adapter read; `suggest-missing` without
+/// a target scans every public document the adapter read and fails when there
+/// is none.
+fn scanDocs(arena: std.mem.Allocator, input: Input) RunError![]const doctest_docs.Scan {
+    if (input.flow == .suggest_missing_doctests and input.doc_path == null) {
+        if (input.unreadable_doc != null or input.docs.len == 0) return error.DoctestDocNotFound;
+        const scans = try arena.alloc(doctest_docs.Scan, input.docs.len);
+        for (input.docs, 0..) |doc, idx| scans[idx] = try doctest_docs.scan(arena, doc);
+        return scans;
+    }
+    const target = input.doc_path orelse return error.DoctestDocNotFound;
+    if (!input.doc_exists or !doctest_docs.isMarkdown(target)) return error.DoctestDocNotFound;
+    for (input.docs) |doc| {
+        if (!eqStr(doc.file, target)) continue;
+        const scans = try arena.alloc(doctest_docs.Scan, 1);
+        scans[0] = try doctest_docs.scan(arena, doc);
+        return scans;
+    }
+    return error.DoctestDocNotFound;
+}
 
 /// The optional report of a `suggest`/`suggest-missing` invocation: null when
 /// none was requested, the parsed report when one was, and a report failure when
@@ -1407,14 +1563,13 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
             ctx_input = .{ .case = case, .report = report };
             case_value = case;
         },
-        .suggest_doctest => {
-            const doc = input.doc_path orelse return error.DoctestDocNotFound;
-            if (!input.doc_exists) return error.DoctestDocNotFound;
-            ctx_input = .{ .doc_path = doc, .report = try optionalReport(arena, input) };
-        },
-        .suggest_missing_doctests => {
+        .suggest_doctest, .suggest_missing_doctests => {
+            // A named target that is not a file fails first; a report the user
+            // named is checked before the documentation is scanned.
             if (input.doc_path != null and !input.doc_exists) return error.DoctestDocNotFound;
-            ctx_input = .{ .doc_path = input.doc_path, .report = try optionalReport(arena, input) };
+            if (input.flow == .suggest_doctest and input.doc_path == null) return error.DoctestDocNotFound;
+            const report = try optionalReport(arena, input);
+            ctx_input = .{ .doc_path = input.doc_path, .report = report, .scans = try scanDocs(arena, input) };
         },
     }
 
@@ -1441,8 +1596,7 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
     const response: Response = switch (input.flow) {
         .explain_doctest_failure => stubExplain(arena, case_value, patterns, built.known) catch |e| return stubFailure(e),
         .review_snapshot => stubSnapshotReview(arena, case_value, patterns, built.known) catch |e| return stubFailure(e),
-        .suggest_doctest => stubSuggest(arena, ctx_input.doc_path.?, patterns, built.known) catch |e| return stubFailure(e),
-        .suggest_missing_doctests => stubSuggest(arena, input.doc_path orelse "docs/", patterns, built.known) catch |e| return stubFailure(e),
+        .suggest_doctest, .suggest_missing_doctests => stubSuggest(arena, ctx_input.scans, patterns, built.known) catch |e| return stubFailure(e),
     };
 
     // Validate the response before rendering.

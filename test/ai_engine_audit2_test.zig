@@ -301,7 +301,7 @@ test "a named report for suggest and suggest-missing must be a doctest report" {
 
     const mislabeled = try edited(a, doctest_report, one("schema_version", "\"zentinel.report.v1\""));
     for ([_]dc.Flow{ .suggest_doctest, .suggest_missing_doctests }) |flow| {
-        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = doctest_report, .settings = settings() };
+        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = doctest_report, .settings = settings(), .docs = &.{.{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n", .public = true }} };
         _ = try dc.run(a, input, .json);
         input.report_json = mislabeled;
         try expectError(error.AiReportInvalid, dc.run(a, input, .json));
@@ -463,4 +463,225 @@ test "review-snapshot classifies a mismatch by its match mode" {
         try expectEqualStrings("unclear", field(review, "classification"));
         try expectEqualStrings("unclear", field(review, "risk"));
     }
+}
+
+// --- 6.6: the suggestion flows describe the project's documentation ---------
+
+const docs = zentinel.ai.doctest_docs;
+const json_schema = @import("support/json_schema.zig");
+
+fn expectDoctestContextSchema(a: std.mem.Allocator, ctx: std.json.Value) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "schemas/ai.doctest.context.v1.schema.json", a, std.Io.Limit.limited(1 << 20));
+    const schema = try parse(a, bytes);
+    try expect(json_schema.validate(schema, ctx, schema));
+}
+
+/// A guide whose `## Install` section shows a bash example no doctest runs
+/// (line 9), next to a `## Usage` section with an executable doctest. The
+/// fences and the comment hold heading-shaped lines that are not headings.
+const guide =
+    \\# Guide
+    \\
+    \\Intro.
+    \\
+    \\## Install
+    \\
+    \\<!-- # not a heading -->
+    \\
+    \\```bash
+    \\# not a heading either
+    \\zentinel version
+    \\```
+    \\
+    \\## Usage ##
+    \\
+    \\```bash cli
+    \\zentinel version
+    \\```
+    \\
+    \\Options
+    \\-------
+    \\
+;
+
+fn suggestInput(flow: dc.Flow, doc_path: ?[]const u8, doc_list: []const dc.Doc) dc.Input {
+    return .{ .flow = flow, .case_ref = null, .doc_path = doc_path, .doc_exists = doc_path != null, .provider_override = null, .report_json = null, .settings = settings(), .docs = doc_list };
+}
+
+fn suggestionsOf(a: std.mem.Allocator, input: dc.Input) ![]std.json.Value {
+    const out = try dc.run(a, input, .json);
+    return (try parse(a, out.body)).object.get("suggestions").?.array.items;
+}
+
+test "the doc scan counts executable cases and finds headings outside fences and comments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const sc = try docs.scan(a, .{ .file = "docs/guide.md", .source = guide, .public = false });
+    try expectEqual(@as(u32, 1), sc.executable_case_count);
+    try expectEqual(@as(usize, 4), sc.headings.len);
+    const want = [_]struct { line: u32, level: u8, text: []const u8 }{
+        .{ .line = 1, .level = 1, .text = "Guide" },
+        .{ .line = 5, .level = 2, .text = "Install" },
+        .{ .line = 14, .level = 2, .text = "Usage" },
+        .{ .line = 20, .level = 2, .text = "Options" },
+    };
+    for (want, sc.headings) |w, h| {
+        try expectEqual(w.line, h.line);
+        try expectEqual(w.level, h.level);
+        try expectEqualStrings(w.text, h.text);
+    }
+    // Only `## Install` lacks a doctest and shows an example.
+    try expectEqual(@as(usize, 1), sc.candidates.len);
+    try expectEqual(@as(?u32, 9), sc.candidates[0].line);
+    try expectEqual(@as(?usize, 1), sc.candidates[0].section);
+    try expectEqual(docs.MissingKind.cli, sc.candidates[0].missing_kind);
+}
+
+test "doctest suggest fills the docs-target context from the target document and the report" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const scans = [_]docs.Scan{try docs.scan(a, .{ .file = "docs/guide.md", .source = guide, .public = false })};
+    const report = try parse(a, doctest_report);
+    const ctx = try dc.buildContextValue(a, .suggest_doctest, .stub, .{ .doc_path = "docs/guide.md", .report = report, .scans = &scans }, settings());
+    try expectEqual(dc.ContextViolation.ok, dc.validateContext(ctx));
+    try expectDoctestContextSchema(a, ctx);
+    const ev = ctx.object.get("evidence").?.object;
+    const meta = ev.get("docs_metadata").?.object;
+    try expectEqual(false, meta.get("public").?.bool);
+    try expectEqual(true, meta.get("has_doctests").?.bool);
+    try expectEqual(@as(i64, 1), meta.get("executable_case_count").?.integer);
+    try expectEqualStrings("Install", meta.get("nearest_heading").?.string);
+    const path = ev.get("heading_context").?.array.items;
+    try expectEqual(@as(usize, 2), path.len);
+    try expectEqualStrings("Guide", path[0].string);
+    try expectEqualStrings("Install", path[1].string);
+    // The report's own counts, not a null.
+    const summary = ev.get("report_summary").?.object;
+    try expectEqual(@as(i64, 2), summary.get("total").?.integer);
+    try expectEqual(@as(i64, 1), summary.get("failed").?.integer);
+    const doctest = ctx.object.get("doctest").?.object;
+    try expectEqual(@as(i64, 9), doctest.get("line_start").?.integer);
+
+    // Without a report the summary is null.
+    const bare = try dc.buildContextValue(a, .suggest_doctest, .stub, .{ .doc_path = "docs/guide.md", .scans = &scans }, settings());
+    try expect(bare.object.get("evidence").?.object.get("report_summary").? == .null);
+
+    // A report whose summary is mistyped is an invalid report.
+    for ([_]Edit{
+        .{ .path = "summary", .json = null },
+        .{ .path = "summary.failed", .json = "-1" },
+        .{ .path = "summary.total", .json = "\"2\"" },
+    }) |e| {
+        const bad = try parse(a, try edited(a, doctest_report, &.{e}));
+        try expectError(error.AiReportInvalid, dc.buildContextValue(a, .suggest_doctest, .stub, .{ .doc_path = "docs/guide.md", .report = bad, .scans = &scans }, settings()));
+    }
+
+    // The stub points at the gap, not at a fixed sentence.
+    const doc_list = [_]dc.Doc{.{ .file = "docs/guide.md", .source = guide, .public = false }};
+    const suggestions = try suggestionsOf(a, suggestInput(.suggest_doctest, "docs/guide.md", &doc_list));
+    try expectEqual(@as(usize, 1), suggestions.len);
+    try expectEqual(std.json.Value{ .integer = 9 }, suggestions[0].object.get("line_hint").?);
+    try expect(has(field(suggestions[0].object, "reason"), "docs/guide.md:9"));
+}
+
+test "doctest suggest says an extra example is optional when nothing is missing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const covered = "# Done\n\n```bash cli\nzentinel version\n```\n";
+    const doc_list = [_]dc.Doc{.{ .file = "docs/done.md", .source = covered, .public = false }};
+    const suggestions = try suggestionsOf(a, suggestInput(.suggest_doctest, "docs/done.md", &doc_list));
+    try expectEqual(@as(usize, 1), suggestions.len);
+    const reason = field(suggestions[0].object, "reason");
+    try expect(has(reason, "already has 1 executable doctest case"));
+    try expect(has(reason, "optional"));
+    try expect(suggestions[0].object.get("line_hint").? == .null);
+}
+
+test "doctest suggest refuses a target that is not Markdown documentation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]dc.Flow{ .suggest_doctest, .suggest_missing_doctests }) |flow| {
+        const doc_list = [_]dc.Doc{.{ .file = "src/calc.zig", .source = "test \"x\" {}\n", .public = false }};
+        try expectError(error.DoctestDocNotFound, dc.run(a, suggestInput(flow, "src/calc.zig", &doc_list), .json));
+        // A Markdown target the adapter could not read is not usable either.
+        try expectError(error.DoctestDocNotFound, dc.run(a, suggestInput(flow, "docs/guide.md", &.{}), .json));
+    }
+}
+
+test "doctest suggest-missing scans the public docs and lists each gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const doc_list = [_]dc.Doc{
+        .{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n\n```bash cli\nzentinel version\n```\n", .public = true },
+        .{ .file = "docs/CONFIG_SPEC.md", .source = "# Config\n\nNo example yet.\n", .public = true },
+        .{ .file = "docs/REPORT_FORMAT.md", .source = guide, .public = true },
+    };
+    var scans: [doc_list.len]docs.Scan = undefined;
+    for (doc_list, 0..) |d, idx| scans[idx] = try docs.scan(a, d);
+    const ctx = try dc.buildContextValue(a, .suggest_missing_doctests, .stub, .{ .scans = &scans }, settings());
+    try expectEqual(dc.ContextViolation.ok, dc.validateContext(ctx));
+    try expectDoctestContextSchema(a, ctx);
+    const ev = ctx.object.get("evidence").?.object;
+    const entries = ev.get("docs").?.array.items;
+    try expectEqual(@as(usize, 3), entries.len);
+    try expectEqual(true, entries[0].object.get("has_doctests").?.bool);
+    try expectEqual(false, entries[1].object.get("has_doctests").?.bool);
+    try expectEqual(@as(i64, 0), entries[1].object.get("executable_case_count").?.integer);
+    const candidates = ev.get("candidates").?.array.items;
+    try expectEqual(@as(usize, 2), candidates.len);
+    // A document with no example at all: its first heading, kind from its name.
+    try expectEqualStrings("docs/CONFIG_SPEC.md", field(candidates[0].object, "file"));
+    try expectEqualStrings("Config", field(candidates[0].object, "heading"));
+    try expectEqualStrings("config", field(candidates[0].object, "missing_kind"));
+    try expectEqual(std.json.Value{ .integer = 1 }, candidates[0].object.get("line_hint").?);
+    // A section showing a bash example no doctest runs.
+    try expectEqualStrings("docs/REPORT_FORMAT.md", field(candidates[1].object, "file"));
+    try expectEqualStrings("Install", field(candidates[1].object, "heading"));
+    try expectEqualStrings("cli", field(candidates[1].object, "missing_kind"));
+    try expectEqualStrings("docs/CONFIG_SPEC.md", field(ctx.object.get("doctest").?.object, "file"));
+
+    const suggestions = try suggestionsOf(a, suggestInput(.suggest_missing_doctests, null, &doc_list));
+    try expectEqual(@as(usize, 2), suggestions.len);
+    try expectEqualStrings("docs/CONFIG_SPEC.md", field(suggestions[0].object, "target_file"));
+    try expectEqualStrings("docs/REPORT_FORMAT.md", field(suggestions[1].object, "target_file"));
+
+    // Nothing to scan, or a public document that could not be read: no
+    // suggestion about a made-up `docs/`.
+    try expectError(error.DoctestDocNotFound, dc.run(a, suggestInput(.suggest_missing_doctests, null, &.{}), .json));
+    var unreadable = suggestInput(.suggest_missing_doctests, null, &doc_list);
+    unreadable.unreadable_doc = "docs/DOCTEST_SPEC.md";
+    try expectError(error.DoctestDocNotFound, dc.run(a, unreadable, .json));
+}
+
+test "the suggestion context stays bounded on a large document" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(a, "# ");
+    try source.appendNTimes(a, 'x', 1000);
+    try source.appendSlice(a, "\n");
+    for (0..40) |idx| try source.print(a, "\n## Part {d}\n\n```toml\nk = {d}\n```\n", .{ idx, idx });
+    const doc = dc.Doc{ .file = "docs/CONFIG_SPEC.md", .source = source.items, .public = true };
+    const scans = [_]docs.Scan{try docs.scan(a, doc)};
+    try expectEqual(@as(usize, 40), scans[0].candidates.len);
+    try expectEqual(@as(usize, docs.heading_limit), scans[0].headings[0].text.len);
+
+    const ctx = try dc.buildContextValue(a, .suggest_missing_doctests, .stub, .{ .scans = &scans }, settings());
+    try expectEqual(dc.ContextViolation.ok, dc.validateContext(ctx));
+    try expectDoctestContextSchema(a, ctx);
+    try expectEqual(@as(usize, docs.candidate_limit), ctx.object.get("evidence").?.object.get("candidates").?.array.items.len);
+    const suggestions = try suggestionsOf(a, suggestInput(.suggest_missing_doctests, null, &.{doc}));
+    try expectEqual(@as(usize, 3), suggestions.len);
 }

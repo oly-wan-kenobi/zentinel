@@ -355,7 +355,7 @@ test "a report named for doctest suggest must load and be a doctest report" {
     const a = arena.allocator();
 
     inline for (.{ dc.Flow.suggest_doctest, dc.Flow.suggest_missing_doctests }) |flow| {
-        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = null, .settings = settings() };
+        var input = dc.Input{ .flow = flow, .case_ref = null, .doc_path = "docs/CLI_SPEC.md", .doc_exists = true, .provider_override = null, .report_json = null, .settings = settings(), .docs = &.{.{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n", .public = true }} };
         // No report requested: fine.
         try expectEqual(@as(u8, 0), (try dc.run(a, input, .json)).exit_code);
         // A valid doctest report: fine.

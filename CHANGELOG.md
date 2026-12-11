@@ -364,6 +364,18 @@ change between minor versions; breaking changes are called out here.
   not `doctest_output_mismatch`), a whitespace-only difference is a
   `formatting_change`, and a mismatch in a mode the stub cannot compare
   (`regex`, `json`, ...) is `unclear`. AI_PROMPT_CONTRACTS.md lists the rules.
+- **`doctest suggest` and `suggest-missing` look at the project's
+  documentation.** Their context always said the target had no doctests, no
+  headings and no report summary, even with `--input-report`;
+  `suggest-missing` answered about `docs/` with a fixed sentence in a project
+  with no `docs/` at all; and `doctest suggest calc.zig` suggested a doctest
+  for a Zig source. The doctest extractor now runs on the target (or on the
+  public-docs set that exists) to fill `has_doctests`,
+  `executable_case_count`, the headings and the candidates, `report_summary`
+  is the named report's own counts, and each suggestion points at a section
+  that shows an example no doctest runs, by path and line. A target that is
+  not a readable Markdown file, and a `suggest-missing` with no public
+  document to scan, fail with `ZNTL_DOCTEST_DOC_NOT_FOUND`.
 
 ### Added
 

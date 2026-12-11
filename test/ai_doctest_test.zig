@@ -14,6 +14,10 @@ const explain_snapshot = @embedFile("fixtures/ai/doctest/explain.stub.json");
 const suggest_snapshot = @embedFile("fixtures/ai/doctest/suggest.stub.json");
 const review_snapshot_fixture = @embedFile("fixtures/ai/doctest/review_snapshot.stub.json");
 const missing_snapshot = @embedFile("fixtures/ai/doctest/suggest_missing.stub.json");
+/// The documentation the suggestion snapshots scan, as the adapter would read
+/// it from docs/CONFIG_SPEC.md.
+const config_doc = @embedFile("fixtures/ai/doctest/config_doc.md");
+const config_docs = [_]dc.Doc{.{ .file = "docs/CONFIG_SPEC.md", .source = config_doc, .public = true }};
 
 fn parseValue(arena: std.mem.Allocator, source: []const u8) std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, source, .{}) catch unreachable;
@@ -428,6 +432,7 @@ test "run suggest_doctest requires an existing doc and snapshots its suggestion"
         .provider_override = .stub,
         .report_json = null,
         .settings = stubSettings(),
+        .docs = &config_docs,
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     const value = parseValue(arena, out.body);
@@ -458,6 +463,7 @@ test "run suggest_missing_doctests snapshots a bounded suggestion" {
         .provider_override = .stub,
         .report_json = null,
         .settings = stubSettings(),
+        .docs = &config_docs,
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     const value = parseValue(arena, out.body);

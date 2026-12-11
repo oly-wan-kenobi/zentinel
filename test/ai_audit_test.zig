@@ -266,7 +266,8 @@ test "A4: docs-target meta keeps block_refs empty (no resolved case)" {
 
     // suggest_doctest builds a docsTargetMeta, which intentionally has no case and
     // so reports no block_refs.
-    const ctx = try dc.buildContextValue(arena, .suggest_doctest, .stub, .{ .doc_path = "docs/CLI_SPEC.md" }, auditSettings());
+    const scans = [_]zentinel.ai.doctest_docs.Scan{try zentinel.ai.doctest_docs.scan(arena, .{ .file = "docs/CLI_SPEC.md", .source = "# CLI\n", .public = true })};
+    const ctx = try dc.buildContextValue(arena, .suggest_doctest, .stub, .{ .doc_path = "docs/CLI_SPEC.md", .scans = &scans }, auditSettings());
     try expectEqual(dc.ContextViolation.ok, dc.validateContext(ctx));
     const block_refs = ctx.object.get("doctest").?.object.get("block_refs").?.array.items;
     try expectEqual(@as(usize, 0), block_refs.len);

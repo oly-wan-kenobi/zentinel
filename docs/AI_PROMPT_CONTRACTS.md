@@ -323,10 +323,12 @@ Doctest stub provider mappings are also deterministic and flow-owned:
 explain_doctest_failure + failed case with a mismatched snapshot -> doctest_output_mismatch
 explain_doctest_failure + compile_error or invalid case -> doctest_invalid_example
 explain_doctest_failure + any other case -> unclear
-suggest_doctest + docs_target -> one bounded suggestion for an executable doctest
+suggest_doctest + docs_target -> one suggestion at the target's first candidate
 review_snapshot + snapshot_diff -> snapshot-review response using zentinel.ai.doctest.snapshot_review.response.v1
-suggest_missing_doctests + missing_doctests -> one bounded suggestion for the target doc
+suggest_missing_doctests + missing_doctests -> one suggestion per candidate, at most three
 explain_doctest_survivor + doctest_survivor -> doctest_survivor_missing_assertion
 ```
 
 The doctest stub's wording follows the case's deterministic `status` and its snapshot's `matched` and `match_mode`, never a fixed sentence. `explain` describes a `passed` or `expected_compile_error` case as behaving as documented and says no update is needed. It points a `failed` case at comparing the expected and actual output only when the snapshot did not match; a failure without a snapshot, or with a matching one, is pointed at the command evidence and diagnostics. A `timeout`, `skipped`, or `compiler_crash` case is described as having produced no output to compare. `review-snapshot` on a matched snapshot says the output matches and no update is needed (`unclear`, risk `low`). A mismatch in `exact` or `contains` mode is classified from the normalized excerpts: output that appeared or vanished, or text neither excerpt contains, is `semantic_change` (risk `high`); a difference only in whitespace is `formatting_change` (risk `low`); text one excerpt contains, ignoring case, is `wording_change` (risk `medium`). A mismatch in any other mode (`regex`, `json`, `json_subset`, `json_unordered`, `diagnostic`) is `unclear` with risk `unclear`, because the stub does not compare those modes.
+
+The doctest suggestion stub answers from the scanned documentation (`docs/DOCTEST_AI_INTEGRATION.md`, AI Context Shape), never with a fixed target or reason. Each suggestion is one deterministic candidate: its document as `target_file`, its line as `line_hint`, a reason naming the example's language and `path:line` (or saying the document has no executable doctest case), and a block of the candidate's `missing_kind` (`toml config` for `config`, `zig test` for `zig_test` and `mutation`, `bash cli` otherwise). When no scanned document has a candidate, the one suggestion says how many executable cases already exist, that nothing is missing and that the extra example is optional, with `line_hint` `null`.
