@@ -771,6 +771,156 @@ fn matchSecretValue(text: []const u8, start: usize, scan: *Scan, open_pem: *bool
 /// the configured patterns that matched. Fails closed when any configured
 /// pattern is unsupported or malformed.
 pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8) Error!Redacted {
+    return redactCut(arena, text, patterns, .{});
+}
+
+// --- Excerpts cut by the report's bound --------------------------------------
+//
+// The runner bounds every excerpt it records (src/runner.zig) BEFORE any AI
+// command sees it, and it does not redact. A cut can therefore split a secret:
+// the head that is kept is shorter than its shape's minimum body (`ghp_ABC`),
+// or the rest of a value whose head was cut away starts the text after the
+// cut. An excerpt is cut at its end when it fills the 4096-byte cap, and in the
+// middle where the runner kept a head and a tail and put one omission line
+// between them, `[zentinel: N bytes omitted]`, with a newline before and after
+// it. `redactExcerpt` treats both as the end of a value.
+
+const omission_open = "\n[zentinel: ";
+const omission_close = " bytes omitted]";
+
+/// The end of the omission line whose leading newline is at `text[i]`
+/// (including its trailing newline), or null when `text[i..]` is not one.
+fn omissionLineEnd(text: []const u8, i: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[i..], omission_open)) return null;
+    var j = i + omission_open.len;
+    const digits = j;
+    while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
+    if (j == digits or !std.mem.startsWith(u8, text[j..], omission_close)) return null;
+    j += omission_close.len;
+    if (j == text.len) return j;
+    return if (text[j] == '\n') j + 1 else null;
+}
+
+/// Where a segment of an excerpt was cut.
+pub const Cut = struct {
+    /// The segment starts right after an omission line: its first bytes may be
+    /// the rest of a value whose head was omitted.
+    at_start: bool = false,
+    /// The segment ends at a cut: a value running up to its end may have lost
+    /// its body.
+    at_end: bool = false,
+};
+
+/// Every prefix a built-in value shape starts with (`sk-` covers `sk-ant-`).
+const cut_prefixes = github_prefixes ++ aws_prefixes ++ slack_prefixes ++ [_][]const u8{ "sk-", "AIza", "eyJ" };
+
+/// Where the value-shaped head that a cut at the end of `text` leaves starts:
+/// the first built-in prefix inside the trailing run of token-body bytes (and
+/// the dots of a JWT) that reaches the cut, or null. No minimum body and no word
+/// start are required: past a cut nothing shows what the value would have been,
+/// so its shape is assumed.
+fn cutHeadStart(text: []const u8) ?usize {
+    var t = text.len;
+    while (t > 0 and (isTokenBody(text[t - 1]) or text[t - 1] == '.')) t -= 1;
+    var p = t;
+    while (p < text.len) : (p += 1) {
+        for (cut_prefixes) |pfx| {
+            if (std.mem.startsWith(u8, text[p..], pfx)) return p;
+        }
+    }
+    return null;
+}
+
+/// A byte of an encoded secret: base64 (standard and URL-safe), padding, and
+/// the dots of a JWT.
+fn isSecretByte(c: u8) bool {
+    return isTokenBody(c) or c == '+' or c == '/' or c == '=' or c == '.';
+}
+
+/// The minimum length of an unlabeled fragment after an omission line that is
+/// redacted as the rest of a secret (`cutTailEnd`).
+const cut_tail_min = 8;
+
+/// Where the rest of a secret that starts `text` (a segment after an omission
+/// line) ends, or null when nothing at its start can be one:
+///
+///   * a private-key PEM footer with no `-----BEGIN` before it: the header was
+///     omitted, so every byte up to the footer is inside the key;
+///   * otherwise a leading run of at least `cut_tail_min` encoded-secret bytes
+///     holding a digit or an uppercase letter, glued to the omission line: the
+///     tail of a token whose prefix was omitted.
+fn cutTailEnd(text: []const u8) ?usize {
+    if (std.mem.find(u8, text, pem_end)) |end_at| {
+        if (std.mem.find(u8, text[0..end_at], pem_begin) == null) {
+            const footer_start = end_at + pem_end.len;
+            const footer = text[footer_start..@min(text.len, footer_start + pem_label_window)];
+            const label_end = std.mem.find(u8, footer, pem_dashes) orelse (std.mem.findAny(u8, footer, "\r\n") orelse footer.len);
+            if (std.mem.find(u8, footer[0..label_end], "KEY") != null) return pemFooterEnd(text);
+        }
+    }
+    if (std.mem.startsWith(u8, text, pem_dashes)) return null;
+    var end: usize = 0;
+    var holds_digit_or_upper = false;
+    while (end < text.len and isSecretByte(text[end])) : (end += 1) {
+        if (isDigitOrUpper(text[end])) holds_digit_or_upper = true;
+    }
+    return if (end >= cut_tail_min and holds_digit_or_upper) end else null;
+}
+
+/// Redact an evidence excerpt that the report may have cut (see above): the
+/// segments between omission lines are redacted like `redact` with their cuts
+/// marked, and the omission lines are kept. `cap` is the excerpt bound; an
+/// excerpt within 3 bytes of it (a cut backs off a split UTF-8 character) was
+/// cut at its end.
+pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, cap: usize) Error!Redacted {
+    var out: std.ArrayList(u8) = .empty;
+    const applied_flags = try arena.alloc(bool, patterns.len);
+    @memset(applied_flags, false);
+    var builtin_matched = false;
+    var open_pem = false;
+    var seg_start: usize = 0;
+    var after_omission = false;
+    var search: usize = 0;
+    while (true) {
+        var line: ?Span = null;
+        while (std.mem.findPos(u8, text, search, omission_open)) |at| {
+            if (omissionLineEnd(text, at)) |end| {
+                line = .{ .start = at, .end = end };
+                break;
+            }
+            search = at + 1;
+        }
+        const seg_end = if (line) |l| l.start else text.len;
+        const cut: Cut = .{ .at_start = after_omission, .at_end = line != null or text.len + 3 >= cap };
+        const r = try redactCut(arena, text[seg_start..seg_end], patterns, cut);
+        try out.appendSlice(arena, r.text);
+        for (r.applied) |a| {
+            for (patterns, 0..) |p, pi| {
+                if (a.ptr == p.ptr and a.len == p.len) applied_flags[pi] = true;
+            }
+        }
+        builtin_matched = builtin_matched or r.builtin_matched;
+        open_pem = r.open_pem;
+        const l = line orelse break;
+        try out.appendSlice(arena, text[l.start..l.end]);
+        seg_start = l.end;
+        search = l.end;
+        after_omission = true;
+    }
+    var applied: std.ArrayList([]const u8) = .empty;
+    for (patterns, 0..) |p, pi| {
+        if (applied_flags[pi]) try applied.append(arena, p);
+    }
+    return .{
+        .text = try out.toOwnedSlice(arena),
+        .applied = try applied.toOwnedSlice(arena),
+        .builtin_matched = builtin_matched,
+        .open_pem = open_pem,
+    };
+}
+
+/// `redact` for one segment of a cut excerpt (`redactExcerpt`).
+fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, cut: Cut) Error!Redacted {
     var compiled: std.ArrayList(Pattern) = .empty;
     for (patterns) |p| try compiled.append(arena, try compilePattern(arena, p));
 
@@ -789,13 +939,32 @@ pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []co
     // label matches stays linear.
     var analyzed_until: usize = 0;
     var i: usize = 0;
+    // The rest of a secret whose head an omission line replaced.
+    if (cut.at_start) {
+        if (cutTailEnd(text)) |end| {
+            try out.appendSlice(arena, marker);
+            builtin_matched = true;
+            i = end;
+        }
+    }
+    // The head of a secret whose body the cut removed.
+    const cut_head: ?usize = if (cut.at_end) cutHeadStart(text) else null;
+    var last_marker_end: ?usize = if (i > 0) i else null;
     while (i < text.len) {
+        if (cut_head) |head| {
+            if (i >= head) {
+                if (last_marker_end != i) try out.appendSlice(arena, marker);
+                builtin_matched = true;
+                break;
+            }
+        }
         if (pending) |span| {
             if (i >= span.end) {
                 pending = null;
             } else if (i >= span.start) {
                 try out.appendSlice(arena, marker);
                 i = span.end;
+                last_marker_end = i;
                 pending = null;
                 continue;
             }
@@ -826,6 +995,7 @@ pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []co
             if (end > i) {
                 try out.appendSlice(arena, marker);
                 i = end;
+                last_marker_end = i;
                 builtin_matched = true;
                 if (pem_open_here) open_pem = true;
                 continue;

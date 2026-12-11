@@ -131,3 +131,158 @@ test "explain stays fast on a report built to make redaction and screening quadr
         try expect(seconds(io, start) < 20);
     }
 }
+
+// --- 6.1: a secret cut by the excerpt bound does not leak its head ----------
+
+/// One evidence excerpt through the context's excerpt path, with its log.
+fn excerpt(a: std.mem.Allocator, text: []const u8) !struct { text: []const u8, labels: []const []const u8 } {
+    var log = context.RedactionLog.init(a);
+    const out = try context.redactAndCapLogged(a, text, &command.default_redact_patterns, context.excerpt_limit, &log);
+    return .{ .text = out, .labels = log.applied() };
+}
+
+/// `tail` padded in front with `x` lines so the whole excerpt is exactly at the
+/// 4096-byte cap, as the runner leaves an output it cut.
+fn atCap(a: std.mem.Allocator, tail: []const u8) ![]const u8 {
+    const pad = try a.alloc(u8, context.excerpt_limit - tail.len);
+    @memset(pad, 'x');
+    for (0..pad.len / 64) |k| pad[k * 64] = '\n';
+    pad[pad.len - 1] = '\n';
+    return std.mem.concat(a, u8, &.{ pad, tail });
+}
+
+fn hasLabel(labels: []const []const u8, label: []const u8) bool {
+    for (labels) |l| if (std.mem.eql(u8, l, label)) return true;
+    return false;
+}
+
+const omission = "\n[zentinel: 1234 bytes omitted]\n";
+
+/// Value-shaped heads whose body the cut removed, each shorter than the shape's
+/// minimum body.
+const cut_heads = [_][]const u8{
+    "ghp_ABCDEFGHIJK",
+    "ghp_",
+    "github_pat_11AB",
+    "gho_x",
+    "sk-",
+    "sk-proj-AbC",
+    "sk-ant-api0",
+    "sk-ant-",
+    "xoxb-12",
+    "xapp-",
+    "AIzaSyA1",
+    "AKIAABCD",
+    "eyJhbGciOi",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIi",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx.",
+    "eyJhbGciOiJIUzI1NiJ9.",
+};
+
+test "a value-shaped prefix that runs to the end of an excerpt at the cap is redacted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (cut_heads) |head| {
+        for ([_][]const u8{ "token value ", "\"", "x=", "(" }) |lead| {
+            const text = try atCap(a, try std.mem.concat(a, u8, &.{ lead, head }));
+            const got = try excerpt(a, text);
+            // The excerpt is capped again after redaction: when the marker is
+            // longer than the head it replaced, it no longer fits and is
+            // dropped whole rather than cut in half.
+            const fits = text.len - head.len + "[REDACTED]".len <= context.excerpt_limit;
+            try expect(std.mem.endsWith(u8, got.text, if (fits) try std.mem.concat(a, u8, &.{ lead, "[REDACTED]" }) else lead));
+            try expect(got.text.len <= context.excerpt_limit);
+            try expect(std.mem.find(u8, got.text, head) == null);
+            try expect(hasLabel(got.labels, context.label_secret_value));
+        }
+    }
+    // The audit's repro: a token glued to filler output, cut after 11 bytes of
+    // its body. Uncut, a glued shape is not a credential; at a cut nothing
+    // shows what the value would have been, so the head is redacted.
+    const glued = try excerpt(a, try atCap(a, "xxxxxxxxghp_ABCDEFGHIJK"));
+    try expect(std.mem.endsWith(u8, glued.text, "xxxxxxxx[REDACTED]"));
+}
+
+test "a PEM header cut at the end of an excerpt at the cap is redacted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "-----BEGIN RSA PRIV", "-----BEGIN", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC" }) |head| {
+        const got = try excerpt(a, try atCap(a, try std.mem.concat(a, u8, &.{ "key:\n", head })));
+        try expect(std.mem.endsWith(u8, got.text, "key:\n[REDACTED]"));
+    }
+}
+
+test "a value-shaped prefix right before an omission marker is redacted and the tail kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (cut_heads) |head| {
+        const text = try std.mem.concat(a, u8, &.{ "running tests\nauth ", head, omission, "All 3 tests passed.\n" });
+        const got = try excerpt(a, text);
+        try expectEqualStrings(
+            try std.mem.concat(a, u8, &.{ "running tests\nauth [REDACTED]", omission, "All 3 tests passed.\n" }),
+            got.text,
+        );
+        try expect(hasLabel(got.labels, context.label_secret_value));
+    }
+    // A private key cut before the marker is redacted up to the marker, and
+    // the output after it is kept.
+    const pem = try std.mem.concat(a, u8, &.{ "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq", omission, "done\n" });
+    try expectEqualStrings(try std.mem.concat(a, u8, &.{ "key:\n[REDACTED]", omission, "done\n" }), (try excerpt(a, pem)).text);
+}
+
+test "the rest of a secret whose head was omitted is redacted after the marker" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The body of a private key whose header was omitted: every line before
+    // its footer is inside the key.
+    const pem = try std.mem.concat(a, u8, &.{ "start", omission, "Gx7Q2bPz0aV1\nmQ8sYk3==\n-----END PRIVATE KEY-----\nok\n" });
+    try expectEqualStrings(try std.mem.concat(a, u8, &.{ "start", omission, "[REDACTED]\nok\n" }), (try excerpt(a, pem)).text);
+    // The rest of a token whose prefix was omitted.
+    const frag = try std.mem.concat(a, u8, &.{ "start", omission, "QRSTUVWXYZ0123456789 rest\n" });
+    try expectEqualStrings(try std.mem.concat(a, u8, &.{ "start", omission, "[REDACTED] rest\n" }), (try excerpt(a, frag)).text);
+    // Ordinary output after the marker is kept: a certificate footer, a word.
+    for ([_][]const u8{ "-----END CERTIFICATE-----\nok\n", "passed\n", "ing tests\n", "\nAll 3 tests passed.\n" }) |tail| {
+        const text = try std.mem.concat(a, u8, &.{ "start", omission, tail });
+        try expectEqualStrings(text, (try excerpt(a, text)).text);
+    }
+}
+
+test "an excerpt below the cap ends where the output ended, not at a cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "see sk-learn", "use ghp_", "eyJhbGciOi", "build AKIA" }) |text| {
+        const got = try excerpt(a, text);
+        try expectEqualStrings(text, got.text);
+        try expectEqual(@as(usize, 0), got.labels.len);
+    }
+}
+
+test "explain does not leak the head of a token the report's excerpt cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "token ghp_ABCDEFGHIJK", "xxxxghp_ABCDEFGHIJK" }) |tail| {
+        const cut = try atCap(a, tail);
+        const quoted = try std.json.Stringify.valueAlloc(a, cut, .{});
+        const report = try std.mem.replaceOwned(u8, a, mutation_report, "\"stderr_excerpt\": \"expected 5, found 1\"", try std.mem.concat(a, u8, &.{ "\"stderr_excerpt\": ", quoted }));
+        const out = try command.run(a, .{ .flow = .explain, .mutant_ref = "2", .provider_override = null, .report_json = report, .settings = settings() }, .json);
+        try expectEqual(@as(u8, 0), out.exit_code);
+        const parsed = try parse(a, report);
+        const mutant = parsed.object.get("mutants").?.array.items[1];
+        const prompt = try command.buildPromptValue(a, .explain, .stub, mutant, parsed, settings());
+        const rendered = try render(a, prompt);
+        try expect(std.mem.find(u8, rendered, "ghp_ABC") == null);
+        try expect(std.mem.find(u8, rendered, "\"secret_value\"") != null);
+    }
+}

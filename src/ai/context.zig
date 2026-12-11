@@ -156,13 +156,25 @@ pub fn capExcerpt(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) 
     // Back up off any UTF-8 continuation byte (0b10xxxxxx) so we cut on a
     // codepoint boundary.
     while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    // The excerpt is capped after redaction, and a marker can be longer than
+    // the bytes it replaced (`sk-` becomes `[REDACTED]`): never leave half a
+    // marker at the end.
+    for ([_][]const u8{ redaction.marker, redaction.path_marker }) |m| {
+        var at = end -| (m.len - 1);
+        while (at < end) : (at += 1) {
+            if (std.mem.startsWith(u8, text[at..], m)) {
+                end = at;
+                break;
+            }
+        }
+    }
     return arena.dupe(u8, text[0..end]);
 }
 
 /// Redact then cap one evidence excerpt. Fails closed: if redaction cannot be
 /// applied the whole AI flow must abort rather than risk leaking a secret.
 pub fn redactAndCap(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, max_bytes: usize) redaction.Error![]const u8 {
-    const r = try redaction.redact(arena, text, patterns);
+    const r = try redaction.redactExcerpt(arena, text, patterns, max_bytes);
     const np = try redaction.normalizeAbsolutePaths(arena, r.text);
     return capExcerpt(arena, np.text, max_bytes);
 }
@@ -210,7 +222,10 @@ const FieldResult = struct { text: []const u8, open_pem: bool };
 /// absolute path that survives), and so a path-shaped secret value is hidden
 /// whichever rule reaches it. Fails closed like `redact`.
 fn redactLogged(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, log: *RedactionLog, mode: redaction.PathMode) redaction.Error!FieldResult {
-    const r = try redaction.redact(arena, text, patterns);
+    return logRedacted(arena, try redaction.redact(arena, text, patterns), log, mode);
+}
+
+fn logRedacted(arena: std.mem.Allocator, r: redaction.Redacted, log: *RedactionLog, mode: redaction.PathMode) redaction.Error!FieldResult {
     const np = try redaction.normalizeAbsolutePathsMode(arena, r.text, mode);
     if (np.changed) try log.add(label_absolute_path);
     for (r.applied) |p| try log.add(p);
@@ -263,9 +278,12 @@ pub fn redactStrArray(arena: std.mem.Allocator, lines: []const []const u8, patte
 }
 
 /// Redact + cap one evidence excerpt while recording the redactions into `log`,
-/// so evidence-sourced secrets are reflected in `redactions_applied` too.
+/// so evidence-sourced secrets are reflected in `redactions_applied` too. The
+/// report may already have cut the excerpt (at the `max_bytes` cap, or around
+/// an omission line); `redaction.redactExcerpt` treats each cut as the end of a
+/// value, so a secret the cut split does not leak its head or its tail.
 pub fn redactAndCapLogged(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, max_bytes: usize, log: *RedactionLog) redaction.Error![]const u8 {
-    const r = try redactLogged(arena, text, patterns, log, .text);
+    const r = try logRedacted(arena, try redaction.redactExcerpt(arena, text, patterns, max_bytes), log, .text);
     return capExcerpt(arena, r.text, max_bytes);
 }
 

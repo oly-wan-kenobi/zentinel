@@ -318,6 +318,16 @@ change between minor versions; breaking changes are called out here.
   name holding a long run of zero-width spaces made the response screen
   rescan the run at every byte: a 120 KB excerpt took 37 s, a 60 KB file name
   over two minutes. Each run is now scanned once.
+- **A secret cut by a report excerpt's bound no longer leaks into AI
+  context.** The runner cuts excerpts before the AI commands redact them, so
+  a token cut after a few bytes of its body (`ghp_ABCDEFGHIJK` at the end of a
+  4096-byte excerpt) was shorter than its shape and reached the context
+  verbatim, with `redactions_applied` empty. A value prefix that runs up to
+  a cut (the end of an excerpt at the cap, or an omission line) is now
+  redacted whatever its length, and so are a private key's lines after an
+  omission line and a token-shaped fragment right after one.
+  AI_CONTEXT_SCHEMA.md said truncation could not split a secret; it now
+  describes exactly what is redacted at a cut.
 
 ### Added
 
