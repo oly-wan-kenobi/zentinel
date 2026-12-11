@@ -36,7 +36,7 @@ INTERNAL
 | --- | --- | --- |
 | `ZNTL_CLI_UNKNOWN_COMMAND` | CLI | Command is not recognized. |
 | `ZNTL_CLI_COMMAND_NOT_IMPLEMENTED` | CLI | Command is recognized from the roadmap but not implemented in the current phase. |
-| `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value, or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`). |
+| `ZNTL_CLI_INVALID_OPTION` | CLI | Option is unknown, duplicated (including `--config`/`--root` given both before and after the command), missing a value, or carries a value the command cannot use: a `--root` that is empty or cannot be opened, an `--operator` that is unknown, preview-only or not enabled in `[mutators] enabled`, a `run --mutant` ID that names no mutant of the run, an `init --name`/`--test-command` that cannot be written. Also an argument a command does not take (`check bogus`, `version extra`). |
 | `ZNTL_CONFIG_NOT_FOUND` | Config | Config path does not exist. |
 | `ZNTL_CONFIG_IO_FAILED` | Config | The config path exists but cannot be read (it is a directory, it is unreadable, or it is larger than the 1 MiB config limit), or `init` could not write `zentinel.toml`. |
 | `ZNTL_CONFIG_PARSE_ERROR` | Config | Config syntax is invalid. |
@@ -50,7 +50,7 @@ INTERNAL
 | `ZNTL_DIFF_SCOPE_FAILED` | Diff scope | Changed files could not be derived from git (e.g. not a git repository, an unknown ref); the message names the git command and its reason. Pass `--scope-files` to supply an explicit list. |
 | `ZNTL_DIFF_SCOPE_EMPTY` | Diff scope | Diff scope matched no eligible source files; the run proceeds with 0 mutants. Advisory note, not a failure. |
 | `ZNTL_SOURCE_READ_FAILED` | Source | A source path could not be read, escapes the project root, or is larger than the 64 MiB per-file source limit; or a directory that may hold eligible sources could not be read during discovery. |
-| `ZNTL_PROJECT_NO_SOURCES` | Project model | _(reserved — not yet emitted)_ Include/exclude rules produce no source files. |
+| `ZNTL_PROJECT_NO_SOURCES` | Project model | `project.include`/`project.exclude` select no source file: `run` fails with exit code `2` before the baseline. |
 | `ZNTL_BACKEND_PARSE_ERROR` | Backend | Source could not be parsed or tokenized, or nests brackets deeper than the backend's limit of 256 levels (`nesting_too_deep`). The message names the first failing file with the line and column of its first diagnostic: `could not parse source file <path>:<line>:<column>: <label>`. |
 | `ZNTL_BACKEND_SOURCE_MAPPING_FAILED` | Backend | _(reserved — not yet emitted)_ Backend candidate lacks exact source mapping. |
 | `ZNTL_MUTATOR_INVALID_CANDIDATE` | Mutator | Mutator generated a candidate violating its spec. |

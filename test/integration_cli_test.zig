@@ -794,6 +794,41 @@ test "a failed git query names the command and git's own reason" {
     try expectContains(out.stderr, "no-such-ref");
 }
 
+// A run with nothing to mutate reported "0 mutants" and exit code 0, even
+// with --fail-on-survivors, after running the baseline.
+test "regression: a run whose include rules select no source fails before the baseline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+    // The only source sits outside the default include (`src/**/*.zig`).
+    try tmp.dir.rename("src/calc.zig", tmp.dir, "calc.zig", io);
+
+    const out = try zentinel(a, tmp.dir, &.{ "run", "--fail-on-survivors" });
+    try expectCoded(out, 2, "ZNTL_PROJECT_NO_SOURCES");
+    try expect(!exists(tmp.dir, "zig-out/zentinel/report.json"));
+}
+
+test "regression: run --mutant with an ID no mutant has is a usage error naming it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, true_config);
+
+    const typo = try zentinel(a, tmp.dir, &.{ "run", "--mutant", "m_nosuchmutant", "--fail-on-survivors" });
+    try expectCoded(typo, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(typo.stderr, "m_nosuchmutant");
+    // A display number is not an ID; say so.
+    const number = try zentinel(a, tmp.dir, &.{ "run", "--mutant", "1" });
+    try expectCoded(number, 2, "ZNTL_CLI_INVALID_OPTION");
+    try expectContains(number.stderr, "not the number a report shows");
+}
+
 test "--scope-files entries are matched in canonical form and a miss is announced" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

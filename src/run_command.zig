@@ -389,6 +389,9 @@ pub const RunError = error{
     InvalidCandidate,
     InvalidCommand,
     SourceFileMissing,
+    /// `--mutant <id>` names no mutant of this run (after the operator filter
+    /// and the diff scope); detected before the baseline runs.
+    UnknownMutant,
 } || std.mem.Allocator.Error;
 
 pub const ParseError = error{ MissingValue, UnknownOption, UnknownOperator, PreviewOperator, InvalidReportFormat, InvalidJobs, InvalidMode, BackendNotInRun, ConflictingOptions, DuplicateOption };
@@ -575,6 +578,18 @@ pub fn run(
     const matrix_modes = try safety_modes.matrixModes(arena, cfg.zig_modes, options.mode_override);
     const multi_mode = matrix_modes.len > 1;
 
+    // `--mutant <id>` asks for one mutant: one that does not exist (a typo, a
+    // display number instead of an ID, a mutant the scope excludes) is a usage
+    // error, found before the baseline spends a full test run on a run that
+    // can only report 0 mutants. The candidates generated here are reused
+    // below, so every file is still parsed once.
+    var early_generated: ?GeneratedCandidates = null;
+    if (options.mutant_filter != null) {
+        const g = try generateCandidates(arena, cfg, files, options);
+        if (g.mutants.len == 0) return error.UnknownMutant;
+        early_generated = g;
+    }
+
     // Baseline, in every mode mutants will run in: a mutant is only `killed` in a
     // mode where the unmutated tests are green.
     const baseline = runner.runBaselineModes(arena, baseline_executor, cfg.test_commands, obs.project_root, matrix_modes) catch |err| switch (err) {
@@ -605,7 +620,7 @@ pub fn run(
 
     // Generate candidates over the discovered files, then filter. The single parse
     // per file also yields each file's same-file tests, reused by selection.
-    const generated = try generateCandidates(arena, cfg, files, options);
+    const generated = early_generated orelse try generateCandidates(arena, cfg, files, options);
     const candidates = generated.mutants;
 
     const strategy = strategyFromConfig(cfg.test_selection);

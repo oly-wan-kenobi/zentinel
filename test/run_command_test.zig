@@ -1484,3 +1484,44 @@ test "a null progress sink (the --quiet wiring) is simply never called" {
     try expectEqual(@as(u8, 0), out.exit_code);
     try expectEqual(@as(u64, 1), out.report.summary.total);
 }
+
+// --- An empty --mutant selection is a usage error ------------------------------
+
+fn countingBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = argv;
+    const calls: *usize = @ptrCast(@alignCast(ctx));
+    calls.* += 1;
+    return pass();
+}
+
+// `run --mutant <unknown id>` ran the baseline and reported "0 mutants" with
+// exit code 0, even under --fail-on-survivors.
+test "regression: --mutant naming no mutant fails before the baseline runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    var baseline_calls: usize = 0;
+    const bx = runner.Executor{ .ctx = &baseline_calls, .runFn = countingBaseline };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    for ([_][]const u8{ "m_00000000000000000000000000", "1" }) |id| {
+        try expectError(error.UnknownMutant, rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mutant_filter = id, .fail_on_survivors = true }, bx, mutantRunner(&env), observation()));
+    }
+    try expectEqual(@as(usize, 0), baseline_calls);
+}
+
+test "--mutant naming a real mutant runs exactly that mutant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const all = try rc.run(a, loadCfg(a, cfg_toml), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expect(all.report.mutants.len > 0);
+    const id = all.report.mutants[0].id;
+    const one = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mutant_filter = id }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expectEqual(@as(usize, 1), one.report.mutants.len);
+    try expectEqualStrings(id, one.report.mutants[0].id);
+}

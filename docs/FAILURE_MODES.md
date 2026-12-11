@@ -55,7 +55,7 @@ Each failure mode has:
 
 **F-006. Project has no eligible sources**
 - *Phase.* Project model.
-- *Expected outcome.* Project analysis fails before mutation generation.
+- *Expected outcome.* `run` fails with exit code `2` after source discovery and before the baseline: a run with nothing to mutate is a configuration problem, not a clean result, even under `--fail-on-survivors`. `check` and `list-mutants` do not fail (`list-mutants` lists `0 mutants`). A diff scope (`--changed-only`, `--diff`, `--scope-files`) that leaves no source in a project that has some is not this failure: it is the advisory `ZNTL_DIFF_SCOPE_EMPTY` and a 0-mutant run.
 - *Code/status.* `ZNTL_PROJECT_NO_SOURCES`.
 - *Invariants stressed.* I-001.
 - *Required test surface.* Project model fixture.

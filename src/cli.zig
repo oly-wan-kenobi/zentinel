@@ -1404,6 +1404,12 @@ fn runRun(
     const zig_label = zentinel.zig_version.supportedLabel(zig).?;
 
     const discovered = (try discoverSources(gpa, io, root_dir, cfg, stderr)) orelse return 2;
+    // Nothing to mutate is a configuration problem, not a clean run: say so
+    // before the baseline spends a test run on it (docs/FAILURE_MODES.md F-006).
+    if (discovered.len == 0) {
+        try stderr.writeAll("error[ZNTL_PROJECT_NO_SOURCES]: project.include and project.exclude select no .zig source file under the project root; nothing to mutate\n");
+        return 2;
+    }
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
             try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
@@ -1630,6 +1636,16 @@ fn runRun(
         error.SourceFileMissing => {
             try stderr.writeAll("error[ZNTL_INTERNAL_INVARIANT]: generated mutant references a missing source file\n");
             return 4;
+        },
+        error.UnknownMutant => {
+            const id = options.mutant_filter.?;
+            var escaped: std.ArrayList(u8) = .empty;
+            try appendEscaped(gpa, &escaped, id);
+            try stderr.print("error[ZNTL_CLI_INVALID_OPTION]: --mutant {s} names no mutant of this run; `zentinel list-mutants` prints the mutant IDs\n", .{escaped.items});
+            if (id.len != 0 and std.mem.indexOfNone(u8, id, "0123456789") == null) {
+                try stderr.writeAll("note: --mutant takes a mutant ID (`m_...`), not the number a report shows before it\n");
+            }
+            return 2;
         },
         error.OutOfMemory => return err,
     };

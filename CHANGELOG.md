@@ -361,6 +361,15 @@ change between minor versions; breaking changes are called out here.
   runs in a fresh unmutated workspace copied from the run's snapshot; a
   preflight whose workspace cannot be created is recorded skipped and the
   selection falls back to the configured commands.
+- **A run that can only be empty fails instead of passing.** When
+  `project.include`/`project.exclude` selected no source file, and when
+  `run --mutant` named an ID no mutant has (a typo, or a report's display
+  number), the baseline ran and the run reported `0 mutants` with exit code
+  `0`, even under `--fail-on-survivors`. The first now fails with
+  `ZNTL_PROJECT_NO_SOURCES` (no longer reserved), the second with
+  `ZNTL_CLI_INVALID_OPTION` naming the ID, both with exit code `2` before the
+  baseline. An empty diff scope, or an enabled operator with no site, still
+  completes with `0 mutants` and exit code `0`.
 - **`--changed-only` and `--diff` no longer fail on a large untracked
   `.zig-cache`.** Without a `.gitignore`, `git ls-files --others` listed every
   untracked file, and past 1 MiB of listing the scope failed with a bare

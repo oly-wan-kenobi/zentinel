@@ -88,6 +88,8 @@ For `zentinel run`, a completed run's exit code is decided by the report summary
 - `1` when `--fail-on-survivors` is set and at least one mutant `survived`.
 - `0` otherwise. `timeout`, `compile_error`, `compiler_crash`, and `skipped` mutants never change the exit code: a timeout is a detected mutant, and a mutant that does not compile is not evidence about the tests either way. They are counted in the JSON `summary` and named in the text summary line.
 
+A run that can only be empty does not complete: when `project.include`/`project.exclude` select no source file (`ZNTL_PROJECT_NO_SOURCES`) or `--mutant` names no mutant of the run (`ZNTL_CLI_INVALID_OPTION`), `run` exits `2` before the baseline. A run whose selection is legitimately empty completes with `0 mutants` and exit code `0`: a diff scope that matches no eligible source (`ZNTL_DIFF_SCOPE_EMPTY`), an enabled `--operator` with no site in the sources, or sources with no mutation site at all.
+
 An error no command handles ends the process with exit code `4` and exactly one stderr line, `error[ZNTL_INTERNAL_INVARIANT]: unhandled error: <name>` (or `...: out of memory`), never a Zig error trace. A failed write to stdout is reported as `error: could not write to stdout: <reason>` with the same exit code; when the reader simply closed the pipe (`zentinel list-mutants | head -1`) nothing is printed.
 
 AI-only commands never have their own exit code. An AI failure is a
@@ -300,7 +302,7 @@ A documented option must not be silently ignored; command dispatch must reject u
 | `--config <path>` | Reuses the shared config-path parser; accepted before or after `run`, at most once. |
 | `--root <path>` | The selected root; accepted before or after `run`, at most once. |
 | `--operator <name>` | Filters candidates to one documented operator. The operator must be stable and enabled in `[mutators] enabled`; otherwise the run fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` (see `list-mutants`). |
-| `--mutant <id>` | Runs one durable mutant ID after candidate generation. |
+| `--mutant <id>` | Runs one durable mutant ID (`m_...`, as `list-mutants` prints it) after candidate generation. An ID that names no mutant of the run, after `--operator` and the diff scope (a typo, or the display number a report shows), fails with exit code `2` and `ZNTL_CLI_INVALID_OPTION` naming it, before the baseline runs. |
 | `--fail-on-survivors` | Changes the run command exit code to `1` when survivors are present. Only `survived` mutants count; see "Exit Codes" for the other statuses. |
 | `--report <text|json|jsonl|junit>` | Selects the stdout report rendering. |
 | `--output <path>` | Writes the **canonical JSON** report to the configured or explicit output path (this is the durable machine artifact that `--input-report` consumers read back). `--report` selects only the **stdout** rendering; it does not change the format written to `--output`. So `--output ci.json --report junit` writes canonical JSON to `ci.json` and prints JUnit to stdout. The file, and files beside it named `<path>.<suffix>`, are zentinel's output: never copied into a workspace and never part of the result-cache key. |
