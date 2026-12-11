@@ -29,6 +29,9 @@ const extractor = @import("extractor.zig");
 const case_mod = @import("case.zig");
 const mutation_id = @import("mutation_id.zig");
 const zig_policy = @import("../zig_version.zig");
+const normalizer = @import("normalizer.zig");
+const snapshot = @import("snapshot.zig");
+const error_codes = @import("../error_codes.zig");
 
 pub const schema_version = "zentinel.doctest.mutation_experiment.v1";
 
@@ -49,9 +52,19 @@ pub const SnippetRunner = struct {
     ctx: *anyopaque,
     runFn: *const fn (ctx: *anyopaque, mutated_source: []const u8) runner.RawOutcome,
     commandFn: ?*const fn (ctx: *anyopaque, mutated_source: []const u8) StableCommand = null,
+    /// Normalization options for the output of `mutated_source`'s run: the
+    /// absolute project root and the absolute workspace the snippet ran in,
+    /// so expectation blocks see the same placeholders an ordinary doctest run
+    /// gives them. Null normalizes without path replacement.
+    normalizeFn: ?*const fn (ctx: *anyopaque, mutated_source: []const u8) normalizer.Options = null,
 
     pub fn run(self: SnippetRunner, mutated_source: []const u8) runner.RawOutcome {
         return self.runFn(self.ctx, mutated_source);
+    }
+
+    pub fn options(self: SnippetRunner, mutated_source: []const u8) normalizer.Options {
+        if (self.normalizeFn) |f| return f(self.ctx, mutated_source);
+        return .{};
     }
 
     pub fn command(self: SnippetRunner, mutated_source: []const u8) StableCommand {
@@ -129,8 +142,7 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         }
 
         // Preflight: a normal doctest failure prevents mutation for this case.
-        const pre = try classify(arena, snippet_runner.run(snippet), mutationCommand());
-        if (pre.status != .passed) {
+        if (!try preflightPasses(arena, c, parsed.blocks, snippet_runner, snippet)) {
             summary.skipped_cases += 1;
             try cases.append(arena, skippedCase(c, "normal_doctest_did_not_pass"));
             continue;
@@ -140,8 +152,7 @@ pub fn run(arena: std.mem.Allocator, file: []const u8, source: []const u8, snipp
         var outcomes: std.ArrayList(MutantOutcome) = .empty;
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
-            const command = snippet_runner.command(mutated);
-            const cr = try classify(arena, snippet_runner.run(mutated), command);
+            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, snippet_runner.command(mutated));
             const single = try arena.dupe(report.CommandResult, &.{cr});
             const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
             summary.mutants += 1;
@@ -191,6 +202,44 @@ fn skippedCase(c: case_mod.Case, reason: []const u8) CaseExperiment {
 
 fn classify(arena: std.mem.Allocator, raw: runner.RawOutcome, command: StableCommand) std.mem.Allocator.Error!report.CommandResult {
     return runner.classifyCommand(arena, .mutant, command.original, command.argv, command.cwd, raw);
+}
+
+/// Whether the unmutated snippet passes under the mutation runner: its test
+/// passes and its output satisfies every expectation block of the case. If the
+/// original already misses an expectation, an expectation mismatch could not
+/// tell a mutant from it, so the case is not mutated.
+fn preflightPasses(arena: std.mem.Allocator, c: case_mod.Case, blocks: []const block.Block, snippet_runner: SnippetRunner, snippet: []const u8) std.mem.Allocator.Error!bool {
+    const raw = snippet_runner.run(snippet);
+    const pre = try classify(arena, raw, mutationCommand());
+    if (pre.status != .passed) return false;
+    const checked = try snapshot.checkExpectations(arena, c, blocks, raw.stdout, raw.stderr, snippet_runner.options(snippet));
+    return checked.all_matched;
+}
+
+/// Run one mutated snippet and classify the command. A mutant whose test
+/// passes is still killed when its output no longer matches the example's
+/// expectation blocks: the documented output is part of the example's
+/// contract (docs/DOCTEST_SPEC.md "Mutation-Aware Doctest Reports"). The
+/// blocks are matched exactly as an ordinary doctest run matches them
+/// (snapshot.checkExpectations), and the evidence names the block.
+fn runMutant(
+    arena: std.mem.Allocator,
+    c: case_mod.Case,
+    blocks: []const block.Block,
+    snippet_runner: SnippetRunner,
+    mutated: []const u8,
+    command: StableCommand,
+) std.mem.Allocator.Error!report.CommandResult {
+    const raw = snippet_runner.run(mutated);
+    var cr = try classify(arena, raw, command);
+    if (cr.status != .passed) return cr;
+    const checked = try snapshot.checkExpectations(arena, c, blocks, raw.stdout, raw.stderr, snippet_runner.options(mutated));
+    if (checked.first_mismatch_ref) |ref| {
+        cr.status = .failed;
+        cr.failure_kind = .test_failure;
+        cr.evidence.failure_summary = try arena.print("{s}: output does not match the expectation block at {s}", .{ error_codes.doctest_snapshot_mismatch, ref });
+    }
+    return cr;
 }
 
 /// A doctest has a behavioral assertion when it declares a `test` and uses a
@@ -602,8 +651,7 @@ pub fn stableMutationCases(
         }
         // Preflight gate: a normal doctest failure blocks mutation-aware
         // execution for this case.
-        const pre = try classify(arena, snippet_runner.run(snippet), mutationCommand());
-        if (pre.status != .passed) {
+        if (!try preflightPasses(arena, c, parsed.blocks, snippet_runner, snippet)) {
             try cases.append(arena, try skippedMutationCase(arena, c, "normal_doctest_did_not_pass"));
             mutation_summary.total += 1;
             mutation_summary.skipped += 1;
@@ -630,7 +678,7 @@ pub fn stableMutationCases(
         for (cands) |m| {
             const mutated = try applyCandidate(arena, snippet, m);
             const command = snippet_runner.command(mutated);
-            const cr = try classify(arena, snippet_runner.run(mutated), command);
+            const cr = try runMutant(arena, c, parsed.blocks, snippet_runner, mutated, command);
             const single = try arena.dupe(report.CommandResult, &.{cr});
             const mr = mutant_runner.classifyFromCommands(m.id, .Debug, single);
 

@@ -345,3 +345,83 @@ test "regression: mutated_diff shows whole source lines, so two mutants on one l
     try expect(seen_first);
     try expect(seen_second);
 }
+
+/// Snippet runner that "runs" the label example: it evaluates
+/// `label(<arg>)` against the snippet's `if (n <op> <k>)` and prints the
+/// result the way `std.debug.print` would (on stderr), then passes.
+const LabelPrinter = struct {
+    calls: usize = 0,
+    buf: [64]u8 = undefined,
+
+    fn run(ctx: *anyopaque, mutated: []const u8) proc.RawOutcome {
+        const self: *LabelPrinter = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        const cond = std.mem.find(u8, mutated, "return if (n ").? + "return if (n ".len;
+        const op_end = std.mem.findScalarPos(u8, mutated, cond, ' ').?;
+        const op = mutated[cond..op_end];
+        const k_end = std.mem.findScalarPos(u8, mutated, op_end + 1, ')').?;
+        const k = std.fmt.parseInt(u32, mutated[op_end + 1 .. k_end], 10) catch unreachable;
+        const call = std.mem.find(u8, mutated, ".{label(").? + ".{label(".len;
+        const arg_end = std.mem.findScalarPos(u8, mutated, call, ')').?;
+        const n = std.fmt.parseInt(u32, mutated[call..arg_end], 10) catch unreachable;
+        const big = if (std.mem.eql(u8, op, ">")) n > k else if (std.mem.eql(u8, op, ">=")) n >= k else if (std.mem.eql(u8, op, "<")) n < k else n <= k;
+        const out = std.fmt.bufPrint(&self.buf, "label={s}\nAll 1 tests passed.\n", .{if (big) "big" else "small"}) catch unreachable;
+        return outcome(0, "", out);
+    }
+};
+
+test "regression: --mutate kills a mutant whose output no longer matches the example's expectation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The snippet's own test asserts nothing about `label`; the documented
+    // output does. `n > 3` -> `n >= 3` prints `label=big`, which the
+    // expectation rejects, yet the mutant was reported as survived because
+    // the mutation pass never looked at expectation blocks.
+    const src =
+        \\```zig test case:printer
+        \\const std = @import("std");
+        \\
+        \\fn label(n: u32) []const u8 {
+        \\    return if (n > 3) "big" else "small";
+        \\}
+        \\
+        \\test "prints" {
+        \\    std.debug.print("label={s}\n", .{label(3)});
+        \\    try std.testing.expect(true);
+        \\}
+        \\```
+        \\
+        \\```text output contains case:printer
+        \\label=small
+        \\```
+        \\
+    ;
+    var normal = Normal{ .zig_stderr = "label=small\nAll 1 tests passed.\n" };
+    var printer = LabelPrinter{};
+    const out = try dc.runMutate(a, "docs/m.md", src, observation(), .{
+        .executor = .{ .ctx = &normal, .runFn = Normal.run },
+        .provider = .{ .ctx = &normal, .materializeFn = Normal.materialize },
+    }, .{ .ctx = &printer, .runFn = LabelPrinter.run });
+    try expectEqual(@as(u8, 0), out.exit_code);
+    try expectEqual(@as(u64, 1), out.report.summary.passed);
+
+    var boundary_killed = false;
+    for (try mutationCases(a, out.report.cases)) |m| {
+        const diff = m.mutation.mutated_diff;
+        if (diff.len == 2 and std.mem.eql(u8, diff[1], "+ return if (n >= 3) \"big\" else \"small\";")) {
+            try expectEqualStrings("killed", m.status);
+            const ev = m.mutation.runner_evidence;
+            try expectEqualStrings("test_failure", ev.failure_kind);
+            // The evidence names the expectation that rejected the output.
+            try expect(std.mem.find(u8, ev.failure_summary, "ZNTL_DOCTEST_SNAPSHOT_MISMATCH") != null);
+            try expect(std.mem.find(u8, ev.failure_summary, "docs/m.md:14:printer") != null);
+            boundary_killed = true;
+        }
+        // A mutant whose output still matches survives.
+        if (diff.len == 2 and std.mem.eql(u8, diff[1], "+ return if (n > 4) \"big\" else \"small\";")) {
+            try expectEqualStrings("survived", m.status);
+        }
+    }
+    try expect(boundary_killed);
+}

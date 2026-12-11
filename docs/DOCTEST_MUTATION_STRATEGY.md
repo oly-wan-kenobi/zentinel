@@ -90,6 +90,7 @@ Mutation-aware doctests are only meaningful when examples contain assertions.
 Strong examples:
 
 - `zig test` with `std.testing.expect`
+- `zig test` followed by `text output`, `json expected` or `diagnostic expected`: a mutant whose test passes but whose output no longer matches the expectation is killed (`docs/DOCTEST_SPEC.md`, "How a mutant is judged")
 - CLI block with exact `text output`
 - CLI block with `json expected`
 - config failure block with expected diagnostic

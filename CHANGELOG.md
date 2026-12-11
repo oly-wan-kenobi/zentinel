@@ -352,6 +352,15 @@ change between minor versions; breaking changes are called out here.
   `--seed=<seed>` and stack-frame addresses (`: 0x<addr> in`). Every excerpt
   is cut from the full output after masking, so its length no longer depends
   on the project's path.
+- **`doctest --mutate` checks a mutant against the example's expected
+  output.** A mutant whose `zig test` passed was reported `survived` even
+  when its output no longer matched the example's `text output`,
+  `json expected` or `diagnostic expected` block. A passing mutant is now
+  matched against every expectation block with the same matcher an ordinary
+  run uses, and a mismatch kills it; the evidence names the block
+  (`ZNTL_DOCTEST_SNAPSHOT_MISMATCH: output does not match the expectation
+  block at <ref>`). The unmutated snippet must also match its expectations
+  under the mutation runner, or the case is skipped.
 
 ### Added
 

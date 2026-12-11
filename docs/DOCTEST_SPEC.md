@@ -582,6 +582,12 @@ Which cases are mutated:
 
 Each mutated snippet runs as `zig test src/doctest.zig` in its own generated workspace (`cwd` `<workspace>`), which is removed when the command returns.
 
+How a mutant is judged:
+
+- the unmutated snippet is run first under the same runner; if its test fails or its output no longer satisfies every expectation block, the case yields one `skipped` entry (`normal_doctest_did_not_pass`)
+- a mutant whose `zig test` fails is `killed` (or `compile_error`, `timeout`, ... from the command evidence)
+- a mutant whose `zig test` passes is matched against every expectation block of the case (`text output`, `json expected`, `diagnostic expected`), with the same streams, normalization and match modes an ordinary run uses. If one does not match, the mutant is `killed`: `failure_kind` is `test_failure` and `failure_summary` reads `ZNTL_DOCTEST_SNAPSHOT_MISMATCH: output does not match the expectation block at <block ref>`. Only a mutant that passes its test and matches every expectation is `survived`.
+
 ### Mutation examples
 
 A `zig before` + `zig after` pair is an ordinary case with `case.kind = "mutation"`: it keeps a `dt_...` ID, uses the ordinary statuses, and has no `case.mutation` object.

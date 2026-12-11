@@ -18,7 +18,6 @@ const runner = @import("doctest/runner.zig");
 const proc = @import("runner.zig");
 const workspace = @import("doctest/workspace.zig");
 const normalizer = @import("doctest/normalizer.zig");
-const matcher = @import("doctest/matcher.zig");
 const snap = @import("doctest/snapshot.zig");
 const doc_report = @import("doctest/report.zig");
 const mutation = @import("doctest/mutation_experiment.zig");
@@ -332,8 +331,8 @@ fn pairCase(arena: std.mem.Allocator, c: case_mod.Case, blocks: []const block.Bl
     var status: doc_report.Status = .invalid;
     var diag: ?doc_report.Diagnostic = .{ .code = error_codes.doctest_invalid_block, .message = "mutation example is missing its before or after block" };
     if (c.block_refs.len >= 2) {
-        if (blockOfRef(blocks, c, 0)) |before| {
-            if (blockOfRef(blocks, c, 1)) |after| {
+        if (snap.blockOfRef(blocks, c, 0)) |before| {
+            if (snap.blockOfRef(blocks, c, 1)) |after| {
                 const res = try mutator_doctest.validatePair(arena, before.content, after.content);
                 if (res.matched) {
                     status = .passed;
@@ -497,13 +496,6 @@ pub fn mutateToJson(arena: std.mem.Allocator, report: MutateReport) std.mem.Allo
     return std.json.Stringify.valueAlloc(arena, report, .{ .whitespace = .indent_2 });
 }
 
-/// The block a grouped ref points at. Resolved through the case's recorded
-/// block lines; the ref text is only a fallback for hand-built cases.
-fn blockOfRef(blocks: []const block.Block, c: case_mod.Case, index: usize) ?block.Block {
-    const line = if (index < c.block_lines.len) c.block_lines[index] else case_mod.lineOfRef(c.block_refs[index]);
-    return block.findByLine(blocks, line);
-}
-
 fn runCase(
     arena: std.mem.Allocator,
     c: case_mod.Case,
@@ -544,42 +536,29 @@ fn runCase(
     var snapshot: ?doc_report.Snapshot = null;
     var expectation: ?doc_report.Expectation = null;
 
-    // Match EVERY following expectation block (a case may carry more than one,
-    // e.g. `text output` plus `diagnostic expected`). All must match; the first
-    // mismatch -- or, if all match, the first expectation -- is recorded as the
-    // snapshot evidence. Each block is matched against the FULL captured stream
-    // appropriate for the case kind / mode (see actualOutputFor); only the
-    // evidence stored in the report is bounded. Matching a bounded excerpt
+    // Match every expectation block (snapshot.checkExpectations, the matcher
+    // the mutation pass shares). All must match; the first mismatch -- or, if
+    // all match, the first expectation -- is recorded as the snapshot
+    // evidence. Blocks are matched against the FULL captured streams; only
+    // the evidence stored in the report is bounded. Matching a bounded excerpt
     // false-passes an exact expectation that equals the excerpt and false-fails
     // every expectation about output past the limit.
     if (c.block_refs.len > 1 and status != .invalid and status != .skipped) {
-        var all_matched = true;
-        for (c.block_refs[1..], 1..) |ref, ref_index| {
-            const exp = blockOfRef(blocks, c, ref_index) orelse {
-                // An expectation that cannot be resolved must never be skipped
-                // silently: that would pass the case without checking it.
-                all_matched = false;
-                continue;
+        const checked = try snap.checkExpectations(arena, c, blocks, cr.stdout, cr.stderr, norm_opts);
+        const all_matched = checked.all_matched;
+        if (checked.recorded) |rec| {
+            const sr = rec.result;
+            expectation = .{ .mode = sr.mode, .block_ref = rec.block_ref };
+            snapshot = .{
+                .expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.expected_excerpt),
+                .actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.actual_excerpt),
+                .normalized_expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_expected),
+                .normalized_actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_actual),
+                .match_mode = sr.mode,
+                .expected_block_ref = rec.block_ref,
+                .actual_ref = rec.actual_ref,
+                .matched = sr.matched,
             };
-            const mode = matchModeFor(exp);
-            const actual = actualOutputFor(c.kind, mode, cr);
-            const sr = try snap.compare(arena, c.id, c.file, c.anchor_line, mode, exp.content, actual.text, norm_opts);
-            // Default to recording the first expectation; once a mismatch is seen,
-            // capture that one instead so the report points at the actual failure.
-            if (snapshot == null or (all_matched and !sr.matched)) {
-                expectation = .{ .mode = mode, .block_ref = ref };
-                snapshot = .{
-                    .expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.expected_excerpt),
-                    .actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.actual_excerpt),
-                    .normalized_expected_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_expected),
-                    .normalized_actual_excerpt = try doc_report.sanitizeUtf8(arena, sr.normalized_actual),
-                    .match_mode = mode,
-                    .expected_block_ref = ref,
-                    .actual_ref = actual.ref,
-                    .matched = sr.matched,
-                };
-            }
-            if (!sr.matched) all_matched = false;
         }
         // A mismatch demotes a passing verdict. A `zig compile_fail` case passes
         // as `expected_compile_error`; a non-matching expected diagnostic must
@@ -666,57 +645,8 @@ fn failureSummary(status: doc_report.Status) []const u8 {
 
 /// Derive a matcher mode from an expectation block's tags. text output defaults
 /// to exact; json expected defaults to json; subset/contains/unordered refine it.
-pub fn matchModeFor(b: block.Block) matcher.Mode {
-    // A `diagnostic expected` block matches a compiler/config/runtime diagnostic
-    // with line/column numbers collapsed (matcher.diagnosticText), regardless of
-    // the producer language.
-    if (b.language == .diagnostic) return .diagnostic;
-    if (b.language == .json) {
-        return switch (b.match_mode) {
-            .subset => .json_subset,
-            .unordered => .json_unordered,
-            else => .json,
-        };
-    }
-    return switch (b.match_mode) {
-        .contains => .contains,
-        .regex => .regex,
-        else => .exact,
-    };
-}
-
-const ActualOutput = struct { text: []const u8, ref: doc_report.ActualRef };
-
-/// Choose which captured stream an expectation block is matched against, plus the
-/// `actual_ref` recorded in the report (docs/DOCTEST_BLOCK_FORMATS.md "Matched
-/// stream"). Always the FULL stream, never the bounded excerpt.
-///
-/// - `diagnostic expected`: the config validation diagnostic for config cases,
-///   stderr (compiler / runtime diagnostics) otherwise.
-/// - Zig cases: the compiler and the `zig test` runner both write to stderr, and
-///   so does `std.debug.print`, so text expectations match stderr. A JSON
-///   expectation matches stdout, the only stream a snippet can keep free of
-///   runner chatter.
-/// - CLI and config cases: stdout (the runner places the config validation
-///   diagnostic in the stdout slot).
-///
-/// Matching the wrong stream is a false-pass or an unsatisfiable expectation: a
-/// compile-fail diagnostic compared against the (empty) stdout would vacuously
-/// satisfy an empty expectation and could never satisfy a real one.
-fn actualOutputFor(kind: case_mod.CaseKind, mode: matcher.Mode, cr: runner.CaseResult) ActualOutput {
-    const is_config = kind == .config or kind == .config_fail;
-    if (mode == .diagnostic) {
-        return .{ .text = if (is_config) cr.stdout else cr.stderr, .ref = .diagnostic };
-    }
-    const is_json = mode == .json or mode == .json_subset or mode == .json_unordered;
-    return switch (kind) {
-        .zig_compile_pass, .zig_test, .zig_compile_fail => if (is_json)
-            .{ .text = cr.stdout, .ref = .stdout }
-        else
-            .{ .text = cr.stderr, .ref = .stderr },
-        .cli, .config, .config_fail, .mutation => .{ .text = cr.stdout, .ref = .stdout },
-    };
-}
+/// The match mode an expectation block declares (snapshot.matchModeFor).
+pub const matchModeFor = snap.matchModeFor;
 
 const Selected = struct {
     valid: ?case_mod.Case = null,

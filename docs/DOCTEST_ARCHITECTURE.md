@@ -332,7 +332,7 @@ Cache entries must not store:
 1. Runs normal doctests, reports them, and exits `1` if one fails or is invalid.
 2. Selects the `zig test` cases that passed, and validates `zig before`/`zig after` pairs.
 3. Generates mutants for the selected snippets.
-4. Executes the doctest assertions against each mutant, in its own generated workspace under the run directory.
+4. Executes the doctest assertions against each mutant, in its own generated workspace under the run directory, then matches a passing mutant's output against the case's expectation blocks with the ordinary matcher; a mismatch kills the mutant.
 5. Reports killed/survived doctest mutants next to the ordinary entries.
 
 The mutation-aware path must use the shared `Mutant` model and normal result semantics. It must not create a separate mutation truth system.
