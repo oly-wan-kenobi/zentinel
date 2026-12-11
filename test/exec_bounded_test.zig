@@ -19,6 +19,16 @@ const expectEqual = std.testing.expectEqual;
 
 const expect = std.testing.expect;
 const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+/// The zentinel binary is a child subreaper on Linux (`exec.installInterruptForwarding`),
+/// so a command's orphaned descendants become its own children and are reaped as
+/// soon as they exit. Tests that spawn take the same role, so teardown does not
+/// depend on how quickly the machine's init reaps orphans (in some containers it
+/// takes more than a second).
+fn likeTheBinary() void {
+    _ = exec.adoptOrphans();
+}
 
 fn free(result: exec.RunResult) void {
     std.testing.allocator.free(result.stdout);
@@ -43,6 +53,7 @@ fn elapsedMs(io: std.Io, start: Clock.Timestamp) i64 {
 
 test "run_times_out_on_wall_clock_while_child_keeps_writing" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // The child writes every ~50ms for ~5s, then exits on its own. Against a
@@ -71,6 +82,7 @@ test "run_times_out_on_wall_clock_while_child_keeps_writing" {
 
 test "run_kills_descendants_that_outlive_the_direct_child" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
@@ -118,6 +130,7 @@ test "run_kills_descendants_that_outlive_the_direct_child" {
 
 test "the live child-group registry is empty after normal and timed-out runs" {
     if (!posix_shell_available or !exec.process_groups_supported) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -138,6 +151,7 @@ test "the live child-group registry is empty after normal and timed-out runs" {
 
 test "regression: a child that closes its output pipes is still stopped at the deadline" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // Both pipes reach end-of-stream at once, so a deadline that is only applied
@@ -158,6 +172,7 @@ test "regression: a child that closes its output pipes is still stopped at the d
 
 test "regression: a child that closes its pipes and exits in time keeps its exit status" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     const result = try exec.run(std.testing.allocator, io, .{
@@ -173,6 +188,7 @@ test "regression: a child that closes its pipes and exits in time keeps its exit
 
 test "regression: output captured before the deadline is returned with the timeout" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     const result = try exec.run(std.testing.allocator, io, .{
@@ -188,6 +204,7 @@ test "regression: output captured before the deadline is returned with the timeo
 
 test "regression: a child that floods its output is still stopped at the deadline" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // Data is always ready, so no read ever has to wait for the deadline.
@@ -207,6 +224,7 @@ test "regression: a child that floods its output is still stopped at the deadlin
 
 test "regression: a direct child that exits is not timed out because a descendant holds its pipes" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // The backgrounded sleeper inherits both pipes and keeps them open for ~4s.
@@ -230,6 +248,7 @@ test "regression: a direct child that exits is not timed out because a descendan
 
 test "a child killed by a signal reports the signal, not an exit code" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     const result = try exec.run(std.testing.allocator, io, .{
@@ -246,6 +265,7 @@ test "a child killed by a signal reports the signal, not an exit code" {
 
 test "regression: output over the limit keeps the exit status, the start and the end" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // ~300 KiB on stdout against a 4 KiB limit used to fail the whole call with
@@ -289,6 +309,7 @@ test "regression: output over the limit keeps the exit status, the start and the
 
 test "regression: stderr over the limit is truncated independently of stdout" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     const script =
@@ -313,6 +334,7 @@ test "regression: stderr over the limit is truncated independently of stdout" {
 
 test "output at or under the limit is returned byte for byte" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // `printf` writes exactly 10 bytes; the limit is exactly 10.
@@ -348,6 +370,7 @@ test "output at or under the limit is returned byte for byte" {
 
 test "truncation never splits a UTF-8 sequence when the stream has no newline" {
     if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
     const io = std.testing.io;
 
     // 40 three-byte characters (120 bytes) against a 20-byte limit: neither
@@ -360,4 +383,118 @@ test "truncation never splits a UTF-8 sequence when the stream has no newline" {
     defer free(result);
     try expect(result.stdout_omitted > 0);
     try expect(std.unicode.utf8ValidateSlice(result.stdout));
+}
+
+// --- A command ends with its direct child ------------------------------------
+
+test "regression: a descendant that keeps writing after the direct child exits does not stretch the command to its timeout" {
+    if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
+    const io = std.testing.io;
+
+    // The helper inherits both pipes and writes to them every 10ms, forever. Every
+    // read succeeded, so the exit of the direct child was never noticed and the
+    // command ran into its deadline: a command that had passed was a timeout.
+    const start = Clock.Timestamp.now(io, .awake);
+    const result = try exec.run(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "( while :; do echo helper; sleep 0.01; done ) & echo done; exit 0" },
+        .timeout = millis(6000),
+    });
+    defer free(result);
+    const took = elapsedMs(io, start);
+
+    try expect(!result.timed_out);
+    try expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try expect(std.mem.startsWith(u8, result.stdout, "done\n") or std.mem.startsWith(u8, result.stdout, "helper\n"));
+    try expect(took < 4000);
+    try expectEqual(@as(usize, 0), exec.liveGroupCount());
+}
+
+// --- Graceful teardown ----------------------------------------------------------
+
+test "regression: a timed-out command's group gets SIGTERM before SIGKILL" {
+    if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The command cleans up on SIGTERM. Teardown used to send SIGKILL at once,
+    // which a command cannot act on: a nested zentinel could not end its own
+    // children's groups.
+    const result = try exec.run(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "trap 'echo cleaned > cleaned; exit 0' TERM; echo ready; while :; do sleep 0.05; done" },
+        .cwd = .{ .dir = tmp.dir },
+        .timeout = millis(500),
+    });
+    defer free(result);
+
+    try expect(result.timed_out);
+    try expectEqualStrings("ready\n", result.stdout);
+    const cleaned = try tmp.dir.readFileAlloc(io, "cleaned", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(cleaned);
+    try expectEqualStrings("cleaned\n", cleaned);
+    try expectEqual(@as(usize, 0), exec.liveGroupCount());
+}
+
+test "a command that ignores SIGTERM is killed after the grace period" {
+    if (!posix_shell_available) return error.SkipZigTest;
+    likeTheBinary();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `trap '' TERM` is inherited by the loop's `sleep`s too: only SIGKILL ends
+    // this group.
+    const start = Clock.Timestamp.now(io, .awake);
+    const result = try exec.run(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "trap '' TERM; echo $$ > pid; while :; do sleep 0.05; done" },
+        .cwd = .{ .dir = tmp.dir },
+        .timeout = millis(300),
+    });
+    defer free(result);
+    const took = elapsedMs(io, start);
+
+    try expect(result.timed_out);
+    // It waited for the grace period, and not much longer.
+    try expect(took >= exec.term_grace_ms);
+    try expect(took < 300 + exec.term_grace_ms + 4000);
+    const raw = try tmp.dir.readFileAlloc(io, "pid", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(raw);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    try expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+// --- Descendants that leave the process group (Linux) -------------------------
+
+test "regression: a descendant that left the command's process group is ended once no command runs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // child subreaper
+    if (!exec.adoptOrphans()) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `setsid` moves the sleeper into a session and group of its own, so the
+    // group teardown cannot reach it, and it outlived the command by 300s.
+    // `exec` makes the recorded pid the sleeper's own.
+    const result = try exec.run(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "setsid sh -c 'echo $$ > pid.tmp; mv pid.tmp pid; exec sleep 300' </dev/null >/dev/null 2>&1 & while [ ! -f pid ]; do sleep 0.01; done; exit 0" },
+        .cwd = .{ .dir = tmp.dir },
+        .timeout = millis(10000),
+    });
+    defer free(result);
+    try expect(!result.timed_out);
+    try expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+
+    const raw = try tmp.dir.readFileAlloc(io, "pid", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(raw);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    // Never leave it behind if the fix regresses.
+    defer std.posix.kill(pid, .KILL) catch {};
+
+    // Ended, and reaped, by the time `run` returned: no command was running.
+    try expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }

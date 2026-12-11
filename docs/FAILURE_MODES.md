@@ -132,10 +132,10 @@ Each failure mode has:
 
 **F-017. Mutant timeout**
 - *Phase.* Runner.
-- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence, including the output captured before the deadline. The deadline bounds the command's total wall time even when it has closed its output pipes.
+- *Expected outcome.* Mutant result is `timeout` with command and timeout evidence, including the output captured before the deadline. The deadline bounds the command's total wall time even when it has closed its output pipes. A command whose direct process exited in time is not a timeout because a descendant kept its output open or kept writing to it. At the deadline the command's process group gets SIGTERM, then SIGKILL after a grace period (`docs/SANDBOX_SECURITY.md`, Process Teardown).
 - *Code/status.* `ZNTL_RUNNER_TIMEOUT`, `timeout`.
 - *Invariants stressed.* I-001, I-014.
-- *Required test surface.* Runner timeout test with controlled command; executor tests for a command that keeps writing, one that closes its pipes, and one whose descendant outlives it.
+- *Required test surface.* Runner timeout test with controlled command; executor tests for a command that keeps writing, one that closes its pipes, one whose descendant outlives it, one whose descendant keeps writing after it exited, one that cleans up on SIGTERM and one that ignores SIGTERM.
 
 **F-018. Report schema violation**
 - *Phase.* Report.

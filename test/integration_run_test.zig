@@ -1164,6 +1164,141 @@ test "Ctrl-C (SIGINT to zentinel's process group) also kills the running test co
     return error.DescendantSurvivedInterrupt;
 }
 
+// SIGTERM is how a supervisor (a CI job's timeout, `kill`, an outer zentinel
+// tearing down a command) stops zentinel. zentinel handles it like Ctrl-C, and
+// gracefully: the running command's group gets SIGTERM first, so a command that
+// cleans up on it can, then SIGKILL; zentinel then ends by SIGTERM itself (exit
+// status 143 in a shell).
+test "regression: SIGTERM to zentinel gives the running command SIGTERM first and ends its process tree" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" });
+    const pid_file = try absTmpPath(a, tmp, "sleeper.pid");
+    const marker = try absTmpPath(a, tmp, "cleaned");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hang.sh", .data = try std.fmt.allocPrint(a,
+        \\trap 'echo cleaned > "{s}"; exit 0' TERM
+        \\sh -c 'echo $$ > "{s}"; exec sleep 300' &
+        \\wait
+        \\
+    , .{ marker, pid_file }) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try exePath(a), "run" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) {
+        std.posix.kill(child.id.?, .KILL) catch {};
+        _ = child.wait(io) catch {};
+    };
+
+    const pid = blk: {
+        var waited: u32 = 0;
+        while (waited < 20_000) : (waited += 50) {
+            if (tmp.dir.readFileAlloc(io, "sleeper.pid", a, .limited(64))) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) break :blk try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+            } else |_| {}
+            try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+        }
+        return error.SleeperNeverStarted;
+    };
+    defer std.posix.kill(pid, .KILL) catch {};
+
+    // Like `kill <pid>`: to zentinel alone, not to its group.
+    try std.posix.kill(child.id.?, .TERM);
+    const term = try child.wait(io);
+    reaped = true;
+    try std.testing.expect(term == .signal and term.signal == .TERM);
+
+    // The command saw SIGTERM: it used to be sent SIGKILL at once.
+    const cleaned = try tmp.dir.readFileAlloc(io, "cleaned", a, .limited(64));
+    try expectEqualStrings("cleaned\n", cleaned);
+
+    // And nothing of its tree survived.
+    var waited: u32 = 0;
+    while (waited < 5000) : (waited += 50) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.DescendantSurvivedTerm;
+}
+
+// A doctest can run zentinel itself as its command. When that command times
+// out, the outer zentinel tears it down; the nested zentinel must get to end its
+// own children's process groups, which the outer group signal does not reach.
+test "regression: a nested zentinel that times out ends its own test command's process tree" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outer");
+    try tmp.dir.createDirPath(io, "inner");
+    const calc = "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n";
+    const pid_file = try absTmpPath(a, tmp, "sleeper.pid");
+    // The inner project's baseline hangs, leaving a sleeper in its own group.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inner/calc.zig", .data = calc });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inner/hang.sh", .data = try std.fmt.allocPrint(a, "sh -c 'echo $$ > \"{s}\"; exec sleep 300' &\nwait\n", .{pid_file}) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "inner/zentinel.toml",
+        .data = "[project]\nname = \"inner\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh hang.sh\"]\ntimeout_ms = 120000\n",
+    });
+    // The outer project's baseline is the inner run, with a timeout that ends it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/calc.zig", .data = calc });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/nested.sh", .data = try std.fmt.allocPrint(a, "cd \"{s}\" && exec \"{s}\" run --quiet >/dev/null 2>&1\n", .{ try absTmpPath(a, tmp, "inner"), try exePath(a) }) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outer/zentinel.toml",
+        .data = "[project]\nname = \"outer\"\ninclude = [\"calc.zig\"]\n\n[test]\ncommands = [\"sh nested.sh\"]\ntimeout_ms = 10000\n",
+    });
+
+    var outer = try tmp.dir.openDir(io, "outer", .{ .iterate = true });
+    defer outer.close(io);
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ try exePath(a), "run", "--quiet", "--report", "json" },
+        .cwd = .{ .dir = outer },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    try expectExit(result, 3);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
+    try expectEqualStrings("timeout", baselineCommand(report).get("status").?.string);
+
+    const raw = tmp.dir.readFileAlloc(io, "sleeper.pid", a, .limited(64)) catch return error.SleeperNeverStarted;
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    var waited: u32 = 0;
+    while (waited < 5000) : (waited += 50) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    std.posix.kill(pid, .KILL) catch {};
+    return error.NestedDescendantSurvived;
+}
+
 // --- cache.directory cannot escape the project through a symlink -------------
 //
 // The config check rejects `..` and absolute cache directories; this covers the

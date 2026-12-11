@@ -74,6 +74,30 @@ change between minor versions; breaking changes are called out here.
 
 ### Fixed
 
+- **A command ends when its direct process exits.** A descendant that kept
+  writing to the inherited output (a helper loop left running by a test
+  script) held the command open until its timeout, so a command that had
+  passed was reported as `timeout`. Its output is now read for at most 200 ms
+  after the direct process exits, and the group is torn down.
+- **Teardown is graceful, and zentinel handles SIGTERM like Ctrl-C.** A
+  timed-out command's process group, and zentinel's running commands on
+  SIGINT, SIGTERM or SIGHUP, now get SIGTERM first and SIGKILL only after a
+  grace period. A nested zentinel (a CLI doctest running `zentinel run`) that
+  is torn down therefore ends its own commands' process trees instead of
+  leaving them running. zentinel then ends by the same signal, so a shell sees
+  `130`, `143` or `129`.
+- **On Linux, descendants that leave their command's process group no longer
+  survive it.** A descendant that called `setsid` (a daemonizing test server)
+  escaped the group teardown and outlived the run. zentinel is now a child
+  subreaper and ends such descendants once no command is running. Other POSIX
+  systems still cannot reach them (documented in `docs/SANDBOX_SECURITY.md`).
+- **On Windows, timeouts and teardown reach the whole command.** A command
+  that closed its output and kept running was waited for without a bound, and
+  teardown ended only the direct process. Each command now runs in a Job
+  Object: the deadline bounds the wait, a descendant holding the output open
+  no longer stretches the command, and teardown ends every process the command
+  started. A process that dies of an exception (`0xC0000005` and the like) is
+  reported as ending abnormally instead of as exit code `5`.
 - **Evidence excerpts keep the end of a long output.** A stdout or stderr
   excerpt was the first 4096 bytes, which dropped a failing command's final
   summary and the last frames of a panic. An excerpt of a longer stream now

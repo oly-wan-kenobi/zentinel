@@ -88,6 +88,8 @@ For `zentinel run`, a completed run's exit code is decided by the report summary
 - `1` when `--fail-on-survivors` is set and at least one mutant `survived`.
 - `0` otherwise. `timeout`, `compile_error`, `compiler_crash`, and `skipped` mutants never change the exit code: a timeout is a detected mutant, and a mutant that does not compile is not evidence about the tests either way. They are counted in the JSON `summary` and named in the text summary line.
 
+On SIGINT (Ctrl-C), SIGTERM or SIGHUP, zentinel ends every running test command's process tree and then terminates by the signal it received, so a shell reports the conventional status: `130` for SIGINT, `143` for SIGTERM, `129` for SIGHUP. No report is written for the interrupted run. See `docs/SANDBOX_SECURITY.md`, Process Teardown.
+
 An error no command handles ends the process with exit code `4` and exactly one stderr line, `error[ZNTL_INTERNAL_INVARIANT]: unhandled error: <name>` (or `...: out of memory`), never a Zig error trace. A failed write to stdout is reported as `error: could not write to stdout: <reason>` with the same exit code; when the reader simply closed the pipe (`zentinel list-mutants | head -1`) nothing is printed.
 
 AI-only commands never have their own exit code. An AI failure is a
