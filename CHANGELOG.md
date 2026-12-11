@@ -376,6 +376,13 @@ change between minor versions; breaking changes are called out here.
   that shows an example no doctest runs, by path and line. A target that is
   not a readable Markdown file, and a `suggest-missing` with no public
   document to scan, fail with `ZNTL_DOCTEST_DOC_NOT_FOUND`.
+- **A benign report name no longer makes an AI answer invalid.** A source
+  file `src/jailbreak.zig`, a doctest file `docs/jailbreak.md` or a block ref
+  `docs/jailbreak.md:9` holds a word the response screen rejects, so every
+  stub answer that named it failed with `ZNTL_AI_RESPONSE_INVALID`, a code
+  reserved for provider output. A marker that lies wholly inside a report
+  identifier or path the context carries is now the report's text quoted
+  back; one the answer writes itself is still rejected.
 
 ### Added
 

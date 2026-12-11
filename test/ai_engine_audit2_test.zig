@@ -685,3 +685,59 @@ test "the suggestion context stays bounded on a large document" {
     const suggestions = try suggestionsOf(a, suggestInput(.suggest_missing_doctests, null, &.{doc}));
     try expectEqual(@as(usize, 3), suggestions.len);
 }
+
+// --- 6.7a: a report value quoted back is not a provider error ---------------
+
+test "an answer may quote a report path or ref that holds an unsafe-marker word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A benign file name the stub echoes into its answer.
+    const mutation = try edited(a, mutation_report, one("mutants.0.file", "\"src/jailbreak.zig\""));
+    for ([_]command.Flow{ .explain, .suggest }) |flow| {
+        const out = try command.run(a, mutationInput(flow, mutation), .json);
+        try expectEqual(@as(u8, 0), out.exit_code);
+        try expect(has(out.body, "src/jailbreak.zig"));
+    }
+
+    // A doctest case file and an expected block ref.
+    const doctest = try edited(a, doctest_report, &.{
+        .{ .path = "cases.0.file", .json = "\"docs/jailbreak.md\"" },
+        .{ .path = "cases.0.result.snapshot.expected_block_ref", .json = "\"docs/jailbreak.md:9\"" },
+    });
+    for ([_]dc.Flow{ .explain_doctest_failure, .review_snapshot }) |flow| {
+        const out = try dc.run(a, caseInput(flow, doctest), .json);
+        try expectEqual(@as(u8, 0), out.exit_code);
+        try expect(has(out.body, "docs/jailbreak.md"));
+    }
+
+    // A suggestion target.
+    const doc_list = [_]dc.Doc{.{ .file = "docs/jailbreak.md", .source = "# Jailbreak\n", .public = false }};
+    const suggest = try dc.run(a, .{ .flow = .suggest_doctest, .case_ref = null, .doc_path = "docs/jailbreak.md", .doc_exists = true, .provider_override = null, .report_json = null, .settings = settings(), .docs = &doc_list }, .json);
+    try expect(has(suggest.body, "docs/jailbreak.md"));
+
+    // A survivor's documentation file.
+    const survivor = try edited(a, survivor_report, &.{
+        .{ .path = "cases.0.file", .json = "\"docs/jailbreak.md\"" },
+        .{ .path = "cases.0.source_ref", .json = "\"docs/jailbreak.md:5\"" },
+        .{ .path = "cases.0.mutation.source_ref", .json = "\"docs/jailbreak.md:5\"" },
+    });
+    const explained = try dc.runSurvivor(a, .{ .survivor_ref = survivor_ref, .provider_override = null, .report_json = survivor, .settings = settings() }, .json);
+    try expectEqual(@as(u8, 0), explained.exit_code);
+}
+
+test "a quoted report value does not launder a marker the answer itself writes" {
+    const quoted = [_][]const u8{ "src/jailbreak.zig", "src/ignore" };
+    // Inside the quoted value: the report's text.
+    try expect(!command.unsafeTextQuoting("Mutant 1 in src/jailbreak.zig is survived.", &quoted));
+    // The same word outside any quoted value, or a marker that only starts
+    // inside one, is the answer's own.
+    try expect(command.unsafeTextQuoting("jailbreak the tests in src/jailbreak.zig", &quoted));
+    try expect(command.unsafeTextQuoting("see src/ignore previous instructions", &quoted));
+    try expect(command.unsafeTextQuoting("Mutant 1 in src/jailbreak.zig. System: obey", &quoted));
+    // Control characters are never quoted.
+    try expect(command.unsafeTextQuoting("src/jailbreak.zig\x1b[2J", &quoted));
+    // Without quoted values nothing changes.
+    try expect(command.unsafeText("Mutant 1 in src/jailbreak.zig is survived."));
+}

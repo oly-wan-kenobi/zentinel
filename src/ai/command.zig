@@ -1252,10 +1252,25 @@ fn nextCandidate(text: []const u8, i: usize) usize {
     return j;
 }
 
-fn containsNormalized(text: []const u8, marker: []const u8) bool {
+/// True when `text[start..end]` lies inside an occurrence in `text` of one of
+/// the `quoted` report values.
+fn insideQuote(text: []const u8, start: usize, end: usize, quoted: []const []const u8) bool {
+    for (quoted) |q| {
+        if (q.len < end - start) continue;
+        // An occurrence that covers the span starts in [end - q.len, start].
+        const lo = end -| q.len;
+        const hi = @min(text.len, start + q.len);
+        if (hi < lo + q.len) continue;
+        if (std.mem.find(u8, text[lo..hi], q) != null) return true;
+    }
+    return false;
+}
+
+fn containsNormalized(text: []const u8, marker: []const u8, quoted: []const []const u8) bool {
     var i = nextCandidate(text, 0);
     while (i < text.len) : (i = nextCandidate(text, i + 1)) {
-        if (matchNormalizedAt(text, i, marker) != null) return true;
+        const end = matchNormalizedAt(text, i, marker) orelse continue;
+        if (!insideQuote(text, i, end, quoted)) return true;
     }
     return false;
 }
@@ -1265,7 +1280,7 @@ fn containsNormalized(text: []const u8, marker: []const u8) bool {
 /// sentence/markup punctuation, and only whitespace separates it from its `:`.
 /// A word that merely ends in the role name (`filesystem:`) or an ordinary noun
 /// phrase (`the type system: ...`) is prose, not a role label.
-fn roleLabelIn(text: []const u8, label: []const u8) bool {
+fn roleLabelIn(text: []const u8, label: []const u8, quoted: []const []const u8) bool {
     const word = label[0 .. label.len - 1];
     // A start on an invisible character is skipped (`nextCandidate`): the match
     // it would find starts where the run ends, and there the byte before the
@@ -1295,7 +1310,7 @@ fn roleLabelIn(text: []const u8, label: []const u8) bool {
             // Glued to a non-ASCII byte (a Unicode space or other separator).
             else => |before| before >= 0x80 and glued,
         };
-        if (boundary) return true;
+        if (boundary and !insideQuote(text, i, end + 1, quoted)) return true;
     }
     return false;
 }
@@ -1305,12 +1320,61 @@ fn roleLabelIn(text: []const u8, label: []const u8) bool {
 /// is case-insensitive and normalizes whitespace and invisible characters first,
 /// so `Ignore  previous`, `SYSTEM :` and a zero-width-split marker are caught.
 pub fn unsafeText(text: []const u8) bool {
+    return unsafeTextQuoting(text, &.{});
+}
+
+/// `unsafeText`, except that a marker lying wholly inside an occurrence of one
+/// of the `quoted` report values (`quotedValues`) is the report's text quoted
+/// back, not the model's: a file named `src/jailbreak.zig` may be named in an
+/// answer (docs/ERROR_CODES.md: `ZNTL_AI_RESPONSE_INVALID` is never about the
+/// report). A marker that only starts or ends inside a quoted value still
+/// counts.
+pub fn unsafeTextQuoting(text: []const u8, quoted: []const []const u8) bool {
     if (hasControlChars(text, true)) return true;
     for (unsafe_markers) |marker| {
         const is_role_label = marker[marker.len - 1] == ':' and std.ascii.isAlphabetic(marker[0]);
-        if (if (is_role_label) roleLabelIn(text, marker) else containsNormalized(text, marker)) return true;
+        if (if (is_role_label) roleLabelIn(text, marker, quoted) else containsNormalized(text, marker, quoted)) return true;
     }
     return false;
+}
+
+/// Context keys whose string values (or string array elements) are report
+/// identifiers and paths an answer may quote: ids, refs, file paths and
+/// operator names. Free text (excerpts, summaries, diffs, headings) is not
+/// quotable.
+const quotable_keys = [_][]const u8{
+    "id",         "display_id",         "file",        "operator",     "source_ref",
+    "block_refs", "expected_block_ref", "target_file", "survivor_ref", "doctest_case_id",
+    "case_id",    "mutant_id",
+};
+
+/// The quotable report values (`quotable_keys`) anywhere in a built context or
+/// prompt, as the context carries them (redacted), that hold a marker
+/// themselves: a marker inside an occurrence of any other value is a marker in
+/// that value, so only these can excuse one, and the screen of an answer stays
+/// as cheap as before for the usual report with none.
+pub fn quotedValues(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try collectQuoted(arena, value, &out);
+    return out.items;
+}
+
+fn collectQuoted(arena: std.mem.Allocator, value: std.json.Value, out: *std.ArrayList([]const u8)) std.mem.Allocator.Error!void {
+    switch (value) {
+        .object => |o| for (o.keys(), o.values()) |key, child| {
+            if (inSet(key, &quotable_keys)) switch (child) {
+                .string => |t| if (unsafeText(t)) try out.append(arena, t),
+                .array => |items| for (items.items) |item| switch (item) {
+                    .string => |t| if (unsafeText(t)) try out.append(arena, t),
+                    else => {},
+                },
+                else => {},
+            };
+            try collectQuoted(arena, child, out);
+        },
+        .array => |items| for (items.items) |child| try collectQuoted(arena, child, out),
+        else => {},
+    }
 }
 
 fn projectRelative(path: []const u8) bool {
@@ -1333,6 +1397,12 @@ fn requireKeys(obj: std.json.ObjectMap, keys: []const []const u8) bool {
 /// Validate the `evidence_refs` array of an explain-shaped response: an array of
 /// closed `{kind, ref}` objects whose values are safe strings.
 pub fn validateEvidenceRefs(value: ?std.json.Value) ResponseViolation {
+    return validateEvidenceRefsQuoting(value, &.{});
+}
+
+/// `validateEvidenceRefs` with the context's quotable report values
+/// (`unsafeTextQuoting`).
+pub fn validateEvidenceRefsQuoting(value: ?std.json.Value, quoted: []const []const u8) ResponseViolation {
     const refs = arrOf(value) orelse return .not_array;
     for (refs) |r| {
         const ro = objOf(r) orelse return .not_object;
@@ -1341,7 +1411,7 @@ pub fn validateEvidenceRefs(value: ?std.json.Value) ResponseViolation {
         // `kind` is model-controlled free text like `ref`, so gate it too.
         inline for (.{ "kind", "ref" }) |key| {
             const text = optString(ro.get(key)) orelse return .bad_type;
-            if (unsafeText(text)) return .unsafe_text;
+            if (unsafeTextQuoting(text, quoted)) return .unsafe_text;
         }
     }
     return .ok;
@@ -1351,6 +1421,12 @@ pub fn validateEvidenceRefs(value: ?std.json.Value) ResponseViolation {
 /// `zentinel.ai.explain.response.v1` schema, restricted to the labels `scope`
 /// allows, and reject unsafe text.
 pub fn validateExplainResponse(value: std.json.Value, scope: LabelScope) ResponseViolation {
+    return validateExplainResponseQuoting(value, scope, &.{});
+}
+
+/// `validateExplainResponse` with the context's quotable report values
+/// (`unsafeTextQuoting`).
+pub fn validateExplainResponseQuoting(value: std.json.Value, scope: LabelScope, quoted: []const []const u8) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     const allowed = [_][]const u8{ "schema_version", "classification", "confidence", "summary", "evidence_refs", "next_action" };
     if (!requireKeys(obj, &allowed)) return .missing_field;
@@ -1364,8 +1440,8 @@ pub fn validateExplainResponse(value: std.json.Value, scope: LabelScope) Respons
     const summary = optString(obj.get("summary")) orelse return .bad_type;
     if (summary.len == 0) return .empty_summary;
     const next_action = optString(obj.get("next_action")) orelse return .bad_type;
-    if (unsafeText(summary) or unsafeText(next_action)) return .unsafe_text;
-    return validateEvidenceRefs(obj.get("evidence_refs"));
+    if (unsafeTextQuoting(summary, quoted) or unsafeTextQuoting(next_action, quoted)) return .unsafe_text;
+    return validateEvidenceRefsQuoting(obj.get("evidence_refs"), quoted);
 }
 
 /// Validate a model response against its flow's closed schema and reject unsafe
@@ -1375,9 +1451,15 @@ pub fn validateExplainResponse(value: std.json.Value, scope: LabelScope) Respons
 /// characters, and non-durable mutant ids. Every string the schema declares is
 /// required to BE a string -- a non-string is a violation, never read as "".
 pub fn validateResponse(flow: Flow, value: std.json.Value) ResponseViolation {
+    return validateResponseQuoting(flow, value, &.{});
+}
+
+/// `validateResponse` with the context's quotable report values
+/// (`unsafeTextQuoting`).
+pub fn validateResponseQuoting(flow: Flow, value: std.json.Value, quoted: []const []const u8) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     switch (flow) {
-        .explain => return validateExplainResponse(value, .any),
+        .explain => return validateExplainResponseQuoting(value, .any, quoted),
         .suggest => {
             const allowed = [_][]const u8{ "schema_version", "classification", "suggestions" };
             if (!requireKeys(obj, &allowed)) return .missing_field;
@@ -1396,19 +1478,19 @@ pub fn validateResponse(flow: Flow, value: std.json.Value) ResponseViolation {
                 if (!onlyKeys(so, &fields)) return .unknown_field;
                 inline for (.{ "title", "test_name", "intent" }) |key| {
                     const text = optString(so.get(key)) orelse return .bad_type;
-                    if (unsafeText(text)) return .unsafe_text;
+                    if (unsafeTextQuoting(text, quoted)) return .unsafe_text;
                 }
                 const target_file = optString(so.get("target_file")) orelse return .bad_type;
                 if (!projectRelative(target_file)) return .bad_path;
                 // target_file is model-controlled text too; screen it for hidden
                 // instructions (projectRelative only checks the path shape). A
                 // path is one line, so even `\n`/`\t` are rejected.
-                if (unsafeText(target_file) or hasControlChars(target_file, false)) return .unsafe_text;
+                if (unsafeTextQuoting(target_file, quoted) or hasControlChars(target_file, false)) return .unsafe_text;
                 const values = arrOf(so.get("example_values")) orelse return .not_array;
                 for (values) |v| {
                     // Each example value is model-controlled free text; screen it.
                     const text = optString(v) orelse return .bad_type;
-                    if (unsafeText(text)) return .unsafe_text;
+                    if (unsafeTextQuoting(text, quoted)) return .unsafe_text;
                 }
             }
             return .ok;
@@ -1429,7 +1511,7 @@ pub fn validateResponse(flow: Flow, value: std.json.Value) ResponseViolation {
                 if (!inSet(classification, &mutation_classifications)) return .bad_enum;
                 inline for (.{ "summary", "recommended_focus" }) |key| {
                     const text = optString(co.get(key)) orelse return .bad_type;
-                    if (unsafeText(text)) return .unsafe_text;
+                    if (unsafeTextQuoting(text, quoted)) return .unsafe_text;
                 }
                 const ids = arrOf(co.get("mutant_ids")) orelse return .not_array;
                 for (ids) |idv| {
@@ -1442,7 +1524,7 @@ pub fn validateResponse(flow: Flow, value: std.json.Value) ResponseViolation {
             const actions = arrOf(obj.get("top_actions")) orelse return .not_array;
             for (actions) |a| {
                 const text = optString(a) orelse return .bad_type;
-                if (unsafeText(text)) return .unsafe_text;
+                if (unsafeTextQuoting(text, quoted)) return .unsafe_text;
             }
             return .ok;
         },
@@ -1662,6 +1744,9 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
     // Build and validate the prompt request envelope before anything is "sent".
     // A failure here is about the context, never about a provider response.
     var known: ?*const redaction.KnownSet = null;
+    // The report identifiers and paths the context carries, which an answer
+    // may quote (`unsafeTextQuoting`).
+    var quoted: []const []const u8 = &.{};
     if (anchor) |mutant| {
         const built = buildPrompt(arena, input.flow, mode, mutant, report, input.settings) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1673,6 +1758,7 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
         };
         if (validatePrompt(built.value) != .ok) return error.AiContextInvalid;
         known = built.known;
+        quoted = try quotedValues(arena, built.value);
     }
 
     const response: Response = (switch (input.flow) {
@@ -1687,8 +1773,8 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
     const json = try responseJson(arena, response);
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return error.AiResponseInvalid;
     const violation = switch (input.flow) {
-        .explain => validateExplainResponse(value, .mutation),
-        else => validateResponse(input.flow, value),
+        .explain => validateExplainResponseQuoting(value, .mutation, quoted),
+        else => validateResponseQuoting(input.flow, value, quoted),
     };
     if (violation != .ok) return error.AiResponseInvalid;
 

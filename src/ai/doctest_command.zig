@@ -1397,6 +1397,12 @@ const risks = [_][]const u8{ "low", "medium", "high", "unclear" };
 /// BE a string, and `line_hint` an integer >= 1 or null -- a value of another
 /// JSON type is a violation, never read as "" or ignored.
 pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
+    return validateSuggestResponseQuoting(value, &.{});
+}
+
+/// `validateSuggestResponse` with the context's quotable report values
+/// (`command.unsafeTextQuoting`).
+pub fn validateSuggestResponseQuoting(value: std.json.Value, quoted: []const []const u8) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     const allowed = [_][]const u8{ "schema_version", "suggestions" };
     if (!requireKeys(obj, &allowed)) return .missing_field;
@@ -1414,7 +1420,7 @@ pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
         const target_file = optStr(o.get("target_file")) orelse return .bad_type;
         if (!projectRelative(target_file)) return .bad_path;
         // The path is model-controlled text too, and it is one line.
-        if (command.unsafeText(target_file) or command.hasControlChars(target_file, false)) return .unsafe_text;
+        if (command.unsafeTextQuoting(target_file, quoted) or command.hasControlChars(target_file, false)) return .unsafe_text;
         switch (o.get("line_hint").?) {
             .null => {},
             .integer => |n| if (n < 1) return .bad_type,
@@ -1424,7 +1430,7 @@ pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
         const block = optStr(o.get("block")) orelse return .bad_type;
         if (reason.len == 0) return .empty_summary;
         if (block.len == 0) return .missing_field;
-        if (command.unsafeText(reason) or command.unsafeText(block)) return .unsafe_text;
+        if (command.unsafeTextQuoting(reason, quoted) or command.unsafeTextQuoting(block, quoted)) return .unsafe_text;
     }
     return .ok;
 }
@@ -1433,6 +1439,12 @@ pub fn validateSuggestResponse(value: std.json.Value) ResponseViolation {
 /// `zentinel.ai.doctest.snapshot_review.response.v1` schema, with the same strict
 /// typing as `validateSuggestResponse`.
 pub fn validateSnapshotReviewResponse(value: std.json.Value) ResponseViolation {
+    return validateSnapshotReviewResponseQuoting(value, &.{});
+}
+
+/// `validateSnapshotReviewResponse` with the context's quotable report values
+/// (`command.unsafeTextQuoting`).
+pub fn validateSnapshotReviewResponseQuoting(value: std.json.Value, quoted: []const []const u8) ResponseViolation {
     const obj = objOf(value) orelse return .not_object;
     const allowed = [_][]const u8{ "schema_version", "classification", "summary", "risk", "evidence_refs", "next_action" };
     if (!requireKeys(obj, &allowed)) return .missing_field;
@@ -1447,8 +1459,8 @@ pub fn validateSnapshotReviewResponse(value: std.json.Value) ResponseViolation {
     const next_action = optStr(obj.get("next_action")) orelse return .bad_type;
     if (summary.len == 0) return .empty_summary;
     if (next_action.len == 0) return .missing_field;
-    if (command.unsafeText(summary) or command.unsafeText(next_action)) return .unsafe_text;
-    return switch (command.validateEvidenceRefs(obj.get("evidence_refs"))) {
+    if (command.unsafeTextQuoting(summary, quoted) or command.unsafeTextQuoting(next_action, quoted)) return .unsafe_text;
+    return switch (command.validateEvidenceRefsQuoting(obj.get("evidence_refs"), quoted)) {
         .ok => .ok,
         .not_array => .not_array,
         .not_object => .not_object,
@@ -1459,13 +1471,13 @@ pub fn validateSnapshotReviewResponse(value: std.json.Value) ResponseViolation {
     };
 }
 
-fn responseOk(flow: Flow, value: std.json.Value) bool {
+fn responseOk(flow: Flow, value: std.json.Value, quoted: []const []const u8) bool {
     return switch (flow) {
         // A doctest explanation reuses the generic explain schema and may also
         // use the doctest labels (docs/AI_ASSISTED_UX.md, Advisory Labels).
-        .explain_doctest_failure => command.validateExplainResponse(value, .any) == .ok,
-        .review_snapshot => validateSnapshotReviewResponse(value) == .ok,
-        .suggest_doctest, .suggest_missing_doctests => validateSuggestResponse(value) == .ok,
+        .explain_doctest_failure => command.validateExplainResponseQuoting(value, .any, quoted) == .ok,
+        .review_snapshot => validateSnapshotReviewResponseQuoting(value, quoted) == .ok,
+        .suggest_doctest, .suggest_missing_doctests => validateSuggestResponseQuoting(value, quoted) == .ok,
     };
 }
 
@@ -1602,7 +1614,8 @@ pub fn run(arena: std.mem.Allocator, input: Input, format: Format) RunError!Outc
     // Validate the response before rendering.
     const json = try responseJson(arena, response);
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return error.AiResponseInvalid;
-    if (!responseOk(input.flow, value)) return error.AiResponseInvalid;
+    // An answer may quote the report identifiers and paths the context carries.
+    if (!responseOk(input.flow, value, try command.quotedValues(arena, built.value))) return error.AiResponseInvalid;
 
     const body = switch (format) {
         .json => json,
@@ -1963,7 +1976,7 @@ pub fn runSurvivor(arena: std.mem.Allocator, input: SurvivorInput, format: Forma
     };
     const json = try responseJson(arena, response);
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return error.AiResponseInvalid;
-    if (command.validateExplainResponse(value, .any) != .ok) return error.AiResponseInvalid;
+    if (command.validateExplainResponseQuoting(value, .any, try command.quotedValues(arena, built.value)) != .ok) return error.AiResponseInvalid;
 
     const body = switch (format) {
         .json => json,
