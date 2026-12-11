@@ -357,3 +357,92 @@ test "a step that passed and a later step whose tests failed is test_failure" {
     ;
     try expectVerdict("sh test.sh", exited(1, text), .failed, .test_failure);
 }
+
+// --- The build runner's racy split of a failing test's stderr ----------------
+//
+// Zig 0.17.1's build runner reads a test binary's stderr and its result
+// messages from two pipes at once, and gives a failed test the stderr it has
+// read when the result arrives. The rest is printed later, unindented, with the
+// step's unattributed output above the `error:` lines. Where the split falls
+// differs between runs, so the excerpt of such a command is not byte-repeatable
+// (docs/REPORT_FORMAT.md, Evidence excerpt normalization). Its verdict must be.
+//
+// Both captured from `zig build test` on one project whose test `f` fails and
+// whose later test `h` prints `cwd-ish output: hello` (the same build, two runs).
+
+const build_test_failure_intact =
+    \\test
+    \\+- run test 2 pass, 1 fail (3 total)
+    \\cwd-ish output: hello
+    \\error: 'a.test.f' failed:
+    \\       /home/dev/zig/lib/std/testing.zig:584:14: 0x1250b39 in expect (std.zig)
+    \\           if (!ok) return error.TestUnexpectedResult;
+    \\                    ^
+    \\       /home/dev/p/src/a.zig:17:5: 0x1250c1e in test.f (a.zig)
+    \\           try std.testing.expect(!f(3));
+    \\           ^
+    \\failed command: ./.zig-cache/o/76ad07b337f41a287ce02a46a5fe94ea/test --cache-dir=./.zig-cache --seed=0xdfd52067 --listen=-
+    \\
+    \\Build Summary: 1/3 steps succeeded (1 failed); 2/3 tests passed (1 failed)
+    \\test transitive failure
+    \\+- run test 2 pass, 1 fail (3 total)
+    \\
+    \\
+;
+
+// The split fell inside `if (!ok) return ...`: the test's block ends mid-line
+// and the remainder of its trace leads the step's unattributed output.
+const build_test_failure_split =
+    \\test
+    \\+- run test 2 pass, 1 fail (3 total)
+    \\) return error.TestUnexpectedResult;
+    \\             ^
+    \\/home/dev/p/src/a.zig:17:5: 0x1250c1e in test.f (a.zig)
+    \\    try std.testing.expect(!f(3));
+    \\    ^
+    \\cwd-ish output: hello
+    \\error: 'a.test.f' failed:
+    \\       /home/dev/zig/lib/std/testing.zig:584:14: 0x1250b39 in expect (std.zig)
+    \\           if (!ok
+    \\failed command: ./.zig-cache/o/76ad07b337f41a287ce02a46a5fe94ea/test --cache-dir=./.zig-cache --seed=0x64f360ec --listen=-
+    \\
+    \\Build Summary: 1/3 steps succeeded (1 failed); 2/3 tests passed (1 failed)
+    \\test transitive failure
+    \\+- run test 2 pass, 1 fail (3 total)
+    \\
+    \\
+;
+
+test "a failing test's stderr split differently by the build runner gets the same verdict" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const intact = try classify(a, "zig build test", exited(1, build_test_failure_intact));
+    const split = try classify(a, "zig build test", exited(1, build_test_failure_split));
+    try expectEqual(report.CommandStatus.failed, intact.status);
+    try expectEqual(report.FailureKind.test_failure, intact.failure_kind);
+    try expectEqual(intact.status, split.status);
+    try expectEqual(intact.failure_kind, split.failure_kind);
+    try expectEqual(intact.exit_code, split.exit_code);
+    try expectEqualStrings(intact.evidence.failure_summary, split.evidence.failure_summary);
+    // The excerpts differ, as documented: same bytes, another place.
+    try expect(!std.mem.eql(u8, intact.evidence.stderr_excerpt, split.evidence.stderr_excerpt));
+}
+
+test "a diagnostic-shaped line of a failing test that the build runner prints unattributed stays test_failure" {
+    // A parser test printing the diagnostic it checks for; the split moved that
+    // line out of the test's indented block to column 0.
+    try expectVerdict("zig build test", exited(1,
+        \\test
+        \\+- run test 0 pass, 1 fail (1 total)
+        \\src/parse.zig:3:7: error: expected ';', found '}'
+        \\error: 'parse.test.reports a missing semicolon' failed:
+        \\       expected 1 diagnostic, found 2
+        \\failed command: ./.zig-cache/o/0b1c/test --cache-dir=./.zig-cache --seed=0x1 --listen=-
+        \\
+        \\Build Summary: 1/3 steps succeeded (1 failed); 0/1 tests passed (1 failed)
+        \\test transitive failure
+        \\+- run test 0 pass, 1 fail (1 total)
+        \\
+    ), .failed, .test_failure);
+}

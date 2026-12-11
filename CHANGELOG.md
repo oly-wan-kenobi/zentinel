@@ -412,6 +412,11 @@ change between minor versions; breaking changes are called out here.
   cleared.
 - CI now runs on a Linux/macOS/Windows matrix (Windows is advisory and
   non-blocking) instead of Linux only.
+- `docs/REPORT_FORMAT.md` documents the one case where an evidence excerpt is
+  not repeatable: Zig 0.17.1's build runner splits a failing test's stderr at
+  a point that varies between runs, so the `stderr_excerpt` of a `zig build`
+  command that reports a failing test can differ between two runs. The
+  command's status, failure kind and the mutant's result do not.
 
 
 ## [0.1.0] - 2026-06-24
