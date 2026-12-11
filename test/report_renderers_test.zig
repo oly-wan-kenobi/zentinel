@@ -213,9 +213,74 @@ test "junit renderer replaces XML-illegal control chars from captured evidence" 
     // No XML-1.0-illegal control byte survives into the output...
     try expect(std.mem.findScalar(u8, xml, 0x1b) == null);
     try expect(std.mem.findScalar(u8, xml, 0x07) == null);
-    // ...each illegal byte is replaced by `?`, legal whitespace (tab) is kept, and
-    // the legible text is preserved verbatim.
-    try expect(contains(xml, "<system-err>error: ?[31mboom?[0m\ttab?</system-err>"));
+    // ...each illegal byte is replaced by U+FFFD, legal whitespace (tab) is
+    // kept, and the legible text is preserved verbatim.
+    try expect(contains(xml, "<system-err>error: \u{FFFD}[31mboom\u{FFFD}[0m\ttab\u{FFFD}</system-err>"));
+}
+
+/// Fail unless `xml` is UTF-8 made only of characters XML 1.0 allows:
+/// #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
+fn expectXmlChars(xml: []const u8) !void {
+    var it = (try std.unicode.Utf8View.init(xml)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        const ok = cp == 0x9 or cp == 0xA or cp == 0xD or
+            (cp >= 0x20 and cp <= 0xD7FF) or (cp >= 0xE000 and cp <= 0xFFFD) or cp >= 0x10000;
+        if (!ok) {
+            std.debug.print("character U+{X:0>4} is not allowed in XML 1.0\n", .{cp});
+            return error.TestNotXmlChar;
+        }
+    }
+}
+
+// A test that prints U+FFFE, or a source file whose name is not UTF-8, made
+// the whole JUnit document not well-formed: bytes >= 0x80 were passed through
+// unchecked, in attributes and in text alike.
+test "regression: junit replaces invalid UTF-8, U+FFFE and U+FFFF with U+FFFD in attributes and text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cmd = mutantCommand();
+    cmd.command.original = "zig test \"src/caf\xe9.zig\"";
+    cmd.command.argv = &.{ "zig", "test", "src/caf\xe9.zig" };
+    cmd.evidence.stdout_excerpt = "noncharacters \u{FFFE} \u{FFFF}, kept \u{e9}\u{1F600}\n";
+    cmd.evidence.stderr_excerpt = "truncated \xe2\x82 and stray \x80\n";
+    const cmds = [_]report.CommandResult{cmd};
+    var m = mutant(1, .killed, "src/caf\xe9 & <x>\u{FFFF}.zig", false);
+    m.result.commands = &cmds;
+    const ms = [_]report.Mutant{m};
+
+    for ([_]bool{ false, true }) |strict| {
+        const xml = try report_junit.render(a, completedReport(&ms), strict);
+        try expectXmlChars(xml);
+        // Attribute: the testcase name and the command properties.
+        try expect(contains(xml, "name=\"1 comparison_boundary src/caf\u{FFFD} &amp; &lt;x&gt;\u{FFFD}.zig:12\""));
+        try expect(contains(xml, "value=\"zig test &quot;src/caf\u{FFFD}.zig&quot;\""));
+        try expect(contains(xml, "value=\"zig test src/caf\u{FFFD}.zig\""));
+        // Text: one U+FFFD per invalid byte or forbidden character; valid
+        // multi-byte characters are kept.
+        try expect(contains(xml, "<system-out>noncharacters \u{FFFD} \u{FFFD}, kept \u{e9}\u{1F600}\n</system-out>"));
+        try expect(contains(xml, "<system-err>truncated \u{FFFD}\u{FFFD} and stray \u{FFFD}\n</system-err>"));
+    }
+
+    // The run-level testcases: a failed baseline's command text and output,
+    // and an internal error's message.
+    var failed = baselineCommand(.failed);
+    failed.command.original = "zig build test # \xff";
+    failed.evidence.stderr_excerpt = "\u{FFFE}\x1b";
+    const bcmds = [_]report.CommandResult{failed};
+    var bf = baselineFailedReport();
+    bf.baseline.commands = &bcmds;
+    const bf_xml = try report_junit.render(a, bf, false);
+    try expectXmlChars(bf_xml);
+    try expect(contains(bf_xml, "<system-err>failed zig build test # \u{FFFD}\n\u{FFFD}\u{FFFD}\n</system-err>"));
+
+    var ie = completedReport(&.{});
+    ie.run.status = .internal_error;
+    ie.run.@"error" = .{ .code = "ZNTL_INTERNAL_INVARIANT", .message = "bad \xc0 \u{FFFF}", .phase = .internal };
+    const ie_xml = try report_junit.render(a, ie, false);
+    try expectXmlChars(ie_xml);
+    try expect(contains(ie_xml, "message=\"bad \u{FFFD} \u{FFFD}\""));
 }
 
 test "junit strict survivor-failing mode emits a failure only for survivors" {

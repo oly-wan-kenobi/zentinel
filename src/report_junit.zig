@@ -190,26 +190,61 @@ fn escapeAttr(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![
     return escapeImpl(arena, s, true);
 }
 
+/// Written in place of anything an XML 1.0 document cannot hold.
+const replacement_char = "\u{FFFD}";
+
+/// Every value in the document -- attribute or text, report data or captured
+/// output -- goes through here, so the output is always well-formed XML 1.0
+/// (docs/REPORT_FORMAT.md, Text Encoding): the five markup characters are
+/// escaped, and each byte that is not part of a valid UTF-8 sequence and each
+/// character XML 1.0 forbids becomes U+FFFD.
 fn escapeImpl(arena: std.mem.Allocator, s: []const u8, attr: bool) std.mem.Allocator.Error![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    for (s) |c| switch (c) {
-        '&' => try buf.appendSlice(arena, "&amp;"),
-        '<' => try buf.appendSlice(arena, "&lt;"),
-        '>' => try buf.appendSlice(arena, "&gt;"),
-        '"' => try buf.appendSlice(arena, "&quot;"),
-        '\'' => try buf.appendSlice(arena, "&apos;"),
-        // Tab, LF, and CR are the only control characters XML 1.0 permits. In TEXT
-        // content they are preserved verbatim; in ATTRIBUTE values they must be
-        // numeric character references to survive attribute-value normalization.
-        '\t' => if (attr) try buf.appendSlice(arena, "&#9;") else try buf.append(arena, c),
-        '\n' => if (attr) try buf.appendSlice(arena, "&#10;") else try buf.append(arena, c),
-        '\r' => if (attr) try buf.appendSlice(arena, "&#13;") else try buf.append(arena, c),
-        // Every other C0 control byte (ANSI ESC \x1b, BEL \x07, ...) and DEL are
-        // illegal in XML 1.0; captured Zig output is routinely ANSI-colored, so
-        // emitting them verbatim would make a strict CI parser reject the whole
-        // testsuite. Replace each with `?` so the JUnit XML is always well-formed.
-        0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try buf.append(arena, '?'),
-        else => try buf.append(arena, c),
-    };
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            // A multi-byte sequence: kept when it is valid UTF-8 and encodes a
+            // character XML allows. U+FFFE and U+FFFF are the only valid UTF-8
+            // characters >= 0x80 that XML 1.0 forbids (surrogates are not valid
+            // UTF-8). An invalid byte is replaced on its own, so the next byte
+            // starts a fresh attempt.
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            const seq = if (len != 0 and i + len <= s.len) s[i .. i + len] else s[i .. i + 1];
+            const cp = if (len != 0 and seq.len == len) std.unicode.utf8Decode(seq) catch null else null;
+            if (cp) |code_point| {
+                if (code_point == 0xFFFE or code_point == 0xFFFF) {
+                    try buf.appendSlice(arena, replacement_char);
+                } else {
+                    try buf.appendSlice(arena, seq);
+                }
+                i += len;
+            } else {
+                try buf.appendSlice(arena, replacement_char);
+                i += 1;
+            }
+            continue;
+        }
+        switch (c) {
+            '&' => try buf.appendSlice(arena, "&amp;"),
+            '<' => try buf.appendSlice(arena, "&lt;"),
+            '>' => try buf.appendSlice(arena, "&gt;"),
+            '"' => try buf.appendSlice(arena, "&quot;"),
+            '\'' => try buf.appendSlice(arena, "&apos;"),
+            // Tab, LF, and CR are the only control characters XML 1.0 permits. In TEXT
+            // content they are preserved verbatim; in ATTRIBUTE values they must be
+            // numeric character references to survive attribute-value normalization.
+            '\t' => if (attr) try buf.appendSlice(arena, "&#9;") else try buf.append(arena, c),
+            '\n' => if (attr) try buf.appendSlice(arena, "&#10;") else try buf.append(arena, c),
+            '\r' => if (attr) try buf.appendSlice(arena, "&#13;") else try buf.append(arena, c),
+            // Every other C0 control byte (ANSI ESC \x1b, BEL \x07, ...) is illegal
+            // in XML 1.0; captured Zig output is routinely ANSI-colored, so emitting
+            // them verbatim would make a strict CI parser reject the whole
+            // testsuite. DEL is legal but invisible; it is replaced too.
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try buf.appendSlice(arena, replacement_char),
+            else => try buf.append(arena, c),
+        }
+        i += 1;
+    }
     return buf.toOwnedSlice(arena);
 }

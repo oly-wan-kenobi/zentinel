@@ -129,6 +129,12 @@ change between minor versions; breaking changes are called out here.
   of numbers, so the report failed its schema and `explain` rejected it. Every
   string is now written with each invalid byte replaced by U+FFFD
   (`docs/REPORT_FORMAT.md`, Text Encoding).
+- **The JUnit report is always well-formed XML.** Bytes from `0x80` up were
+  copied unchecked, so a test that printed U+FFFE or U+FFFF, or a source file
+  whose name is not UTF-8, made a strict CI parser reject the whole
+  `report.junit.xml` (and `--report junit`). Invalid UTF-8 and every
+  character XML 1.0 forbids now become U+FFFD, in attributes and in text.
+  Control characters that used to become `?` become U+FFFD as well.
 - **Parse errors say where they are.** `ZNTL_BACKEND_PARSE_ERROR` now reads
   `could not parse source file <path>:<line>:<column>: <label>`. The backend's
   parse diagnostics also carried line 1, column 1 for every error; they now
