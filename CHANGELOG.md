@@ -361,6 +361,11 @@ change between minor versions; breaking changes are called out here.
   runs in a fresh unmutated workspace copied from the run's snapshot; a
   preflight whose workspace cannot be created is recorded skipped and the
   selection falls back to the configured commands.
+- **`diagnostics.cache` counts every mutant run fresh as a miss.** `misses`
+  counted only the stored-verdict keys that were not served, so a timeout or
+  a crash, which is run but never stored, was counted nowhere. A report whose
+  baseline failed also gave the cache mode as `metadata_only` when the store
+  was in use; it now says `read_write`.
 - **A project with more than 4096 mutants is no longer partly cold forever.**
   The result store deleted its oldest entries by modification time beyond
   4096, but serving an entry did not update it, so every run evicted entries

@@ -582,8 +582,14 @@ pub fn run(
         error.InvalidCommand => return error.InvalidCommand,
     };
 
+    // Whether results are served from and stored to the injected store: only
+    // with an enabled cache and a single-mode run (see the reuse phase below).
+    // Known before the baseline, so a failed baseline reports the store's
+    // real mode too.
+    const reuse_enabled = options.result_cache != null and !no_cache and !multi_mode;
+
     if (baseline.status != .passed) {
-        const meta = buildCacheMetadata(&.{}, no_cache, obs.zig_cache_namespace, false, 0);
+        const meta = buildCacheMetadata(&.{}, no_cache, obs.zig_cache_namespace, reuse_enabled, 0, 0);
         return .{
             .exit_code = 3,
             .report = .{
@@ -675,7 +681,6 @@ pub fn run(
     const hits = try arena.alloc(bool, jobs.len);
     @memset(hits, false);
     var hit_count: u64 = 0;
-    const reuse_enabled = options.result_cache != null and !no_cache and !multi_mode;
     if (reuse_enabled) {
         const store = options.result_cache.?;
         for (job_keys, 0..) |maybe_key, ji| {
@@ -831,7 +836,7 @@ pub fn run(
 
     const exit_code = exitCodeFor(summary, options.fail_on_survivors);
 
-    const cache_meta = buildCacheMetadata(try result_keys.toOwnedSlice(arena), no_cache, obs.zig_cache_namespace, reuse_enabled, hit_count);
+    const cache_meta = buildCacheMetadata(try result_keys.toOwnedSlice(arena), no_cache, obs.zig_cache_namespace, reuse_enabled, hit_count, jobs.len - hit_count);
     return .{
         .exit_code = exit_code,
         .report = .{
@@ -1066,13 +1071,15 @@ pub fn firstBackendParseFailure(arena: std.mem.Allocator, files: []const FileSou
 /// and `hits` counts the served verdicts. With the cache enabled but no store
 /// wired, `reuse` is false, so the mode stays `metadata_only` and `hits` is 0 --
 /// byte-identical to the prior metadata-only behavior.
-fn buildCacheMetadata(result_keys: []const cache.ResultKey, no_cache: bool, namespace: []const u8, reuse: bool, hits: u64) cache.Metadata {
+/// `hits` mutants were served from the store and `misses` computed fresh.
+fn buildCacheMetadata(result_keys: []const cache.ResultKey, no_cache: bool, namespace: []const u8, reuse: bool, hits: u64, misses: u64) cache.Metadata {
     return .{
         .enabled = !no_cache,
         .mode = if (no_cache) .disabled else if (reuse) .read_write else .metadata_only,
         .result_keys = if (no_cache) &.{} else result_keys,
         .build_cache = .{ .namespace = namespace, .isolated = true },
         .hits = if (no_cache) 0 else hits,
+        .misses = if (no_cache) 0 else misses,
     };
 }
 

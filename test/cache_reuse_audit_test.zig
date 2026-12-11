@@ -496,3 +496,42 @@ test "a stored entry for another mutant is not served" {
     try expectEqual(@as(usize, 1), mem.removes);
     try expectEqual(@as(u64, stored - 1), cache.toReportDiagnostics(again.cache).hits);
 }
+
+// --- Cache counters -------------------------------------------------------------
+
+// `misses` was the number of stored-verdict keys not served, so a mutant run
+// fresh whose verdict is never stored (a timeout, a crash) was counted nowhere.
+test "regression: a mutant that runs fresh is a miss even when its verdict is never stored" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+
+    const timeout = runner.RawOutcome{ .exit_code = null, .timed_out = true, .crashed = false, .duration_ms = 0, .stdout = "", .stderr = "" };
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = timeout };
+    const out = try rc.run(a, loadCfg(a, cfg_toml), &fs, .{ .result_cache = mem.store() }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expect(out.report.summary.timeout > 0);
+    try expectEqual(@as(usize, 0), mem.puts);
+    const diag = cache.toReportDiagnostics(out.cache);
+    try expectEqual(@as(u64, 0), diag.hits);
+    try expectEqual(@as(u64, @intCast(out.report.mutants.len)), diag.misses);
+}
+
+// A failed baseline reported the cache as `metadata_only` although the store
+// was wired and would have been read and written.
+test "regression: a failed baseline reports the result store's real cache mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    const fs = files(calc_src);
+
+    var env = Env{ .arena = a, .baseline_outcome = failure(), .mutant_outcome = pass() };
+    const out = try rc.run(a, loadCfg(a, cfg_toml), &fs, .{ .result_cache = mem.store() }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expectEqual(report.RunStatus.baseline_failed, out.report.run.status);
+    const diag = cache.toReportDiagnostics(out.cache);
+    try expectEqual(report.CacheMode.read_write, diag.mode);
+    try expectEqual(@as(u64, 0), diag.hits);
+    try expectEqual(@as(u64, 0), diag.misses);
+}
