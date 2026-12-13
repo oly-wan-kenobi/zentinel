@@ -112,8 +112,18 @@ fn replaceLineCol(arena: std.mem.Allocator, s: []const u8) std.mem.Allocator.Err
 
 // ----- regex (pure backtracking subset) -----
 
-fn regexText(arena: std.mem.Allocator, pattern: []const u8, actual: []const u8) std.mem.Allocator.Error!bool {
-    const re = try compileRegex(arena, pattern);
+/// Match a `text output regex` expectation. The pattern is the fence content,
+/// so its line endings are the document's (CRLF is read as LF) and the newline
+/// that ends the fence is not part of it. The pattern is searched anywhere in
+/// the output unless anchored: `^` binds to the start of the output and a final
+/// `$` to its end, where trailing newlines of the output do not count.
+fn regexText(arena: std.mem.Allocator, expected: []const u8, actual: []const u8) std.mem.Allocator.Error!bool {
+    const unix = try std.mem.replaceOwned(u8, arena, expected, "\r\n", "\n");
+    const pattern = std.mem.trimEnd(u8, unix, "\r\n");
+    // An empty pattern asserts nothing; like an empty `contains` block it may
+    // only match empty output instead of silently passing against anything.
+    if (pattern.len == 0) return std.mem.trim(u8, actual, " \t\r\n").len == 0;
+    const re = (try compileRegex(arena, pattern)) orelse return false;
     return regexSearch(re, actual);
 }
 
@@ -143,8 +153,15 @@ const Regex = struct {
     tokens: []const Token,
 };
 
-fn compileRegex(arena: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error!Regex {
+/// Upper bound on quantified tokens (`*`, `+`, `?`) in one pattern. The search
+/// recurses once per quantified token, so this also bounds its stack depth; a
+/// pattern beyond it is rejected (no match) instead of overflowing the stack.
+const max_quantified_tokens: usize = 256;
+
+/// Compile `pattern`, or null when it exceeds `max_quantified_tokens`.
+fn compileRegex(arena: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error!?Regex {
     var tokens: std.ArrayList(Token) = .empty;
+    var quantified: usize = 0;
     var i: usize = 0;
     var anchored_start = false;
     var anchored_end = false;
@@ -211,6 +228,10 @@ fn compileRegex(arena: std.mem.Allocator, pattern: []const u8) std.mem.Allocator
                 else => {},
             }
         }
+        if (quant != .one) {
+            quantified += 1;
+            if (quantified > max_quantified_tokens) return null;
+        }
         try tokens.append(arena, .{ .atom = atom, .quant = quant });
     }
     return .{ .anchored_start = anchored_start, .anchored_end = anchored_end, .tokens = try tokens.toOwnedSlice(arena) };
@@ -239,7 +260,7 @@ fn atomMatches(atom: Atom, c: u8) bool {
 /// Bounded backtracking budget. This subset engine has no grouped quantifiers,
 /// but multiple adjacent `*`/`+`/`?` tokens against a long non-matching input
 /// (e.g. `a*a*a*a*a*x` over thousands of `a`s) still drive super-linear
-/// backtracking. `step` is charged once per `matchHere` entry; when it is
+/// backtracking. `step` is charged once per token attempt in `matchHere`; when it is
 /// exhausted the engine fails CLOSED -- it reports NO MATCH rather than spinning.
 /// A snapshot expectation is never an adversary, so a sane bound never trips on a
 /// real pattern; it only caps the cost of a pathological or malformed one.
@@ -256,40 +277,64 @@ const Budget = struct {
     }
 };
 
-/// Step ceiling for one `regexSearch`. Generous relative to any real snapshot
-/// pattern/output yet small enough that exponential backtracking on adversarial
-/// input terminates promptly instead of hanging the run.
+/// Base step ceiling for one `regexSearch`. Generous relative to any real
+/// snapshot pattern yet small enough that exponential backtracking on
+/// adversarial input terminates promptly instead of hanging the run.
 const regex_step_budget: usize = 1_000_000;
 
-fn matchHere(re: Regex, ti: usize, text: []const u8, si: usize, budget: *Budget) bool {
-    // Fail closed when the backtracking budget is exhausted: a pathological
-    // pattern/input pair reports no-match instead of running unbounded.
-    if (!budget.spend()) return false;
-    if (ti == re.tokens.len) return (!re.anchored_end) or si == text.len;
-    const t = re.tokens[ti];
-    switch (t.quant) {
-        .one => {
-            if (si < text.len and atomMatches(t.atom, text[si])) return matchHere(re, ti + 1, text, si + 1, budget);
-            return false;
-        },
-        .opt => {
-            if (matchHere(re, ti + 1, text, si, budget)) return true;
-            if (si < text.len and atomMatches(t.atom, text[si])) return matchHere(re, ti + 1, text, si + 1, budget);
-            return false;
-        },
-        .star, .plus => {
-            var count: usize = 0;
-            while (si + count < text.len and atomMatches(t.atom, text[si + count])) count += 1;
-            const min: usize = if (t.quant == .plus) 1 else 0;
-            if (count < min) return false;
-            var k: usize = count;
-            while (true) {
-                if (matchHere(re, ti + 1, text, si + k, budget)) return true;
-                if (k == min) break;
-                k -= 1;
-            }
-            return false;
-        },
+/// Extra steps granted per byte of text. An unanchored search tries every start
+/// position, which costs at least one step each, so a fixed ceiling alone would
+/// fail closed on long (megabyte) output before reaching a match near its end.
+const regex_steps_per_byte: usize = 64;
+
+/// True at the end of `text`, where a final run of newlines does not count:
+/// command output ends with a newline that a `$` anchor should not have to
+/// spell out.
+fn atEnd(text: []const u8, si: usize) bool {
+    for (text[si..]) |c| {
+        if (c != '\n') return false;
+    }
+    return true;
+}
+
+/// Match `re.tokens[ti_start..]` at `text[si_start..]`. Unquantified tokens are
+/// consumed in a loop; only a quantified token recurses, so the stack depth is
+/// bounded by `max_quantified_tokens` however long the pattern or the text is.
+fn matchHere(re: Regex, ti_start: usize, text: []const u8, si_start: usize, budget: *Budget) bool {
+    var ti = ti_start;
+    var si = si_start;
+    while (true) {
+        // Fail closed when the backtracking budget is exhausted: a pathological
+        // pattern/input pair reports no-match instead of running unbounded.
+        if (!budget.spend()) return false;
+        if (ti == re.tokens.len) return (!re.anchored_end) or atEnd(text, si);
+        const t = re.tokens[ti];
+        switch (t.quant) {
+            .one => {
+                if (si >= text.len or !atomMatches(t.atom, text[si])) return false;
+                ti += 1;
+                si += 1;
+            },
+            .opt => {
+                if (matchHere(re, ti + 1, text, si, budget)) return true;
+                if (si >= text.len or !atomMatches(t.atom, text[si])) return false;
+                ti += 1;
+                si += 1;
+            },
+            .star, .plus => {
+                var count: usize = 0;
+                while (si + count < text.len and atomMatches(t.atom, text[si + count])) count += 1;
+                const min: usize = if (t.quant == .plus) 1 else 0;
+                if (count < min) return false;
+                var k: usize = count;
+                while (true) {
+                    if (matchHere(re, ti + 1, text, si + k, budget)) return true;
+                    if (k == min) break;
+                    k -= 1;
+                }
+                return false;
+            },
+        }
     }
 }
 
@@ -297,7 +342,7 @@ fn regexSearch(re: Regex, text: []const u8) bool {
     // One shared budget across the whole search: the outer start-position loop
     // below multiplies `matchHere` work, so charging per call against a single
     // counter bounds the total, not just any one anchored attempt.
-    var budget: Budget = .{ .step = regex_step_budget };
+    var budget: Budget = .{ .step = regex_step_budget +| (text.len *| regex_steps_per_byte) };
     if (re.anchored_start) return matchHere(re, 0, text, 0, &budget);
     var start: usize = 0;
     while (start <= text.len) : (start += 1) {
@@ -312,6 +357,14 @@ fn regexSearch(re: Regex, text: []const u8) bool {
 // ----- JSON semantic modes -----
 
 const JMode = enum { exact, subset, unordered };
+
+/// Whether `text` parses as the JSON a `json expected` block is matched as.
+/// The planner rejects a block that does not, so a malformed expectation is
+/// reported `invalid` instead of failing every match.
+pub fn isJson(arena: std.mem.Allocator, text: []const u8) bool {
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return false;
+    return true;
+}
 
 fn jsonText(arena: std.mem.Allocator, expected: []const u8, actual: []const u8, jmode: JMode) std.mem.Allocator.Error!bool {
     const e = std.json.parseFromSliceLeaky(std.json.Value, arena, expected, .{}) catch return false;

@@ -27,18 +27,19 @@ fn mkCase(kind: case.CaseKind, id: []const u8) case.Case {
 
 const MockExec = struct {
     out: proc.RawOutcome,
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
-        _ = argv;
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        _ = inv;
         const self: *MockExec = @ptrCast(@alignCast(ctx));
         return self.out;
     }
-    fn executor(self: *MockExec) proc.Executor {
+    fn executor(self: *MockExec) runner.Executor {
         return .{ .ctx = self, .runFn = run };
     }
 };
 
 const MockProvider = struct {
     last_dir: []const u8 = "",
+    copy_project: bool = false,
     confined: bool = true,
     calls: usize = 0,
     /// When true, materialize reports a workspace-creation failure (models a
@@ -49,6 +50,7 @@ const MockProvider = struct {
         self.calls += 1;
         if (self.fail) return error.WorkspaceCreateFailed;
         self.last_dir = plan.dir;
+        self.copy_project = plan.copy_project;
         self.confined = workspace.isConfined(plan);
     }
     fn provider(self: *MockProvider) workspace.Provider {
@@ -106,10 +108,11 @@ test "zig test case passes on exit 0" {
     try expectEqual(runner.Status.passed, r.status);
 }
 
-test "zig compile-fail case passes (expected_compile_error) on non-zero compiler exit" {
+test "zig compile-fail case passes (expected_compile_error) only on a real compiler error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var exec = MockExec{ .out = outcome(1, false, false) };
+    const compiler_stderr = "src/doctest.zig:1:26: error: expected type 'void', found 'comptime_int'\n";
+    var exec = MockExec{ .out = outcomeWith(1, false, false, "", compiler_stderr) };
     var prov = MockProvider{};
     const r = try runner.runCase(ctxWith(arena.allocator(), &exec, &prov), mkCase(.zig_compile_fail, "dt_c"), "pub fn f() void { return 1; }\n");
     try expectEqual(runner.Status.expected_compile_error, r.status);
@@ -118,6 +121,20 @@ test "zig compile-fail case passes (expected_compile_error) on non-zero compiler
     var prov2 = MockProvider{};
     const r2 = try runner.runCase(ctxWith(arena.allocator(), &exec_ok, &prov2), mkCase(.zig_compile_fail, "dt_c"), "pub fn f() void {}\n");
     try expectEqual(runner.Status.failed, r2.status);
+    // A non-zero exit that carries no compiler diagnostic (a failing test, a
+    // missing source file) is not the documented compile error. This test used
+    // to assert that ANY non-zero exit passed.
+    const not_compiler = [_][]const u8{
+        "",
+        "0 passed; 0 skipped; 1 failed.\nerror: the following test command failed with exit code 1:\n",
+        "src/doctest.zig:1:1: error: unable to load \"doctest.zig\": FileNotFound\n",
+    };
+    for (not_compiler) |stderr| {
+        var exec_other = MockExec{ .out = outcomeWith(1, false, false, "", stderr) };
+        var prov3 = MockProvider{};
+        const r3 = try runner.runCase(ctxWith(arena.allocator(), &exec_other, &prov3), mkCase(.zig_compile_fail, "dt_c"), "pub fn f() void {}\n");
+        try expectEqual(runner.Status.failed, r3.status);
+    }
 }
 
 test "cli case passes on exit 0 and captures argv" {
@@ -131,7 +148,11 @@ test "cli case passes on exit 0 and captures argv" {
     try expectEqual(@as(usize, 2), r.argv.?.len);
     try expectEqualStrings("zentinel", r.argv.?[0]);
     try expectEqual(@as(?i64, 0), r.exit_code);
-    try expect(prov.calls == 0); // cli cases do not generate a Zig workspace
+    // A CLI case runs in a generated copy of the project, never in the
+    // repository itself (this used to assert that no workspace was created).
+    try expectEqual(@as(usize, 1), prov.calls);
+    try expect(prov.copy_project);
+    try expect(std.mem.startsWith(u8, prov.last_dir, ws_root));
 }
 
 test "config case passes on a valid config; config-fail case passes on an invalid config" {
@@ -256,14 +277,14 @@ test "property: workspace path is stable for the same case hash and varies with 
     defer arena.deinit();
     const a = arena.allocator();
 
-    const d1 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.1");
-    const d2 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.1");
+    const d1 = try workspace.workspaceDir(a, "doctest_run_1", "dt_x", "const x = 1;\n", "0.17.1");
+    const d2 = try workspace.workspaceDir(a, "doctest_run_1", "dt_x", "const x = 1;\n", "0.17.1");
     try expectEqualStrings(d1, d2);
 
-    const d3 = try workspace.workspaceDir(a, "dt_x", "const x = 2;\n", "0.17.1");
+    const d3 = try workspace.workspaceDir(a, "doctest_run_1", "dt_x", "const x = 2;\n", "0.17.1");
     try expect(!std.mem.eql(u8, d1, d3));
 
-    const d4 = try workspace.workspaceDir(a, "dt_x", "const x = 1;\n", "0.17.0");
+    const d4 = try workspace.workspaceDir(a, "doctest_run_1", "dt_x", "const x = 1;\n", "0.17.0");
     try expect(!std.mem.eql(u8, d1, d4));
 }
 
@@ -272,7 +293,7 @@ test "property: a Zig case only ever materializes a confined workspace (repo fil
     defer arena.deinit();
     const a = arena.allocator();
 
-    const plan = try workspace.zigPlan(a, "dt_x", "const x = 1;\n", "0.17.1");
+    const plan = try workspace.zigPlan(a, "doctest_run_1", "dt_x", "const x = 1;\n", "0.17.1");
     try expect(workspace.isConfined(plan));
     try expect(std.mem.startsWith(u8, plan.dir, ws_root));
     try expect(std.mem.startsWith(u8, plan.files[0].rel_path, ws_root));

@@ -43,12 +43,12 @@ survived 2 comparison_boundary src/main.zig:8
   -     if (x < lo) return lo;
   +     if (x <= lo) return lo;
   selected tests: zig test src/main.zig
-  likely focus: missing exact-boundary inputs
+  equivalent risk: missing exact-boundary inputs
 survived 3 comparison_boundary src/main.zig:9
   -     if (x > hi) return hi;
   +     if (x >= hi) return hi;
   selected tests: zig test src/main.zig
-  likely focus: missing exact-boundary inputs
+  equivalent risk: missing exact-boundary inputs
 3 mutants: 1 killed, 2 survived
 ```
 
@@ -65,7 +65,7 @@ kind of input is missing.
 | `zentinel list-mutants` | list generated mutants without running tests |
 | `zentinel run` | run mutation testing |
 | `zentinel doctest` | verify the code examples in your docs actually compile and pass |
-| `zentinel version` | print zentinel and Zig versions |
+| `zentinel version` | print the zentinel version and the version of the `zig` on `PATH` (with the required one when they differ) |
 | `zentinel explain` / `suggest` / `review-tests` | advisory AI review of mutants/survivors (opt-in) |
 
 Run `zentinel <command> --help` for per-command flags.
@@ -85,9 +85,9 @@ trivially-equivalent mutants.
 zentinel run --fail-on-survivors --report junit
 ```
 
-- Exit code `0` when all mutants are killed, `1` with `--fail-on-survivors` when any survive.
-- `--report <text|json|jsonl|junit>` writes machine-readable reports (default output dir: `zig-out/zentinel`). Schemas are documented in [docs/REPORT_FORMAT.md](docs/REPORT_FORMAT.md).
-- A baseline (unmutated) test run is required before mutants execute, so a broken suite fails fast instead of producing nonsense scores.
+- Exit code `0` when the run completes, `1` with `--fail-on-survivors` when any mutant survives, `3` when the baseline fails, and `4` when zentinel itself could not generate or apply a mutant (see [docs/CLI_SPEC.md](docs/CLI_SPEC.md) "Exit Codes").
+- `--report <text|json|jsonl|junit>` selects what `run` prints to stdout. The canonical `report.json` is always written to `report.output_dir` (default `zig-out/zentinel`), plus one file per format listed in `report.formats` (`report.txt`, `report.jsonl`, `report.junit.xml`). Schemas are documented in [docs/REPORT_FORMAT.md](docs/REPORT_FORMAT.md).
+- A baseline (unmutated) test run is required before mutants execute, so a broken suite fails fast instead of producing nonsense scores. It runs in a copy of the project, like every mutant, so your working tree is not touched and a suite that only passes outside a copy is reported instead of "killing" every mutant.
 
 ## Configuration
 
@@ -118,11 +118,14 @@ Full reference: [docs/CONFIG_SPEC.md](docs/CONFIG_SPEC.md).
 
 ## Doctest verification
 
-`zentinel doctest` extracts the code examples from your documentation, compiles
-and runs them, and reports drift — so your README examples can't silently rot.
-It can also run the mutation pipeline against doc examples
-(`zentinel doctest --mutate`) to check that your examples actually assert
-behavior rather than just executing. See [docs/DOCTEST_SPEC.md](docs/DOCTEST_SPEC.md).
+`zentinel doctest --file README.md` extracts the tagged code examples from a
+document, compiles and runs them, and reports drift — so your README examples
+can't silently rot. Without `--file` it checks the default documentation set
+listed in [docs/DOCTEST_POLICY.md](docs/DOCTEST_POLICY.md). It can also run the
+mutation pipeline against one document's examples
+(`zentinel doctest --mutate --file <doc>`) to check that your examples actually
+assert behavior rather than just executing. See
+[docs/DOCTEST_SPEC.md](docs/DOCTEST_SPEC.md).
 
 ## Performance: what to expect
 
@@ -156,7 +159,14 @@ Mitigations that exist now:
 - Scoped `include` globs and operator selection keep the mutant count down.
 - The result cache skips unchanged mutants on re-runs (single-mode runs). A
   mutant is re-run whenever anything its workspace can see changes, including
-  tests and build files. `--no-cache` or `cache.enabled = false` turns it off.
+  tests and build files: the key is the digest of the snapshot of the project
+  that every workspace of a run is copied from, plus everything readable
+  through a `project.workspace_siblings` link. zentinel's own outputs
+  (`cache.directory`, `report.output_dir`, `--output`) are neither copied nor
+  hashed, and edits made while a run is going reach neither its workspaces nor
+  its key. Details in
+  [docs/PERFORMANCE_STRATEGY.md](docs/PERFORMANCE_STRATEGY.md#what-the-project-hash-covers).
+  `--no-cache` or `cache.enabled = false` turns it off.
 
 Next on the roadmap is coverage-guided test selection (run only the tests that
 exercise a mutant).
@@ -172,12 +182,15 @@ project root (symlink escapes are rejected). Details in
 
 ## AI features (opt-in)
 
-`explain`, `suggest`, and `review-tests` can ask an LLM to explain a surviving
-mutant or draft the missing test. These are advisory only — they never gate a
-run, are disabled by default (`ai.enabled = false`, `remote_allowed = false`),
-and the context sent to a provider passes through a redaction layer
-(secret-pattern and path redaction with an audit trail). The deterministic
-pipeline never requires a network.
+`explain`, `suggest`, and `review-tests` are the advisory interface for
+explaining a surviving mutant or drafting the missing test. These are advisory
+only — they never gate a run, are disabled by default (`ai.enabled = false`,
+`remote_allowed = false`), and the context built for a provider passes through
+a redaction layer (secret-pattern and path redaction with an audit trail). This
+release ships only the deterministic built-in `stub` provider; the `local` and
+`remote` provider modes are reserved and fail with
+`ZNTL_AI_PROVIDER_UNAVAILABLE` rather than answer with stub output. The
+deterministic pipeline never requires a network.
 
 ## Documentation
 

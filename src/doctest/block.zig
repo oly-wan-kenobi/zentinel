@@ -24,7 +24,8 @@ pub const Block = struct {
     fence_len: u8,
     /// Raw info string (trimmed) after the opening backticks.
     info: []const u8,
-    /// Raw content bytes between the fences, preserved exactly.
+    /// Content bytes between the fences, preserved exactly except that the
+    /// opening fence's own indentation is removed from each line.
     content: []const u8,
     language: Language,
     kind: Kind,
@@ -32,6 +33,25 @@ pub const Block = struct {
     case_label: ?[]const u8,
     /// True only for a recognized, supported executable doctest block.
     is_doctest: bool,
+    /// Platform this block's case is not run on (`skip:<os>`); null when the
+    /// block runs everywhere. On that platform the case is reported `skipped`
+    /// (docs/DOCTEST_BLOCK_FORMATS.md "Skipping on one platform").
+    skip_on: ?std.Target.Os.Tag = null,
+    /// True when a section heading separates this block from the previous
+    /// fenced block; a heading ends implicit expectation grouping
+    /// (docs/DOCTEST_ARCHITECTURE.md "Grouping rules").
+    heading_before: bool = false,
+    /// Set when the fence looks like a doctest but is malformed (unsupported
+    /// tag, bad label, unterminated, ...). Such a block is never executed; the
+    /// extractor reports it as an `invalid` case.
+    invalid: ?Invalid = null,
+};
+
+/// Why a doctest-looking block is invalid: a stable ZNTL_DOCTEST_* code plus a
+/// deterministic message.
+pub const Invalid = struct {
+    code: []const u8,
+    message: []const u8,
 };
 
 /// First block whose `line_start` equals `line`, or null. Shared by the doctest,
@@ -69,6 +89,29 @@ pub fn kindFromToken(tok: []const u8) ?Kind {
     if (std.mem.eql(u8, tok, "after")) return .after;
     if (std.mem.eql(u8, tok, "cli")) return .cli;
     return null;
+}
+
+/// The platform a `skip:<os>` value names: `windows`, `macos` or `linux`
+/// (`std.Target.Os.Tag` names). Any other value is not a platform zentinel
+/// runs on, so the fence is invalid rather than silently run everywhere.
+pub fn skipOsFromValue(value: []const u8) ?std.Target.Os.Tag {
+    if (std.mem.eql(u8, value, "windows")) return .windows;
+    if (std.mem.eql(u8, value, "macos")) return .macos;
+    if (std.mem.eql(u8, value, "linux")) return .linux;
+    return null;
+}
+
+/// Whether a block of this language and kind runs something in a normal
+/// doctest run, and so may carry `skip:<os>`: a Zig snippet (compile-pass,
+/// `test`, `compile_fail`), a `bash cli` command or a `toml config`/`config_fail`
+/// validation. Expectation blocks and `zig before`/`after` pairs never run.
+pub fn kindRuns(language: Language, kind: Kind) bool {
+    return switch (language) {
+        .zig => kind == .none or kind == .unit_test or kind == .compile_fail,
+        .bash => kind == .cli,
+        .toml => kind == .config or kind == .config_fail,
+        else => false,
+    };
 }
 
 pub fn matchModeFromToken(tok: []const u8) ?MatchMode {

@@ -3,8 +3,8 @@
   "suggestions": [
     {
       "target_file": "docs/CONFIG_SPEC.md",
-      "line_hint": null,
-      "reason": "This public documentation path should carry an executable doctest block.",
+      "line_hint": 5,
+      "reason": "The toml example at docs/CONFIG_SPEC.md:5 is not an executable doctest.",
       "block": "```toml config\n[project]\nname = \"example\"\n\n[test]\ncommands = [\"zig build test\"]\n```"
     }
   ]

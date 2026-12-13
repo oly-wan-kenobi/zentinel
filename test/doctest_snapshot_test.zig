@@ -38,7 +38,7 @@ test "normalizer rewrites run ids to a stable placeholder" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try expectEqualStrings("doctest_run_<id> done", try norm(a, "doctest_run_01hr7pc9qdyj2f3d7z7me3x1rk done", .{}));
+    try expectEqualStrings("<run-id> done", try norm(a, "doctest_run_01hr7pc9qdyj2f3d7z7me3x1rk done", .{}));
 }
 
 test "normalizer rewrites temp directories to <tmp>" {

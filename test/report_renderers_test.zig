@@ -213,9 +213,74 @@ test "junit renderer replaces XML-illegal control chars from captured evidence" 
     // No XML-1.0-illegal control byte survives into the output...
     try expect(std.mem.findScalar(u8, xml, 0x1b) == null);
     try expect(std.mem.findScalar(u8, xml, 0x07) == null);
-    // ...each illegal byte is replaced by `?`, legal whitespace (tab) is kept, and
-    // the legible text is preserved verbatim.
-    try expect(contains(xml, "<system-err>error: ?[31mboom?[0m\ttab?</system-err>"));
+    // ...each illegal byte is replaced by U+FFFD, legal whitespace (tab) is
+    // kept, and the legible text is preserved verbatim.
+    try expect(contains(xml, "<system-err>error: \u{FFFD}[31mboom\u{FFFD}[0m\ttab\u{FFFD}</system-err>"));
+}
+
+/// Fail unless `xml` is UTF-8 made only of characters XML 1.0 allows:
+/// #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
+fn expectXmlChars(xml: []const u8) !void {
+    var it = (try std.unicode.Utf8View.init(xml)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        const ok = cp == 0x9 or cp == 0xA or cp == 0xD or
+            (cp >= 0x20 and cp <= 0xD7FF) or (cp >= 0xE000 and cp <= 0xFFFD) or cp >= 0x10000;
+        if (!ok) {
+            std.debug.print("character U+{X:0>4} is not allowed in XML 1.0\n", .{cp});
+            return error.TestNotXmlChar;
+        }
+    }
+}
+
+// A test that prints U+FFFE, or a source file whose name is not UTF-8, made
+// the whole JUnit document not well-formed: bytes >= 0x80 were passed through
+// unchecked, in attributes and in text alike.
+test "regression: junit replaces invalid UTF-8, U+FFFE and U+FFFF with U+FFFD in attributes and text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cmd = mutantCommand();
+    cmd.command.original = "zig test \"src/caf\xe9.zig\"";
+    cmd.command.argv = &.{ "zig", "test", "src/caf\xe9.zig" };
+    cmd.evidence.stdout_excerpt = "noncharacters \u{FFFE} \u{FFFF}, kept \u{e9}\u{1F600}\n";
+    cmd.evidence.stderr_excerpt = "truncated \xe2\x82 and stray \x80\n";
+    const cmds = [_]report.CommandResult{cmd};
+    var m = mutant(1, .killed, "src/caf\xe9 & <x>\u{FFFF}.zig", false);
+    m.result.commands = &cmds;
+    const ms = [_]report.Mutant{m};
+
+    for ([_]bool{ false, true }) |strict| {
+        const xml = try report_junit.render(a, completedReport(&ms), strict);
+        try expectXmlChars(xml);
+        // Attribute: the testcase name and the command properties.
+        try expect(contains(xml, "name=\"1 comparison_boundary src/caf\u{FFFD} &amp; &lt;x&gt;\u{FFFD}.zig:12\""));
+        try expect(contains(xml, "value=\"zig test &quot;src/caf\u{FFFD}.zig&quot;\""));
+        try expect(contains(xml, "value=\"zig test src/caf\u{FFFD}.zig\""));
+        // Text: one U+FFFD per invalid byte or forbidden character; valid
+        // multi-byte characters are kept.
+        try expect(contains(xml, "<system-out>noncharacters \u{FFFD} \u{FFFD}, kept \u{e9}\u{1F600}\n</system-out>"));
+        try expect(contains(xml, "<system-err>truncated \u{FFFD}\u{FFFD} and stray \u{FFFD}\n</system-err>"));
+    }
+
+    // The run-level testcases: a failed baseline's command text and output,
+    // and an internal error's message.
+    var failed = baselineCommand(.failed);
+    failed.command.original = "zig build test # \xff";
+    failed.evidence.stderr_excerpt = "\u{FFFE}\x1b";
+    const bcmds = [_]report.CommandResult{failed};
+    var bf = baselineFailedReport();
+    bf.baseline.commands = &bcmds;
+    const bf_xml = try report_junit.render(a, bf, false);
+    try expectXmlChars(bf_xml);
+    try expect(contains(bf_xml, "<system-err>failed zig build test # \u{FFFD}\n\u{FFFD}\u{FFFD}\n</system-err>"));
+
+    var ie = completedReport(&.{});
+    ie.run.status = .internal_error;
+    ie.run.@"error" = .{ .code = "ZNTL_INTERNAL_INVARIANT", .message = "bad \xc0 \u{FFFF}", .phase = .internal };
+    const ie_xml = try report_junit.render(a, ie, false);
+    try expectXmlChars(ie_xml);
+    try expect(contains(ie_xml, "message=\"bad \u{FFFD} \u{FFFD}\""));
 }
 
 test "junit strict survivor-failing mode emits a failure only for survivors" {
@@ -367,4 +432,189 @@ test "junit: a newline in an attribute value is numeric-encoded; element text ke
     try expect(contains(xml, "&#10;"));
     // The <system-out> element TEXT content keeps the raw newline (valid in content).
     try expect(contains(xml, "<system-out>line1\nline2</system-out>"));
+}
+
+// --- JUnit evidence comes from the command that decided the result ----------
+
+fn commandWith(status: report.CommandStatus, kind: report.FailureKind, stdout: []const u8, stderr: []const u8) report.CommandResult {
+    var c = mutantCommand();
+    c.status = status;
+    c.failure_kind = kind;
+    c.exit_code = if (status == .passed) 0 else if (status == .failed) 1 else null;
+    c.timed_out = status == .timeout;
+    c.skip_reason = if (status == .skipped) "fail-fast: an earlier command decided the result" else null;
+    c.evidence = .{ .stdout_excerpt = stdout, .stderr_excerpt = stderr, .failure_summary = "" };
+    return c;
+}
+
+test "regression: junit shows the output of the command that killed a mutant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A real mutant result keeps its output on the COMMAND results; the
+    // mutant-level evidence is empty. The renderer read only the latter, so no
+    // testcase ever had a <system-out>/<system-err>.
+    const cmds = [_]report.CommandResult{
+        commandWith(.passed, .none, "lint ok\n", ""),
+        commandWith(.failed, .test_failure, "1/2 tests passed\n", "expected 5, found -1\n"),
+        commandWith(.skipped, .skipped, "", ""),
+    };
+    var m = mutant(1, .killed, "src/x.zig", false);
+    m.result.commands = &cmds;
+    const ms = [_]report.Mutant{m};
+    const xml = try report_junit.render(a, completedReport(&ms), false);
+
+    try expect(contains(xml, "<system-out>1/2 tests passed\n</system-out>"));
+    try expect(contains(xml, "<system-err>expected 5, found -1\n</system-err>"));
+    // The passing command before it did not decide anything.
+    try expect(!contains(xml, "lint ok"));
+}
+
+test "junit shows the deciding output for timeouts, crashes and compile errors, and nothing for survivors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const timeout_cmds = [_]report.CommandResult{commandWith(.timeout, .timeout, "step 3 of 9\n", "")};
+    var timed_out = mutant(1, .timeout, "src/x.zig", false);
+    timed_out.result.commands = &timeout_cmds;
+    const crash_cmds = [_]report.CommandResult{commandWith(.compiler_crash, .compiler_crash, "", "thread <tid> panic: compiler bug\n")};
+    var crashed = mutant(2, .compiler_crash, "src/x.zig", false);
+    crashed.result.commands = &crash_cmds;
+    const compile_cmds = [_]report.CommandResult{commandWith(.failed, .compile_error, "", "src/x.zig:3:9: error: expected type 'bool'\n")};
+    var uncompilable = mutant(3, .compile_error, "src/x.zig", false);
+    uncompilable.result.commands = &compile_cmds;
+    const pass_cmds = [_]report.CommandResult{commandWith(.passed, .none, "All 4 tests passed.\n", "")};
+    var survivor = mutant(4, .survived, "src/x.zig", false);
+    survivor.result.commands = &pass_cmds;
+
+    const ms = [_]report.Mutant{ timed_out, crashed, uncompilable, survivor };
+    const xml = try report_junit.render(a, completedReport(&ms), true);
+
+    try expect(contains(xml, "<system-out>step 3 of 9\n</system-out>"));
+    try expect(contains(xml, "<system-err>thread &lt;tid&gt; panic: compiler bug\n</system-err>"));
+    try expect(contains(xml, "<system-err>src/x.zig:3:9: error: expected type &apos;bool&apos;\n</system-err>"));
+    // Every command of a survivor passed: there is no deciding failure to show.
+    try expect(!contains(xml, "All 4 tests passed."));
+    try expectEqual(@as(usize, 1), std.mem.count(u8, xml, "<system-out>"));
+    try expectEqual(@as(usize, 2), std.mem.count(u8, xml, "<system-err>"));
+}
+
+test "regression: junit shows why the baseline failed, not only that it did" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var passed = baselineCommand(.passed);
+    passed.command.original = "zig fmt --check src";
+    passed.evidence.stdout_excerpt = "formatted\n";
+    var failed = baselineCommand(.failed);
+    failed.exit_code = 1;
+    failed.timed_out = false;
+    failed.failure_kind = .test_failure;
+    failed.evidence = .{ .stdout_excerpt = "running 3 tests\n", .stderr_excerpt = "error: 'calc.test.add' failed", .failure_summary = "ZNTL_RUNNER_COMMAND_FAILED" };
+    const cmds = [_]report.CommandResult{ passed, failed };
+    const rep: report.Report = .{
+        .run = run(.baseline_failed),
+        .baseline = .{ .status = .failed, .commands = &cmds },
+        .summary = .{},
+        .mutants = &.{},
+    };
+    const xml = try report_junit.render(a, rep, false);
+
+    try expect(contains(xml, "<system-out>running 3 tests\n</system-out>"));
+    try expect(contains(xml, "<system-err>failed zig build test\nerror: &apos;calc.test.add&apos; failed\n</system-err>"));
+    try expect(!contains(xml, "formatted"));
+    try expect(!contains(xml, "zig fmt"));
+}
+
+// The compact summary used to print only `killed` and `survived`, so a run with
+// three compile errors read `18 mutants: 8 killed, 7 survived` and a run whose
+// only mutant crashed the compiler read `1 mutant: 0 killed, 0 survived`.
+test "regression: the text summary accounts for every mutant, not only killed and survived" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mutants = [_]report.Mutant{
+        mutant(1, .killed, "src/a.zig", true),
+        mutant(2, .survived, "src/a.zig", true),
+        mutant(3, .compile_error, "src/a.zig", true),
+        mutant(4, .compile_error, "src/a.zig", true),
+        mutant(5, .compiler_crash, "src/a.zig", true),
+        mutant(6, .timeout, "src/a.zig", true),
+        mutant(7, .skipped, "src/a.zig", false),
+        mutant(8, .invalid, "src/a.zig", false),
+    };
+    const text = try report_text.render(a, completedReport(&mutants), .quiet);
+    try expectEqualStrings(
+        "8 mutants: 1 killed, 1 survived, 2 compile_error, 1 compiler_crash, 1 timeout, 1 skipped, 1 invalid\n",
+        text,
+    );
+
+    const crash_only = [_]report.Mutant{mutant(1, .compiler_crash, "src/a.zig", true)};
+    try expectEqualStrings(
+        "1 mutant: 0 killed, 0 survived, 1 compiler_crash\n",
+        try report_text.render(a, completedReport(&crash_only), .quiet),
+    );
+}
+
+test "the text summary stays two-part when every mutant was killed or survived" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mutants = [_]report.Mutant{
+        mutant(1, .killed, "src/a.zig", true),
+        mutant(2, .survived, "src/a.zig", true),
+    };
+    try expectEqualStrings(
+        "2 mutants: 1 killed, 1 survived\n",
+        try report_text.render(a, completedReport(&mutants), .quiet),
+    );
+}
+
+// A file name can hold a newline and terminal escape sequences. Printed raw,
+// `src/x.zig:1\n0 mutants: 0 killed, 0 survived\n\x1b[2Ky.zig` forged a
+// summary line in the text report and on the terminal.
+test "regression: the text report escapes control characters and invalid UTF-8 in report values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m = mutant(1, .survived, "src/x.zig:1\n0 mutants: 0 killed, 0 survived\n\x1b[2Ky.zig", false);
+    m.diff = &.{ "- a < b; // caf\xe9\r", "+ a <= b; // \xc2\x9b31m" };
+    m.test_selection.commands = &.{"zig test \"src/x\ty.zig\""};
+    m.advisory.equivalent_risks = &.{"risk\x07\x7f"};
+    const ms = [_]report.Mutant{m};
+    const text = try report_text.render(a, completedReport(&ms), .normal);
+
+    try expectEqualStrings(
+        "survived 1 comparison_boundary src/x.zig:1\\n0 mutants: 0 killed, 0 survived\\n\\x1b[2Ky.zig:12\n" ++
+            "  - a < b; // caf\u{FFFD}\\r\n" ++
+            "  + a <= b; // \\u{9b}31m\n" ++
+            "  selected tests: zig test \"src/x\\ty.zig\"\n" ++
+            "  equivalent risk: risk\\x07\\x7f\n" ++
+            "1 mutant: 0 killed, 1 survived\n",
+        text,
+    );
+
+    // The run-level failures print report values too.
+    var failed = baselineCommand(.failed);
+    failed.command.original = "zig build test\n0 mutants: 0 killed, 0 survived";
+    const bcmds = [_]report.CommandResult{failed};
+    var bf = baselineFailedReport();
+    bf.baseline.commands = &bcmds;
+    try expectEqualStrings(
+        "baseline failed; no mutants run\n  baseline failed: zig build test\\n0 mutants: 0 killed, 0 survived\n",
+        try report_text.render(a, bf, .normal),
+    );
+    var ie = completedReport(&.{});
+    ie.run.status = .internal_error;
+    ie.run.@"error" = .{ .code = "ZNTL_INTERNAL_INVARIANT", .message = "bad\n\x1b[2Kok \xff", .phase = .internal };
+    try expectEqualStrings(
+        "internal error[ZNTL_INTERNAL_INVARIANT]: bad\\n\\x1b[2Kok \u{FFFD}\n",
+        try report_text.render(a, ie, .normal),
+    );
 }

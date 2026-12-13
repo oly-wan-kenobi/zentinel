@@ -6,7 +6,10 @@
 //   1. every complete `ZNTL_<AREA>_<NAME>` literal emitted under `src/` has a row
 //      in docs/ERROR_CODES.md;
 //   2. every documented code that is not marked _(reserved …)_ is emitted by some
-//      `src/` file.
+//      `src/` file;
+//   3. no code marked reserved appears in `src/` at all, so "reserved" stays
+//      true: a literal kept in a token table counts as emitted for (2) even when
+//      no code path returns it.
 //
 // cwd is the project root during `zig build test` (as in zir_backend_test.zig's
 // src/ sweep), so the source tree and the doc are read with project-relative paths.
@@ -148,6 +151,46 @@ test "every non-reserved documented code is emitted somewhere in src/" {
         }
     }
     try expect(unemitted == 0);
+}
+
+test "no reserved code appears anywhere in src/" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var emitted = try emittedCodes(arena);
+    const docs = try documentedCodes(arena);
+
+    var reserved: usize = 0;
+    var leaked: usize = 0;
+    for (docs) |d| {
+        if (!d.reserved) continue;
+        reserved += 1;
+        if (emitted.contains(d.code)) {
+            std.debug.print("documented as reserved but present in src/: {s}\n", .{d.code});
+            leaked += 1;
+        }
+    }
+    try expect(reserved > 0);
+    try expect(leaked == 0);
+}
+
+test "regression: ZNTL_CLI_COMMAND_NOT_IMPLEMENTED is reserved, since no command returns it" {
+    // Every command zentinel recognizes is implemented, so nothing returns this
+    // code. Its row was not marked reserved and the parity check above passed
+    // only because an unused enum arm in src/root.zig still spelled it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var emitted = try emittedCodes(arena);
+    const docs = try documentedCodes(arena);
+    const code = "ZNTL_CLI_COMMAND_NOT_IMPLEMENTED";
+    for (docs) |d| {
+        if (std.mem.eql(u8, d.code, code)) try expect(d.reserved);
+    }
+    try expect(docContains(docs, code));
+    try expect(!emitted.contains(code));
 }
 
 test "the five diff/source/zir/doctest codes M5 added are documented" {

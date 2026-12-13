@@ -20,6 +20,7 @@
       <property name="command_0_phase" value="mutant"/>
       <property name="command_0_skip_reason" value=""/>
     </properties>
+    <system-err>boom</system-err>
   </testcase>
   <testcase classname="zentinel.mutant" name="2 comparison_boundary src/range.zig:12">
     <properties>

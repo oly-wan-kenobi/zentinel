@@ -15,20 +15,19 @@ This is a long-term feature. Normal doctest execution must be stable before muta
 ## Command
 
 ```bash
-zentinel doctest --mutate
+zentinel doctest --mutate --file docs/MUTATOR_SPEC.md
 ```
 
-Planned options:
+`--mutate` works on one document, so `--file <path>` is required. The command prints the JSON report (`zentinel.doctest.report.v1`) and also writes it to `zig-out/zentinel/doctest/report.json`. `--input-report <path>` is used by advisory commands that read an existing deterministic report.
+
+Planned options, not implemented yet (today each is rejected with `ZNTL_CLI_INVALID_OPTION`):
 
 ```text
 --operator <name>
 --case <case-ref>
---file <path>
 --format <text|json>
 --fail-on-survivors
 ```
-
-`--format` intentionally matches normal `zentinel doctest` output selection. `--input-report <path>` is used by advisory commands that read an existing deterministic report.
 
 ## Mutation-Aware Documentation
 
@@ -38,18 +37,27 @@ Mutation-aware docs use paired blocks:
 ### Boundary comparison mutation
 
 ```zig before
-if (idx >= len) return error.OutOfBounds;
+fn inBounds(idx: usize, len: usize) bool {
+    return idx < len;
+}
 ```
 
 ```zig after
-if (idx > len) return error.OutOfBounds;
+fn inBounds(idx: usize, len: usize) bool {
+    return idx <= len;
+}
 ```
 ````
 
-The pair documents a mutator transformation. Future doctest mutation mode validates:
+The pair documents a mutator transformation. Both blocks are complete top-level Zig, because the mutators work on a parsed file. `zentinel doctest --mutate` validates:
 
 - the `before` block is recognized by the mutator
 - the generated replacement matches the `after` block
+
+A pair no stable mutator produces is a `failed` ordinary case (`ZNTL_DOCTEST_SNAPSHOT_MISMATCH`) and fails the command. A normal `zentinel doctest` run reports pairs as `skipped`.
+
+Not validated yet:
+
 - the operator metadata matches the surrounding spec
 - fixture assertions kill or expose the mutant as expected
 
@@ -81,7 +89,9 @@ Mutation-aware doctests are only meaningful when examples contain assertions.
 
 Strong examples:
 
-- `zig test` with `std.testing.expect`
+- `zig test` with `std.testing.expect` (any `expect`-prefixed call) or a `try`
+- `zig test` that checks with `std.debug.assert` (any `assert` call), `return error.X`, `@panic` or `unreachable`
+- `zig test` followed by `text output`, `json expected` or `diagnostic expected`: a mutant whose test passes but whose output no longer matches the expectation is killed (`docs/DOCTEST_SPEC.md`, "How a mutant is judged")
 - CLI block with exact `text output`
 - CLI block with `json expected`
 - config failure block with expected diagnostic
@@ -92,7 +102,7 @@ Weak examples:
 - CLI command without expected output
 - JSON example not tied to a producer
 
-Mutation mode may skip weak examples with reason:
+A `zig test` case counts as a strong example when its snippet declares a `test` and uses one of these checks, or when it carries an expectation block. The checks are found by tokenizing the snippet, so the same words in a comment or a string do not count. Mutation mode may skip weak examples with reason:
 
 ```text
 no_behavioral_assertion
@@ -100,7 +110,7 @@ no_behavioral_assertion
 
 ## Survivor Reporting
 
-Doctest mutation survivor example:
+What a documentation survivor means, sketched in the style of a source survivor. This is an illustration, not command output: `doctest --mutate` prints the JSON report shown below it.
 
 ```text
 survived doctest docs/MUTATOR_SPEC.md:120 comparison_boundary
@@ -136,7 +146,7 @@ JSON report fields should reuse the shared mutant model and add doctest context:
       "command": {
         "original": "zig test src/doctest.zig",
         "argv": ["zig", "test", "src/doctest.zig"],
-        "cwd": "<project>",
+        "cwd": "<workspace>",
         "environment_policy": "minimal",
         "shell": false
       },

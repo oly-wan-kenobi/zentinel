@@ -365,15 +365,18 @@ test "mutator special values expand deterministically" {
     try expectEqual(@as(usize, 12), all.mutators_enabled.len);
 }
 
-test "path normalization converts backslashes to forward slashes" {
+test "path normalization converts backslashes to forward slashes where they separate paths" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: config.Diagnostic = .{};
     // A literal backslash in a TOML basic string is written `\\`; the parser
-    // decodes that to one backslash, which normalizePath then converts to `/`.
+    // decodes that to one backslash, which normalizePath converts to `/` where
+    // it is the platform's separator (Windows) and keeps as a file-name
+    // character elsewhere (docs/CONFIG_SPEC.md).
     // (The Zig `\\\\` literal below is two source backslashes = the TOML `\\` escape.)
     const cfg = try load(arena.allocator(), "[cache]\ndirectory = \"build\\\\cache\"\n", &diag);
-    try expectEqualStrings("build/cache", cfg.cache_directory);
+    const want = if (std.Io.Dir.path.sep == '\\') "build/cache" else "build\\cache";
+    try expectEqualStrings(want, cfg.cache_directory);
 }
 
 test "config-aware init output parses with the custom test command" {

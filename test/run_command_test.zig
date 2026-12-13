@@ -60,6 +60,26 @@ test "backend parse error helper identifies the offending project-relative file"
     try expectEqualStrings("src/broken.zig", failed);
 }
 
+test "regression: the backend parse failure carries the first diagnostic's line, column and label" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const files = [_]rc.FileSource{
+        .{ .path = "src/ok.zig", .source = "pub fn ok() bool { return true; }\n" },
+        .{ .path = "src/broken.zig", .source = "pub fn f() void {\n    const x = ;\n}\n" },
+        .{ .path = "src/later.zig", .source = "pub fn broken( {\n" },
+    };
+    const found = (try rc.firstBackendParseFailure(a, &files)) orelse return error.TestUnexpectedResult;
+    try expectEqualStrings("src/broken.zig", found.path);
+    try expectEqual(@as(u32, 2), found.line);
+    try expectEqual(@as(u32, 15), found.column);
+    try expectEqualStrings("expected_expr", found.message);
+
+    const fine = [_]rc.FileSource{files[0]};
+    try expect((try rc.firstBackendParseFailure(a, &fine)) == null);
+}
+
 fn pass() runner.RawOutcome {
     return .{ .exit_code = 0, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = "", .stderr = "" };
 }
@@ -444,6 +464,95 @@ test "a mode-matrix selection preflight green in every mode keeps the narrowed c
     try expectEqual(report.Violation.ok, report.validate(outcome.report));
 }
 
+// --- Selection preflight runs in a fresh workspace -------------------------
+
+/// The baseline workspace after the configured commands ran: the generated
+/// command passes there, because they left what it needs behind.
+fn generatedGreenOnlyAfterBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    const calls: *usize = @ptrCast(@alignCast(ctx));
+    if (isGeneratedZigTest(argv)) calls.* += 1;
+    return pass();
+}
+
+/// A fresh unmutated workspace: the generated command fails there, as it does
+/// in every fresh mutant workspace.
+fn generatedRedWhenFresh(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = ctx;
+    if (isGeneratedZigTest(argv)) return failure();
+    return pass();
+}
+
+const FreshWorkspaces = struct {
+    can_create: bool,
+    opened: usize = 0,
+    closed: usize = 0,
+
+    fn open(ctx: *anyopaque) ?runner.Executor {
+        const self: *FreshWorkspaces = @ptrCast(@alignCast(ctx));
+        if (!self.can_create) return null;
+        self.opened += 1;
+        return .{ .ctx = self, .runFn = generatedRedWhenFresh };
+    }
+    fn close(ctx: *anyopaque) void {
+        const self: *FreshWorkspaces = @ptrCast(@alignCast(ctx));
+        self.closed += 1;
+    }
+    fn workspaces(self: *FreshWorkspaces) rc.PreflightWorkspaces {
+        return .{ .ctx = self, .openFn = open, .closeFn = close };
+    }
+};
+
+test "regression: the selection preflight runs in a fresh workspace, never through the baseline executor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    var generated_in_baseline_dir: usize = 0;
+    var fresh = FreshWorkspaces{ .can_create = true };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const bx = runner.Executor{ .ctx = &generated_in_baseline_dir, .runFn = generatedGreenOnlyAfterBaseline };
+    const outcome = try rc.run(a, loadCfg(a, mode_matrix_cfg), &files, .{ .preflight_workspaces = fresh.workspaces() }, bx, mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 0), generated_in_baseline_dir);
+    // One workspace for the file, shared by its modes like a mutant's, and removed.
+    try expectEqual(@as(usize, 1), fresh.opened);
+    try expectEqual(@as(usize, 1), fresh.closed);
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(m.test_selection.fallback_used);
+        try expectEqualStrings("zig build test", m.test_selection.commands[0]);
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 1), pf.len);
+        try expectEqual(report.CommandStatus.failed, pf[0].status);
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
+test "a selection preflight whose workspace cannot be created is recorded skipped and falls back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    var fresh = FreshWorkspaces{ .can_create = false };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = reverify_src }};
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .preflight_workspaces = fresh.workspaces() }, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 0), fresh.closed);
+    try expect(outcome.report.mutants.len > 0);
+    for (outcome.report.mutants) |m| {
+        try expect(m.test_selection.fallback_used);
+        try expectEqualStrings("zig build test", m.test_selection.commands[0]);
+        const pf = m.test_selection.preflight_commands;
+        try expectEqual(@as(usize, 1), pf.len);
+        try expectEqual(report.CommandStatus.skipped, pf[0].status);
+        try expectEqualStrings(rc.preflight_workspace_skip_reason, pf[0].skip_reason.?);
+        try expectEqualStrings("zig test src/calc.zig", pf[0].command.original);
+    }
+    try expectEqual(report.Violation.ok, report.validate(outcome.report));
+}
+
 // --- Orchestration / classification ---------------------------------------
 
 test "baseline failure exits 3 with a baseline_failed report and no mutants" {
@@ -641,6 +750,147 @@ test "--fail-on-survivors exits 1 when a mutant survives" {
 
     try expectEqual(@as(u8, 1), outcome.exit_code);
     try expectEqual(report.RunStatus.completed, outcome.report.run.status);
+}
+
+/// A mutant runner whose workspace could never be created: the real
+/// `mutant_runner.run` classifies every mutant `invalid` (F-010).
+fn invalidRunFn(ctx: *anyopaque, m: mutant.Mutant, source: []const u8, commands: []const []const u8, mode: report.Mode) mutant_runner.MutationResult {
+    const env: *Env = @ptrCast(@alignCast(ctx));
+    spinLock(&env.lock);
+    defer spinUnlock(&env.lock);
+    const ex = runner.Executor{ .ctx = env, .runFn = mutantCmd };
+    return mutant_runner.run(env.arena, m, source, .create_failed, commands, env.cwd, ex, mode) catch @panic("mutant run failed");
+}
+
+// docs/CLI_SPEC.md "Exit Codes": `4` is "internal zentinel error or invalid
+// mutant generation". The run used to look only at `summary.survived`, so a run
+// in which zentinel could not judge a single mutant exited 0.
+test "regression: a run with invalid mutants exits 4, with or without --fail-on-survivors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const invalid_runner = rc.MutantRunner{ .ctx = &env, .runFn = invalidRunFn };
+
+    for ([_]bool{ false, true }) |strict| {
+        const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .fail_on_survivors = strict }, baselineExecutor(&env), invalid_runner, observation());
+        try expectEqual(@as(u64, 1), outcome.report.summary.invalid);
+        try expectEqual(@as(u8, 4), outcome.exit_code);
+        // The run still completed and still reports every mutant.
+        try expectEqual(report.RunStatus.completed, outcome.report.run.status);
+        try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    }
+}
+
+// The explicit decision for the other non-verdict statuses: only `survived`
+// fails a strict run. A timeout is a detected mutant, and a compile error or
+// compiler crash is not test evidence either way; they are named in the text
+// summary instead of changing the exit code.
+test "--fail-on-survivors is decided by survivors only: timeouts and kills exit 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    for ([_]runner.RawOutcome{ timedOut(), failure() }) |mutant_outcome| {
+        var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = mutant_outcome };
+        const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .fail_on_survivors = true }, baselineExecutor(&env), mutantRunner(&env), observation());
+        try expectEqual(@as(u64, 0), outcome.report.summary.survived);
+        try expectEqual(@as(u8, 0), outcome.exit_code);
+    }
+}
+
+const multiline_src =
+    \\const std = @import("std");
+    \\
+    \\pub fn make(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    \\    const buf = try gpa.alloc(u8, n);
+    \\    errdefer {
+    \\        gpa.free(buf);
+    \\    }
+    \\    if (n == 0) return error.Empty;
+    \\    return buf;
+    \\}
+    \\
+;
+
+const multiline_cfg =
+    \\[project]
+    \\name = "sample"
+    \\
+    \\[mutators]
+    \\enabled = ["errdefer_remove"]
+    \\
+    \\[test]
+    \\commands = ["zig build test"]
+    \\
+;
+
+// `diff` is documented as an array of lines. A span that crosses lines used to
+// put the whole original into ONE element with only its first line prefixed:
+// `"- errdefer {\n        gpa.free(buf);\n    }"`, which the text report then
+// printed as unprefixed, unindented source lines.
+test "regression: a multi-line mutation produces one prefixed diff element per line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/make.zig", .source = multiline_src }};
+    const outcome = try rc.run(a, loadCfg(a, multiline_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 4), diff.len);
+    try expectEqualStrings("-     errdefer {", diff[0]);
+    try expectEqualStrings("-         gpa.free(buf);", diff[1]);
+    try expectEqualStrings("-     }", diff[2]);
+    try expectEqualStrings("+     errdefer {}", diff[3]);
+    for (diff) |line| try expect(std.mem.findScalar(u8, line, '\n') == null);
+
+    // Rendered text: every diff line is indented and prefixed.
+    const text = try zentinel.report_text.render(a, outcome.report, .normal);
+    try expect(std.mem.find(u8, text, "  -     errdefer {\n  -         gpa.free(buf);\n  -     }\n  +     errdefer {}\n") != null);
+}
+
+// A CRLF source split on `\n` alone left the `\r` of every line ending in the
+// diff elements, which the text report then printed as a raw carriage return.
+test "regression: diff lines of a CRLF source carry no carriage return" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const crlf_src = try std.mem.replaceOwned(u8, a, multiline_src, "\n", "\r\n");
+    const files = [_]rc.FileSource{.{ .path = "src/make.zig", .source = crlf_src }};
+    const outcome = try rc.run(a, loadCfg(a, multiline_cfg), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    try expectEqual(@as(usize, 1), outcome.report.mutants.len);
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 4), diff.len);
+    try expectEqualStrings("-     errdefer {", diff[0]);
+    try expectEqualStrings("-         gpa.free(buf);", diff[1]);
+    try expectEqualStrings("-     }", diff[2]);
+    try expectEqualStrings("+     errdefer {}", diff[3]);
+    // `original` keeps the exact source bytes, line endings included.
+    try expect(std.mem.find(u8, outcome.report.mutants[0].original, "\r\n") != null);
+}
+
+test "a single-line mutation keeps the two-element diff" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = pass() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const outcome = try rc.run(a, loadCfg(a, cfg_toml), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+
+    const diff = outcome.report.mutants[0].diff;
+    try expectEqual(@as(usize, 2), diff.len);
+    try expectEqualStrings("-     return a + b;", diff[0]);
+    try expectEqualStrings("+     return a - b;", diff[1]);
 }
 
 test "--operator filter narrows candidates to one operator" {
@@ -1114,6 +1364,19 @@ test "run rejects --backend with a dedicated error and the backend docs state th
     }
 }
 
+test "regression: an unknown run option is handed back so the adapter can name it" {
+    var unknown: ?[]const u8 = null;
+    try expectError(error.UnknownOption, rc.parseArgsNoting(&.{ "--fail-on-survivors", "--frobnicate", "--quiet" }, &unknown));
+    try expectEqualStrings("--frobnicate", unknown.?);
+
+    // Any other failure, and success, leave it unset.
+    unknown = null;
+    try expectError(error.MissingValue, rc.parseArgsNoting(&.{"--jobs"}, &unknown));
+    try expect(unknown == null);
+    _ = try rc.parseArgsNoting(&.{"--quiet"}, &unknown);
+    try expect(unknown == null);
+}
+
 test "joinCommands is injective: distinct command vectors never collide into one key field" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1243,4 +1506,45 @@ test "a null progress sink (the --quiet wiring) is simply never called" {
     const out = try rc.run(a, cfg, &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
     try expectEqual(@as(u8, 0), out.exit_code);
     try expectEqual(@as(u64, 1), out.report.summary.total);
+}
+
+// --- An empty --mutant selection is a usage error ------------------------------
+
+fn countingBaseline(ctx: *anyopaque, argv: []const []const u8) runner.RawOutcome {
+    _ = argv;
+    const calls: *usize = @ptrCast(@alignCast(ctx));
+    calls.* += 1;
+    return pass();
+}
+
+// `run --mutant <unknown id>` ran the baseline and reported "0 mutants" with
+// exit code 0, even under --fail-on-survivors.
+test "regression: --mutant naming no mutant fails before the baseline runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    var baseline_calls: usize = 0;
+    const bx = runner.Executor{ .ctx = &baseline_calls, .runFn = countingBaseline };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    for ([_][]const u8{ "m_00000000000000000000000000", "1" }) |id| {
+        try expectError(error.UnknownMutant, rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mutant_filter = id, .fail_on_survivors = true }, bx, mutantRunner(&env), observation()));
+    }
+    try expectEqual(@as(usize, 0), baseline_calls);
+}
+
+test "--mutant naming a real mutant runs exactly that mutant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = Env{ .arena = a, .baseline_outcome = pass(), .mutant_outcome = failure() };
+    const files = [_]rc.FileSource{.{ .path = "src/calc.zig", .source = calc_src }};
+    const all = try rc.run(a, loadCfg(a, cfg_toml), &files, .{}, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expect(all.report.mutants.len > 0);
+    const id = all.report.mutants[0].id;
+    const one = try rc.run(a, loadCfg(a, cfg_toml), &files, .{ .mutant_filter = id }, baselineExecutor(&env), mutantRunner(&env), observation());
+    try expectEqual(@as(usize, 1), one.report.mutants.len);
+    try expectEqualStrings(id, one.report.mutants[0].id);
 }

@@ -95,3 +95,22 @@ test "arithmetic operators inside test bodies are excluded" {
     try expectEqual(@as(usize, 1), c.len);
     try expectEqualStrings("+", c[0].original);
 }
+
+test "regression: arithmetic mutants carry the equivalent risks MUTATOR_SPEC lists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ops_src = try readOps(a);
+    var parsed = try ast_backend.parse(std.testing.allocator, "ops.zig", ops_src);
+    defer parsed.deinit();
+    const c = try collectArithmetic(a, parsed);
+
+    // docs/MUTATOR_SPEC.md `arithmetic_add_sub` / `arithmetic_mul_div`
+    // "Equivalent risks": the list was always empty.
+    for (c) |m| try expect(m.equivalent_risks.len > 0);
+    try expectEqualStrings("a + 0", c[0].equivalent_risks[0]);
+    try expectEqualStrings("a * 1", c[2].equivalent_risks[0]);
+    try expectEqual(@as(usize, 4), c[0].equivalent_risks.len);
+    try expectEqual(@as(usize, 3), c[2].equivalent_risks.len);
+}

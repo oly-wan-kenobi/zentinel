@@ -162,3 +162,43 @@ test "a u128-max comparison literal skips the overflowing +1 boundary instead of
     try expectEqualStrings("340282366920938463463374607431768211454", c[0].replacement);
     try expectEqual(mutant.ExpectedCompile.may_fail, c[0].expected_compile);
 }
+
+test "regression: the literal mutant that repeats the comparison_boundary swap carries that equivalent risk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // For integer operands `j < 10 -> j < 11` is `j < 10 -> j <= 10`: the same
+    // mutant as comparison_boundary's. The AST backend cannot know the operand
+    // types, so both stay and the literal one says so (docs/MUTATOR_SPEC.md
+    // "Operator Overlap and Precedence").
+    var parsed = try ast_backend.parse(std.testing.allocator, "ops.zig",
+        \\pub fn f(j: u32) u32 {
+        \\    if (j < 10) return 0;
+        \\    if (j <= 20) return 1;
+        \\    if (j > 30) return 2;
+        \\    if (j >= 40) return 3;
+        \\    if (50 < j) return 4;
+        \\    if (60 <= j) return 5;
+        \\    if (70 > j) return 6;
+        \\    if (80 >= j) return 7;
+        \\    if (j == 90) return 8;
+        \\    return 9;
+        \\}
+        \\
+    );
+    defer parsed.deinit();
+    const c = try collect(a, parsed);
+    const same_as_swap = [_][]const u8{ "11", "19", "29", "41", "49", "61", "71", "79" };
+    var flagged: usize = 0;
+    for (c) |m| {
+        var dup = false;
+        for (same_as_swap) |r| dup = dup or std.mem.eql(u8, r, m.replacement);
+        var has_risk = false;
+        for (m.equivalent_risks) |risk| has_risk = has_risk or std.mem.eql(u8, risk, integer_boundary.same_as_comparison_swap);
+        try expectEqual(dup, has_risk);
+        if (has_risk) flagged += 1;
+    }
+    try expectEqual(@as(usize, 8), flagged);
+    try expectEqual(@as(usize, 18), c.len);
+}

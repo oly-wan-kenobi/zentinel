@@ -257,3 +257,59 @@ test "parsing is deterministic and prose-invariant" {
     const db = firstDoctest(rs).?;
     try expectEqualStrings("const x = 1;\n", db.content);
 }
+
+// `skip:<os>` is enforced (docs/DOCTEST_BLOCK_FORMATS.md "Skipping on one
+// platform"), unlike the reserved `exit:`/`cwd:` metadata: it is parsed into the
+// block, and anything that would make it silently ineffective is invalid.
+test "skip:<os> names the platform a runnable block is not run on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const runs = [_][]const u8{
+        "```bash cli skip:windows\nzentinel version\n```\n",
+        "```zig skip:macos\nconst x = 1;\n```\n",
+        "```zig test skip:linux\ntest \"t\" {}\n```\n",
+        "```zig compile_fail skip:windows\nconst x: u8 = -1;\n```\n",
+        "```toml config skip:windows\n[project]\nname = \"x\"\n```\n",
+        "```toml config_fail case:bad skip:linux\n[nope]\n```\n",
+    };
+    const want = [_]std.Target.Os.Tag{ .windows, .macos, .linux, .windows, .windows, .linux };
+    for (runs, want) |src, os| {
+        const p = try parse(a, src);
+        try expectEqual(@as(usize, 0), p.diagnostics.len);
+        const b = firstDoctest(p) orelse return error.NoDoctest;
+        try expectEqual(os, b.skip_on.?);
+    }
+
+    // Without the token a block runs everywhere.
+    const plain = try parse(a, "```bash cli\nzentinel version\n```\n");
+    try expect(firstDoctest(plain).?.skip_on == null);
+}
+
+test "a skip:<os> that could not take effect makes the fence invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rejected = [_][]const u8{
+        // Not a platform name (a typo must not quietly run the case).
+        "```bash cli skip:win\nzentinel version\n```\n",
+        "```bash cli skip:\nzentinel version\n```\n",
+        // Two platforms on one fence.
+        "```bash cli skip:windows skip:macos\nzentinel version\n```\n",
+        // Blocks that never run: an expectation, a mutation pair, a
+        // documentation-only fence.
+        "```text output skip:windows\nzentinel 0.1.0\n```\n",
+        "```json expected subset skip:windows\n{}\n```\n",
+        "```zig before skip:windows\nconst x = 1 + 2;\n```\n",
+        "```zig after skip:windows\nconst x = 1 - 2;\n```\n",
+        "```bash skip:windows\nls\n```\n",
+    };
+    for (rejected) |src| {
+        const p = try parse(a, src);
+        try expectEqual(@as(usize, 1), p.diagnostics.len);
+        try expectEqualStrings(error_codes.doctest_unsupported_tag, p.diagnostics[0].code);
+        try expectEqual(@as(usize, 0), doctestCount(p));
+    }
+}

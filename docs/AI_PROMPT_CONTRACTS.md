@@ -13,7 +13,9 @@ AiProvider
 └─ complete(request) -> response
 ```
 
-Provider adapters must not receive raw project data except through a registered AI context schema. Mutation AI flows use `docs/AI_CONTEXT_SCHEMA.md` and `schemas/ai.context.v1.schema.json`. Doctest AI flows use `docs/DOCTEST_AI_INTEGRATION.md` and the future `schemas/ai.doctest.context.v1.schema.json`.
+Provider adapters must not receive raw project data except through a registered AI context schema. Mutation AI flows use `docs/AI_CONTEXT_SCHEMA.md` and `schemas/ai.context.v1.schema.json`. Doctest AI flows use `docs/DOCTEST_AI_INTEGRATION.md` and `schemas/ai.doctest.context.v1.schema.json`.
+
+Only the `stub` mode has a provider adapter in this version. `local` and `remote` are valid mode names for config and `--ai-provider`, and `remote` is still gated by `ai.remote_allowed`, but selecting either fails with `ZNTL_AI_PROVIDER_UNAVAILABLE` before any report is read or prompt is built. A mode without an adapter must never be served by the stub.
 
 The `context` object in a prompt request is an embedded registered context payload, not an untyped object. `zentinel.ai.prompt.v1` must discriminate by `context.schema_version`:
 
@@ -265,14 +267,20 @@ The response validator must reject:
 
 - invalid JSON
 - unknown schema version
-- unknown classification
+- a field whose JSON type differs from the response schema (a number or object where a string is required, a non-string array element); a wrongly typed field is never coerced or treated as empty
+- unknown classification, including a doctest-only label on a mutation command: `zentinel explain` accepts only the mutation labels, while `zentinel doctest explain` and `doctest explain-survivor` reuse the generic explain schema and may also use the doctest labels (`docs/AI_ASSISTED_UX.md`, Advisory Labels)
 - unknown confidence
 - more than three suggestions for a single mutant
 - fields that attempt to set result status
 - text containing hidden tool instructions
+- text containing control characters (anything below `0x20` other than newline and tab, or `0x7f`), which includes ANSI escape sequences
 - target paths outside project-relative paths
 
-Rejected AI output is reported as advisory failure and does not fail the deterministic mutation run unless the user invoked an AI-only command.
+Hidden-instruction matching is done on normalized text so it cannot be sidestepped by formatting: ASCII case is ignored, any run of whitespace (including Unicode spaces) matches one marker space, and invisible characters (zero-width spaces and joiners, directional marks, the word joiner, the BOM, the soft hyphen) are skipped. The chat role labels `system:` and `assistant:` are rejected only where a role label can stand — at the start of the text or a line, after an opening quote, bracket, or markup marker, or after sentence punctuation followed by a space — so ordinary prose such as `the type system: ...` or `filesystem: ...` is accepted. Every free-text field is checked, including `evidence_refs[].kind` and `evidence_refs[].ref`. The check is linear in the length of the text, so a response (or a report value it echoes) built from long runs of invisible characters cannot stall it.
+
+An answer may quote the report identifiers and paths its context carries (the values of `id`, `display_id`, `file`, `operator`, `source_ref`, `block_refs`, `expected_block_ref`, `target_file`, `survivor_ref`, `doctest_case_id`, `case_id` and `mutant_id`, as redacted in the context). A marker that lies wholly inside an occurrence of such a value is the report's text, not the answer's, so a file named `src/jailbreak.zig` or a block ref `docs/jailbreak.md:9` does not make the answer invalid. A marker outside every quoted value, or one that only starts or ends inside one, is still rejected, and control characters are rejected wherever they are. Free text from the context (excerpts, diffs, summaries, headings) is never quotable.
+
+Rejected AI output is reported as advisory failure (`ZNTL_AI_RESPONSE_INVALID`) and does not fail the deterministic mutation run unless the user invoked an AI-only command. `ZNTL_AI_RESPONSE_INVALID` is used only for provider output: a malformed report is `ZNTL_AI_REPORT_INVALID`, and a context that fails its validation gate is `ZNTL_AI_CONTEXT_INVALID`.
 
 ## Prompt Safety
 
@@ -292,23 +300,37 @@ Prompts must not include:
 
 ## Stub Provider
 
-The stub provider is required for tests. It returns deterministic responses based on operator and result:
+The stub provider is required for tests. It returns deterministic responses based on operator and result. Only a survived mutant is classified; the operator name is matched by substring, first match wins, in this order:
 
 ```text
-comparison_boundary + survived -> boundary_missing
-optional_null_check + survived -> null_path_missing
-error_catch_unreachable + survived -> error_path_missing
-otherwise -> unclear
+survived + operator contains "comparison" or "boundary" -> boundary_missing
+survived + operator contains "optional" or "null"       -> null_path_missing
+survived + operator contains "errdefer" or "cleanup"    -> cleanup_path_missing
+survived + operator contains "error"                    -> error_path_missing
+survived + operator contains "logical" or "boolean"     -> logical_case_missing
+survived + operator contains "comptime"                 -> comptime_case_missing
+survived + operator contains "literal" or "constant"    -> constant_case_missing
+otherwise (any other operator, or any non-survived status) -> unclear
 ```
+
+So `comparison_boundary`, `optional_null_check`, and `error_catch_unreachable` survivors map to `boundary_missing`, `null_path_missing`, and `error_path_missing`.
+
+The stub's wording follows the deterministic status and never recommends a test the evidence does not call for. For a classified survivor it names the gap and suggests a test for that case. For an unclassified survivor it says it cannot name the missing case and suggests reviewing the mutant diff. For a `killed` mutant it says the existing tests already detect the change and that no new test is needed. For any other status (`compile_error`, `timeout`, `skipped`, `invalid`, ...) it says the run produced no test verdict and points at the command evidence. `review-tests` clusters only survivors; survivors the stub cannot classify are reported as one `unclear` cluster for review rather than as a named gap.
 
 The stub provider must be sufficient for snapshot tests of AI command output.
 
 Doctest stub provider mappings are also deterministic and flow-owned:
 
 ```text
-explain_doctest_failure + case_failure -> doctest_output_mismatch
-suggest_doctest + docs_target -> one bounded suggestion for an executable doctest
+explain_doctest_failure + failed case with a mismatched snapshot -> doctest_output_mismatch
+explain_doctest_failure + compile_error or invalid case -> doctest_invalid_example
+explain_doctest_failure + any other case -> unclear
+suggest_doctest + docs_target -> one suggestion at the target's first candidate
 review_snapshot + snapshot_diff -> snapshot-review response using zentinel.ai.doctest.snapshot_review.response.v1
-suggest_missing_doctests + missing_doctests -> one bounded suggestion for the target doc
+suggest_missing_doctests + missing_doctests -> one suggestion per candidate, at most three
 explain_doctest_survivor + doctest_survivor -> doctest_survivor_missing_assertion
 ```
+
+The doctest stub's wording follows the case's deterministic `status` and its snapshot's `matched` and `match_mode`, never a fixed sentence. `explain` describes a `passed` or `expected_compile_error` case as behaving as documented and says no update is needed. It points a `failed` case at comparing the expected and actual output only when the snapshot did not match; a failure without a snapshot, or with a matching one, is pointed at the command evidence and diagnostics. A `timeout`, `skipped`, or `compiler_crash` case is described as having produced no output to compare. `review-snapshot` on a matched snapshot says the output matches and no update is needed (`unclear`, risk `low`). A mismatch in `exact` or `contains` mode is classified from the normalized excerpts: output that appeared or vanished, or text neither excerpt contains, is `semantic_change` (risk `high`); a difference only in whitespace is `formatting_change` (risk `low`); text one excerpt contains, ignoring case, is `wording_change` (risk `medium`). A mismatch in any other mode (`regex`, `json`, `json_subset`, `json_unordered`, `diagnostic`) is `unclear` with risk `unclear`, because the stub does not compare those modes.
+
+The doctest suggestion stub answers from the scanned documentation (`docs/DOCTEST_AI_INTEGRATION.md`, AI Context Shape), never with a fixed target or reason. Each suggestion is one deterministic candidate: its document as `target_file`, its line as `line_hint`, a reason naming the example's language and `path:line` (or saying the document has no executable doctest case), and a block of the candidate's `missing_kind` (`toml config` for `config`, `zig test` for `zig_test` and `mutation`, `bash cli` otherwise). When no scanned document has a candidate, the one suggestion says how many executable cases already exist, that nothing is missing and that the extra example is optional, with `line_hint` `null`.

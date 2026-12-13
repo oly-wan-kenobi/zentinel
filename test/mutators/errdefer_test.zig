@@ -187,3 +187,77 @@ test "the applied errdefer_remove mutant is syntactically valid -- no dangling s
     defer reparsed.deinit();
     try expect(reparsed.ok()); // no parse errors -> the applied mutant is valid Zig
 }
+
+test "regression: a cleanup expression ending in `}` still swallows the statement `;`" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Each cleanup is an expression statement (terminated by `;`) whose LAST
+    // token is `}`. Deciding block-ness from that token left the `;` behind, so
+    // the mutant read `errdefer {};` -- "expected statement, found ';'" -- a
+    // guaranteed compile error emitted instead of filtered (docs/MUTATOR_SPEC.md).
+    const bodies = [_][]const u8{
+        "errdefer out.* = .{};",
+        "errdefer note(out) catch {};",
+        "errdefer if (out.a > 0) {\n        out.a = 0;\n    };",
+        "errdefer switch (out.a) {\n        else => {},\n    };",
+        "errdefer while (out.a > 0) {\n        out.a -= 1;\n    };",
+    };
+    for (bodies) |body| {
+        const src = try std.fmt.allocPrintSentinel(a,
+            \\const S = struct {{ a: u32 = 0 }};
+            \\fn note(out: *S) !void {{
+            \\    out.a = 1;
+            \\}}
+            \\pub fn f(out: *S, fail: bool) !void {{
+            \\    {s}
+            \\    if (fail) return error.Failed;
+            \\}}
+        , .{body}, 0);
+        var parsed = try ast_backend.parse(std.testing.allocator, "e.zig", src);
+        defer parsed.deinit();
+        // `collect` also yields the `catch` operator's candidate for the
+        // `catch {}` cleanup; only the errdefer one is under test.
+        var found: ?mutant.Mutant = null;
+        for (try collect(a, parsed)) |candidate| {
+            if (!std.mem.eql(u8, candidate.operator, "errdefer_remove")) continue;
+            try expect(found == null);
+            found = candidate;
+        }
+        const m = found orelse return error.TestExpectedEqual;
+        try expectEqualStrings(body, m.original);
+
+        // The mutated source must still be valid Zig syntax.
+        const start = m.span.byte_start;
+        const end = m.span.byte_end;
+        const mutated = try std.mem.concatWithSentinel(a, u8, &.{ src[0..start], m.replacement, src[end..] }, 0);
+        var tree = try std.zig.Ast.parse(std.testing.allocator, mutated, .{ .mode = .zig });
+        defer tree.deinit(std.testing.allocator);
+        try expectEqual(@as(usize, 0), tree.errors.len);
+    }
+}
+
+test "regression: an errdefer whose body holds only a comment is not mutated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `errdefer { // nothing }` is already an empty errdefer: replacing it with
+    // `errdefer {}` changed nothing and could only survive.
+    var parsed = try ast_backend.parse(std.testing.allocator, "p.zig",
+        \\pub fn f(x: anyerror!u8) !u8 {
+        \\    errdefer {
+        \\        // nothing to clean up yet
+        \\    }
+        \\    errdefer {} // trailing
+        \\    errdefer { // one
+        \\        // two
+        \\    }
+        \\    return x;
+        \\}
+        \\
+    );
+    defer parsed.deinit();
+    try expectEqual(@as(usize, 0), (try collect(a, parsed)).len);
+}

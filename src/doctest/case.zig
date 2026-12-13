@@ -45,33 +45,63 @@ pub const Case = struct {
     line_end: u32,
     /// 1-based anchor line; equals `line_start` (kept explicit for selectors).
     anchor_line: u32,
+    /// 1-based opening line of every grouped block, parallel to `block_refs`.
+    /// Consumers resolve blocks through this instead of re-parsing the refs,
+    /// which is ambiguous when the documentation path itself contains `:`.
+    block_lines: []const u32 = &.{},
 };
 
-/// Parse the 1-based anchor line out of a `file:line[:label]` source/block ref.
-/// The line is the digit run after the FIRST `:`. A ref with no `:`, no digits,
-/// or an out-of-range / overlong number resolves to line 0 -- which matches no
-/// real 1-based anchor (so selectors yield CaseNotFound) -- rather than panicking
-/// on integer overflow (Debug/ReleaseSafe) or wrapping to a wrong line
-/// (ReleaseFast). This is the single shared implementation; cache.zig,
-/// doctest_command.zig, and mutator_doctest.zig all call it so the four formerly
-/// hand-rolled `n = n*10 + d` copies cannot drift again.
-pub fn lineOfRef(ref: []const u8) u32 {
-    const first = std.mem.findScalar(u8, ref, ':') orelse return 0;
-    var end = first + 1;
-    while (end < ref.len and ref[end] >= '0' and ref[end] <= '9') : (end += 1) {}
-    return std.fmt.parseInt(u32, ref[first + 1 .. end], 10) catch 0;
+/// A `file:line[:label]` source/block ref split into its parts. Refs are parsed
+/// from the RIGHT: labels match `^[a-z0-9][a-z0-9_-]*$` and so never contain a
+/// `:`, while a documentation path may (e.g. `docs/release:2026.md`). Parsing
+/// from the left mistook the first path colon for the line separator.
+pub const Ref = struct {
+    file: []const u8,
+    line: u32,
+    label: ?[]const u8,
+};
+
+fn isDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c < '0' or c > '9') return false;
+    return true;
 }
 
-/// Parse the optional `:label` suffix out of a `file:line[:label]` ref, or null
-/// when the ref carries only `file:line`. The label is everything after the
-/// SECOND `:` (so a label may itself contain `:`). An empty trailing segment
-/// (`file:line:`) is treated as no label.
+/// Split a ref into file, line, and optional label, or null when it has no
+/// `:line` component. An out-of-range / overlong line number resolves to line 0
+/// -- which matches no real 1-based anchor -- rather than overflowing.
+pub fn parseRef(ref: []const u8) ?Ref {
+    const last = std.mem.findScalarLast(u8, ref, ':') orelse return null;
+    const tail = ref[last + 1 ..];
+    if (isDigits(tail)) {
+        return .{ .file = ref[0..last], .line = std.fmt.parseInt(u32, tail, 10) catch 0, .label = null };
+    }
+    // `file:line:label` (an empty trailing segment means no label).
+    const head = ref[0..last];
+    const prev = std.mem.findScalarLast(u8, head, ':') orelse return null;
+    const digits = head[prev + 1 ..];
+    if (!isDigits(digits)) return null;
+    return .{
+        .file = head[0..prev],
+        .line = std.fmt.parseInt(u32, digits, 10) catch 0,
+        .label = if (tail.len == 0) null else tail,
+    };
+}
+
+/// The 1-based anchor line of a `file:line[:label]` ref, or 0 when the ref has
+/// no parsable line (so selectors yield CaseNotFound). This is the single shared
+/// implementation; cache.zig, doctest_command.zig, and mutator_doctest.zig all
+/// call it so hand-rolled copies cannot drift.
+pub fn lineOfRef(ref: []const u8) u32 {
+    const parsed = parseRef(ref) orelse return 0;
+    return parsed.line;
+}
+
+/// The optional `:label` suffix of a `file:line[:label]` ref, or null when the
+/// ref carries only `file:line` (or an empty trailing segment).
 pub fn labelOfRef(ref: []const u8) ?[]const u8 {
-    const first = std.mem.findScalar(u8, ref, ':') orelse return null;
-    const rest = ref[first + 1 ..];
-    const second = std.mem.findScalar(u8, rest, ':') orelse return null;
-    const label = rest[second + 1 ..];
-    return if (label.len == 0) null else label;
+    const parsed = parseRef(ref) orelse return null;
+    return parsed.label;
 }
 
 /// Lowercase Crockford base32 alphabet (excludes i, l, o, u). Matches src/mutant.zig.

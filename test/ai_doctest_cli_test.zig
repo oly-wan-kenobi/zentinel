@@ -105,6 +105,7 @@ test "suggest accepts an optional report as context and still produces a suggest
         .provider_override = .stub,
         .report_json = report_snapshot, // optional context, must be tolerated
         .settings = settings(),
+        .docs = &.{.{ .file = "docs/CONFIG_SPEC.md", .source = "# Config\n", .public = true }},
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     try expectEqual(dc.ResponseViolation.ok, dc.validateSuggestResponse(parseValue(arena, out.body)));
@@ -163,6 +164,7 @@ test "suggest-missing works without a report and only suggests, never edits" {
         .provider_override = .stub,
         .report_json = null,
         .settings = settings(),
+        .docs = &.{.{ .file = "docs/REPORT_SCHEMA.md", .source = "# Report\n", .public = false }},
     }, .json);
     try expectEqual(@as(u8, 0), out.exit_code);
     const value = parseValue(arena, out.body);

@@ -1,7 +1,8 @@
 // Cluster: doctest audit fixes.
 //
-// Covers the shared `file:line[:label]` ref parser (case.lineOfRef /
-// case.labelOfRef) that replaced four hand-rolled accumulators [L5], and the
+// Covers the shared `file:line[:label]` ref parser (case.parseRef /
+// case.lineOfRef / case.labelOfRef) that replaced four hand-rolled accumulators
+// [L5] and splits refs from the right so a path may contain `:`, and the
 // label-aware `--case` selector that no longer silently ignores a `:label`
 // suffix [C10].
 const std = @import("std");
@@ -17,11 +18,15 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 
 // ----- [L5] shared ref parsing: case.lineOfRef / case.labelOfRef -----
 
-test "case.lineOfRef parses the digit run after the first colon" {
+test "case.lineOfRef parses the line from the right so a path may contain colons" {
     try expectEqual(@as(u32, 42), dcase.lineOfRef("docs/x.md:42"));
     try expectEqual(@as(u32, 7), dcase.lineOfRef("a:7:label"));
-    // A label containing further colons does not affect the parsed line.
-    try expectEqual(@as(u32, 3), dcase.lineOfRef("a.md:3:weird:label:with:colons"));
+    // Labels match ^[a-z0-9][a-z0-9_-]*$ and never contain `:`; a documentation
+    // path may. The ref is therefore split from the right.
+    try expectEqual(@as(u32, 9), dcase.lineOfRef("docs/release:2026.md:9"));
+    try expectEqual(@as(u32, 9), dcase.lineOfRef("docs/release:2026.md:9:label"));
+    // A "label" with further colons is not a valid ref and resolves to line 0.
+    try expectEqual(@as(u32, 0), dcase.lineOfRef("a.md:3:weird:label:with:colons"));
 }
 
 test "case.lineOfRef resolves malformed / overflowing refs to line 0, never panicking" {
@@ -35,14 +40,23 @@ test "case.lineOfRef resolves malformed / overflowing refs to line 0, never pani
     try expectEqual(@as(u32, 0), dcase.lineOfRef("x:999999999999999999999"));
 }
 
-test "case.labelOfRef extracts the segment after the second colon, or null" {
+test "case.labelOfRef extracts the trailing label segment, or null" {
     try expectEqual(@as(?[]const u8, null), dcase.labelOfRef("a.md:42"));
     try expectEqual(@as(?[]const u8, null), dcase.labelOfRef("no-colon"));
     // A trailing empty segment is treated as no label.
     try expectEqual(@as(?[]const u8, null), dcase.labelOfRef("a.md:42:"));
     try expectEqualStrings("alpha", dcase.labelOfRef("a.md:42:alpha").?);
-    // A label may itself contain colons (everything after the 2nd colon is kept).
-    try expectEqualStrings("ns:beta", dcase.labelOfRef("a.md:42:ns:beta").?);
+    try expectEqualStrings("alpha", dcase.labelOfRef("docs/release:2026.md:42:alpha").?);
+    // Labels cannot contain `:`, so this is not a `file:line:label` ref.
+    try expectEqual(@as(?[]const u8, null), dcase.labelOfRef("a.md:42:ns:beta"));
+}
+
+test "case.parseRef splits file, line, and label for a path containing a colon" {
+    const r = dcase.parseRef("docs/release:2026.md:12:intro").?;
+    try expectEqualStrings("docs/release:2026.md", r.file);
+    try expectEqual(@as(u32, 12), r.line);
+    try expectEqualStrings("intro", r.label.?);
+    try expectEqual(@as(?dcase.Ref, null), dcase.parseRef("docs/x.md"));
 }
 
 test "mutator_doctest.lineOfRef delegates to the shared helper (same results)" {
@@ -58,7 +72,8 @@ test "mutator_doctest.lineOfRef delegates to the shared helper (same results)" {
 // this file does not depend on another test file's private helpers.
 
 const MockExec = struct {
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        const argv = inv.argv;
         _ = ctx;
         const out = struct {
             fn r(s: []const u8) proc.RawOutcome {

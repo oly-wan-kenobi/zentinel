@@ -16,6 +16,7 @@
 // deleting it would silently retire the MUTATOR_SPEC.md executable-contract check.
 const std = @import("std");
 const ast_backend = @import("../ast_backend.zig");
+const astgen_filter = @import("../astgen_filter.zig");
 const mutant = @import("../mutant.zig");
 const arithmetic = @import("../mutators/arithmetic.zig");
 const comparison = @import("../mutators/comparison.zig");
@@ -96,8 +97,14 @@ fn candidatesOrParseError(arena: std.mem.Allocator, source: []const u8) std.mem.
     try integer_boundary.collect(&collector, parsed, doctest_file, test_ranges);
     try loop_boundary.collect(&collector, parsed, doctest_file, test_ranges);
     if (collector.invalidCount() > 0) return .invalid_candidate;
-    return .{ .ok = try collector.finish() };
+    // The same AstGen filter `run` and `list-mutants` apply: a candidate that
+    // leaves a name unused can only be a compile_error, so it is not
+    // generated (docs/MUTATOR_SPEC.md "Uncompilable candidates").
+    const files = [_]SourceFile{.{ .path = doctest_file, .source = source }};
+    return .{ .ok = try astgen_filter.dropUncompilable(arena, try collector.finish(), &files) };
 }
+
+const SourceFile = struct { path: []const u8, source: []const u8 };
 
 /// Apply a candidate by replacing its byte span with its replacement. Uses only
 /// the candidate's span offsets (into `source`) and its replacement string, so

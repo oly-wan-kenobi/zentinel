@@ -133,7 +133,12 @@
         "fallback_used": true
       },
       "advisory": {
-        "equivalent_risks": [],
+        "equivalent_risks": [
+          "a + 0",
+          "a - 0",
+          "symmetric test data where b == 0",
+          "unsigned underflow causing compile/runtime failure in some modes"
+        ],
         "ai": null
       }
     }

@@ -14,13 +14,42 @@ pub const supported_version = "0.17.1";
 /// Result of attempting to discover the local Zig version. Produced by the
 /// adapter; consumed by the pure classification below.
 pub const Discovery = union(enum) {
+    /// No `zig` executable could be started: none is on PATH.
     not_found,
+    /// A `zig` was started but `zig version` did not answer with a version.
+    failed: Failure,
+    /// What `zig version` printed, trimmed of surrounding whitespace. Raw
+    /// output: it may be several lines or carry control bytes, which is why
+    /// every diagnostic renders it through `displayLine`.
     version: []const u8,
+};
+
+/// How a started `zig version` failed to answer (docs/ZIG_VERSION_POLICY.md:
+/// classified as Zig not found, but said as what happened).
+pub const Failure = union(enum) {
+    /// Still running at the discovery deadline (milliseconds); its whole
+    /// process group was killed.
+    timed_out: u64,
+    /// Exited with a non-zero status. `stderr` is what it printed there (raw).
+    exited: struct { code: u32, stderr: []const u8 = "" },
+    /// Terminated by a signal.
+    signaled: u32,
+    /// Ended in a way that is neither an exit nor a signal (stopped, unknown).
+    abnormal,
+    /// Exited 0 without printing anything.
+    no_output,
+    /// Printed more than the discovery output bound (bytes).
+    output_too_large: usize,
+    /// Could not be started (for a reason other than not being found) or
+    /// waited for; the error name, e.g. `AccessDenied`.
+    start_failed: []const u8,
 };
 
 pub const Status = enum {
     supported,
     not_found,
+    /// `zig version` was started but did not answer (`Discovery.failed`).
+    failed,
     unsupported,
     malformed,
 };
@@ -63,10 +92,23 @@ pub fn parseVersion(s: []const u8) ?Version {
     const min = it.next() orelse return null;
     const pat = it.next() orelse return null;
     if (it.next() != null) return null;
-    const major = std.fmt.parseInt(u16, maj, 10) catch return null;
-    const minor = std.fmt.parseInt(u16, min, 10) catch return null;
-    const patch = std.fmt.parseInt(u16, pat, 10) catch return null;
+    const major = parseComponent(maj) orelse return null;
+    const minor = parseComponent(min) orelse return null;
+    const patch = parseComponent(pat) orelse return null;
     return .{ .major = major, .minor = minor, .patch = patch, .pre = pre };
+}
+
+/// One numeric version component: ASCII digits only, no leading zero unless it
+/// is exactly `0` (semver). `std.fmt.parseInt` alone also accepts `_`
+/// separators and a sign, so `0.1_7.1` or `00.017.001` would otherwise read as
+/// the pinned release.
+fn parseComponent(text: []const u8) ?u16 {
+    if (text.len == 0) return null;
+    if (text.len > 1 and text[0] == '0') return null;
+    for (text) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return std.fmt.parseInt(u16, text, 10) catch null;
 }
 
 /// `supported_version` parsed at compile time, so the numeric comparison below
@@ -100,6 +142,7 @@ fn isSupported(v: []const u8) bool {
 pub fn classify(discovery: Discovery) Status {
     switch (discovery) {
         .not_found => return .not_found,
+        .failed => return .failed,
         .version => |v| {
             const parsed = parseVersion(v) orelse return .malformed;
             return if (versionIsSupported(parsed)) .supported else .unsupported;
@@ -110,18 +153,114 @@ pub fn classify(discovery: Discovery) Status {
 pub fn codeFor(status: Status) Code {
     return switch (status) {
         .supported => .none,
-        .not_found => .not_found,
+        // A `zig version` that timed out or failed counts as Zig not found
+        // (docs/ZIG_VERSION_POLICY.md); the message says which it was.
+        .not_found, .failed => .not_found,
         .unsupported, .malformed => .unsupported,
     };
 }
 
-/// Human diagnostic naming the detected version and the required policy.
+/// What to do about a Zig that is missing or not the pinned release
+/// (docs/ZIG_VERSION_POLICY.md: the diagnostic includes remediation text).
+pub const remediation = "install Zig " ++ supported_version ++ " and put `zig` on PATH, or use a zentinel release that supports your compiler";
+
+/// Longest stretch of tool output a diagnostic quotes, in bytes.
+const display_limit = 200;
+
+/// The first line of `text`, made safe for one line of terminal output: every
+/// control byte (ESC, CR, ...) and every byte that is not part of valid UTF-8
+/// becomes a visible `\xNN` escape, and the line is cut at `display_limit`
+/// bytes with `...`. Whatever an external `zig` prints can then neither drive
+/// the terminal nor break the one-line diagnostic.
+pub fn displayLine(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    const end = std.mem.findAny(u8, text, "\r\n") orelse text.len;
+    const line = text[0..end];
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (i >= display_limit) {
+            try out.appendSlice(arena, "...");
+            break;
+        }
+        const c = line[i];
+        if (c >= 0x20 and c < 0x7f) {
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (c >= 0x80) {
+            if (std.unicode.utf8ByteSequenceLength(c)) |n| {
+                if (i + n <= line.len) {
+                    if (std.unicode.utf8Decode(line[i .. i + n])) |cp| {
+                        // C1 controls (U+0080..U+009F) act like ESC sequences on
+                        // some terminals.
+                        if (cp >= 0xa0) {
+                            try out.appendSlice(arena, line[i .. i + n]);
+                            i += n;
+                            continue;
+                        }
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+        try out.print(arena, "\\x{x:0>2}", .{c});
+        i += 1;
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Number of lines in `text` (which `discoverZig` already trimmed).
+fn lineCount(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    return std.mem.count(u8, text, "\n") + 1;
+}
+
+/// The first clause of a version diagnostic: what discovery found, in words.
+/// Empty for the supported version.
+pub fn describe(arena: std.mem.Allocator, discovery: Discovery) std.mem.Allocator.Error![]const u8 {
+    return switch (discovery) {
+        .not_found => arena.dupe(u8, "Zig executable not found"),
+        .failed => |failure| switch (failure) {
+            .timed_out => |ms| arena.print("`zig version` timed out after {d} ms", .{ms}),
+            .exited => |e| blk: {
+                const why = std.mem.trim(u8, e.stderr, " \t\r\n");
+                if (why.len == 0) break :blk arena.print("`zig version` exited {d}", .{e.code});
+                break :blk arena.print("`zig version` exited {d}: {s}", .{ e.code, try displayLine(arena, why) });
+            },
+            .signaled => |sig| arena.print("`zig version` was terminated by signal {d}", .{sig}),
+            .abnormal => arena.dupe(u8, "`zig version` ended abnormally"),
+            .no_output => arena.dupe(u8, "`zig version` printed no version"),
+            .output_too_large => |limit| arena.print("`zig version` printed more than {d} bytes", .{limit}),
+            .start_failed => |name| arena.print("could not run `zig version`: {s}", .{name}),
+        },
+        .version => |v| switch (classify(discovery)) {
+            .supported => arena.dupe(u8, ""),
+            .unsupported => arena.print("unsupported Zig version {s}", .{try displayLine(arena, v)}),
+            else => blk: {
+                const lines = lineCount(v);
+                if (lines <= 1) break :blk arena.print("could not parse Zig version '{s}'", .{try displayLine(arena, v)});
+                break :blk arena.print("could not parse Zig version '{s}' (first of {d} output lines)", .{ try displayLine(arena, v), lines });
+            },
+        },
+    };
+}
+
+/// Human diagnostic naming what was detected, the required policy and the
+/// remedy, on one line. Empty for the supported version.
+pub fn discoveryMessage(arena: std.mem.Allocator, discovery: Discovery) std.mem.Allocator.Error![]const u8 {
+    if (classify(discovery) == .supported) return arena.dupe(u8, "");
+    return arena.print("{s}; zentinel requires Zig {s}; {s}", .{ try describe(arena, discovery), supported_version, remediation });
+}
+
+/// `discoveryMessage` for a status and a detected version string, for callers
+/// that hold no `Discovery`. A `failed` status has no details here; it reads as
+/// "`zig version` failed".
 pub fn message(arena: std.mem.Allocator, status: Status, detected: []const u8) std.mem.Allocator.Error![]const u8 {
     return switch (status) {
         .supported => arena.dupe(u8, ""),
-        .not_found => arena.print("Zig executable not found; zentinel requires Zig {s}", .{supported_version}),
-        .unsupported => arena.print("unsupported Zig version {s}; zentinel requires Zig {s}", .{ detected, supported_version }),
-        .malformed => arena.print("could not parse Zig version '{s}'; zentinel requires Zig {s}", .{ detected, supported_version }),
+        .not_found => discoveryMessage(arena, .not_found),
+        .failed => arena.print("`zig version` failed; zentinel requires Zig {s}; {s}", .{ supported_version, remediation }),
+        .unsupported, .malformed => discoveryMessage(arena, .{ .version = detected }),
     };
 }
 
@@ -132,12 +271,21 @@ pub fn message(arena: std.mem.Allocator, status: Status, detected: []const u8) s
 pub fn statusLine(arena: std.mem.Allocator, discovery: Discovery) std.mem.Allocator.Error!?[]const u8 {
     const status = classify(discovery);
     if (status == .supported) return null;
-    const detected = switch (discovery) {
-        .version => |v| v,
-        .not_found => "",
-    };
-    const msg = try message(arena, status, detected);
+    const msg = try discoveryMessage(arena, discovery);
     return try arena.print("error[{s}]: {s}", .{ codeFor(status).token(), msg });
+}
+
+/// The `zig` line `zentinel version` prints on stdout: the discovered version
+/// when there is one, with the required version beside it when they differ.
+/// `zig 0.17.1` for the pinned release, `zig 0.17.0 (zentinel requires 0.17.1)`
+/// for another one, `zig unavailable (zentinel requires 0.17.1)` when no version
+/// was discovered (the stderr status line says why).
+pub fn versionLine(arena: std.mem.Allocator, discovery: Discovery) std.mem.Allocator.Error![]const u8 {
+    return switch (classify(discovery)) {
+        .supported => arena.print("zig {s}", .{discovery.version}),
+        .unsupported => arena.print("zig {s} (zentinel requires {s})", .{ try displayLine(arena, discovery.version), supported_version }),
+        .not_found, .failed, .malformed => arena.print("zig unavailable (zentinel requires {s})", .{supported_version}),
+    };
 }
 
 /// Return the discovered version only when it is the pinned supported Zig. This
@@ -148,7 +296,7 @@ pub fn supportedLabel(discovery: Discovery) ?[]const u8 {
         // Already inside the matched `.version` arm: check `v` directly via the
         // shared predicate rather than re-running `classify` over `discovery`.
         .version => |v| if (isSupported(v)) v else null,
-        .not_found => null,
+        .not_found, .failed => null,
     };
 }
 

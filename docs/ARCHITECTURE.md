@@ -160,11 +160,11 @@ The display ID is stable only within one report after canonical sorting. It is u
 3. Build project model from `build.zig`, package paths, and configured targets.
 4. Discover eligible source files.
 5. Discover tests and baseline commands.
-6. Run baseline tests. Report v1 does not support baseline skipping; `baseline_required = false` is reserved until a future cache-proof contract exists.
+6. Run baseline tests in an unmutated workspace copy of the project, the same copy every mutant workspace starts from, never in the developer's tree: a mutant is judged in a copy, so the passing baseline it is compared against has to come from a copy as well. Report v1 does not support baseline skipping; `baseline_required = false` is reserved until a future cache-proof contract exists.
 7. Generate mutants through the selected backend.
-8. Filter by include/exclude rules, operator settings, and safety constraints.
+8. Filter by include/exclude rules, operator settings, and safety constraints, then drop the control-flow candidates whose mutated file can no longer pass the embedded `std.zig.AstGen` (`docs/MUTATOR_SPEC.md` "Uncompilable candidates").
 9. Select tests for each mutant.
-10. Run unmutated preflight for selected commands that were generated after baseline discovery.
+10. Run unmutated preflight for selected commands that were generated after baseline discovery, each in a fresh unmutated workspace copy (never in the baseline's, which its commands have already changed).
 11. Apply one mutant in an isolated worktree or patch sandbox.
 12. Run selected tests with deterministic timeout and environment.
 13. Classify result from process status, compiler output, compiler crash evidence, and test output.
@@ -261,7 +261,7 @@ Error messages must be compiler-like: direct, scoped, and actionable.
 | experimental | Available only behind explicit opt-in. Output may change between releases. |
 | internal | Not exposed in config, CLI, or report contracts. |
 
-The AST backend is stable by default. The ZIR backend is experimental: it re-tags the stable AST candidate set with `backend = zir` (binary-operator sites are recognized from real `std.zig.AstGen` ZIR lowering; see `docs/ZIR_BACKEND.md`). It is reachable only through `list-mutants --backend <zir>`; the `run` command always uses the stable AST backend and rejects `--backend` with a clear usage error. Real IR-level analysis is future work, not current behavior.
+The AST backend is stable by default. The ZIR backend is experimental: it recognizes binary-operator sites from real `std.zig.AstGen` ZIR lowering and emits them with `backend = zir`, in differential parity with the AST recognizers; it emits no other operator (`docs/ZIR_BACKEND.md`). It is reachable only through `list-mutants` (`--backend zir`, or `backend.default = "zir"`); the `run` command always uses the stable AST backend and rejects `--backend` with a clear usage error. Type-aware (post-`Sema`) analysis is future work, not current behavior.
 
 ## Architecture Invariants
 

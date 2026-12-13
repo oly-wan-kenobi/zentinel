@@ -16,12 +16,12 @@ pub const operator_equality = "equality_swap";
 pub const operator_boundary = "comparison_boundary";
 
 // Equivalent-risk hints carried from MUTATOR_SPEC onto candidate metadata.
-const equality_risks = [_][]const u8{
+pub const equality_risks = [_][]const u8{
     "values known to differ in all tests",
     "dead branches",
     "comparisons guarded by identical previous checks",
 };
-const boundary_risks = [_][]const u8{
+pub const boundary_risks = [_][]const u8{
     "missing exact-boundary inputs",
     "floating-point NaN behavior",
     "values constrained away from boundary",

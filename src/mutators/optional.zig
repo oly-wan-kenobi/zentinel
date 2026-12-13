@@ -62,9 +62,10 @@ fn collectOrelse(
     const end = tree.tokenStart(last) + @as(u32, @intCast(last_slice.len));
     if (ast_backend.inTestBody(test_ranges, start)) return;
     const original = tree.source[start..end];
-    // An existing `orelse unreachable` (any spelling, e.g. `(unreachable)`) is a
-    // forbidden context: re-mutating it would emit a pure-formatting no-op.
-    if (mutant.equivalentToCanonical(original, "unreachable")) return;
+    // An existing `orelse unreachable` (any spelling, e.g. `(unreachable)` or
+    // one with a comment inside) is a forbidden context: re-mutating it would
+    // emit a mutant that changes nothing.
+    if (ast_backend.tokensSpell(tree, first, last, "unreachable")) return;
     const start_pos = li.locate(start) orelse return;
     const end_pos = li.locate(end) orelse return;
     try collector.add(.{
@@ -84,7 +85,7 @@ fn collectOrelse(
             .column_end = end_pos.column,
         },
         .original = original,
-        .replacement = "unreachable",
+        .replacement = try ast_backend.separatedExpression(collector.allocator, tree.source, start, end, "unreachable"),
         .expected_compile = .may_fail,
         .equivalent_risks = &orelse_risks,
     });

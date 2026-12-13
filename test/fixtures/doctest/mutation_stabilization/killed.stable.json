@@ -33,7 +33,7 @@
   },
   "cases": [
     {
-      "id": "dm_2gx0svrcn1cjjbkt54rsv62djd",
+      "id": "dm_0r70w34s48x96an9dmganatd1v",
       "file": "docs/killed.md",
       "line_start": 5,
       "line_end": 15,
@@ -61,8 +61,8 @@
         "doc_line": 5,
         "source_ref": "docs/killed.md:5",
         "mutated_diff": [
-          "- +",
-          "+ -"
+          "- return a + b;",
+          "+ return a - b;"
         ],
         "survivor_ref": null,
         "runner_evidence": {

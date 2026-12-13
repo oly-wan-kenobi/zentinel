@@ -21,11 +21,36 @@ Cache keys must include:
 - backend name and backend version
 - operator name
 - source file content hash
-- project hash: every discovered source, plus a digest of every other input a mutant's workspace can observe. That means each file the workspace copy receives (tests, `build.zig`, `build.zig.zon`, helpers, data files) and the contents of each `project.workspace_siblings` entry, minus zentinel's own `cache.directory` and `report.output_dir`. A verdict depends on the tests as much as on the mutated source: without this, strengthening a test would keep serving the old `survived`. If any input cannot be read, the run uses no result cache rather than a key that could miss a change.
+- project hash: every discovered source, plus a digest of every other input a mutant's workspace can observe (see "What the project hash covers" below). A verdict depends on the tests as much as on the mutated source: without this, strengthening a test would keep serving the old `survived`. A project entry that cannot be read is in no workspace and so in no key; if a `project.workspace_siblings` input cannot be read, the run uses no result cache rather than a key that could miss a change.
 - config hash
 - test command
 - mode
 - relevant environment normalization
+
+### What the project hash covers
+
+At its start a run copies the project once, into `.zig-cache/zentinel/workspaces/<run_id>/snapshot`. Every workspace of the run (the baseline, each selection preflight, each mutant) is copied from that snapshot, the discovered sources are read from it, and its digest is computed in the same pass from the bytes written. Copy and key are one walk with one exclusion list, so the key covers exactly what a workspace receives:
+
+- each regular file: its path, its content, and whether it is executable;
+- each symlink the copy recreates (a relative target that stays inside the project): its path and target;
+- each directory that is empty in the copy: its path.
+
+Left out of the snapshot, and therefore of every workspace and of the key:
+
+- directories named `.zig-cache`, `zig-out` or `.git`, at any depth;
+- symlinks with an absolute target or one that leaves the project, and entries that are not regular files, directories or symlinks;
+- files and directories zentinel's process may not read (each is named in a stderr warning): a test run as the same user could not read them in the project either. An unreadable discovered source stops the run instead;
+- zentinel's own outputs: `cache.directory`, `report.output_dir`, and an explicit `--output` file together with the files beside it named `<output>.<suffix>` (the temporary files of a write). A test that reads under these locations does not find them in a workspace.
+
+A file saved while a run is going (an editor, a `git checkout`) reaches no workspace of that run and does not change its key: the run tests, and caches, the tree it started with.
+
+`project.workspace_siblings` entries are not part of the snapshot: they are linked beside every workspace, never copied, so tests read them live. The key therefore covers everything a test can read through such a link:
+
+- every file of the sibling tree (path, content, executable bit), every directory, every symlink's target, and every special file's path, `zig-out` included. The only directories left out are those named `.git` or `.zig-cache`, at any depth: VCS metadata and Zig's build cache, which change on every build without being test inputs;
+- for a symlink inside a sibling, also what it resolves to: a file's content, or, for a directory outside the sibling, that directory's tree, followed at most 8 links deep;
+- a sibling that is a single file: its content.
+
+An entry that cannot be read, a link cycle, or more than 1,000,000 entries in all disables the result cache for the run, with a stderr note naming the path. Because siblings are read live, a run takes their digest at its start and again at its end, and stores none of its results when it changed in between (a stderr note says so); the results of the next run with unchanged siblings are stored as usual.
 
 Cache keys use `backend_version` values such as `ast.v1.zig-0.17.1` rather than a loose backend name when backend mapping, patch generation, or Zig coupling can affect observable results.
 
@@ -73,6 +98,12 @@ Warm *local* cache savings after a one-file mutation: `cache.zig` ~0%, `report.z
 Because per-mutant wall-clock is effectively fixed, the highest-payoff lever is reducing the mutant **count**. Diff-scoped runs do this, opt-in and default off (`run --changed-only` / `--diff <ref>` / `--scope-files`): they restrict mutation to a resolved set of project-relative files. Git derivation lives only in the CLI adapter; the deterministic core applies it as a candidate filter alongside operator/mutant filters, leaving the discovered file set (and thus `projectHash`, same-file selection, and the source index) complete. Scoping omits out-of-scope mutants and never changes a retained mutant's verdict, so a full-scope run is byte-for-byte identical to an unscoped run (proven in `test/diff_scope_test.zig`).
 
 Result-cache *reuse* (skipping unchanged mutants across runs) is wired. With `cache.enabled = true` (the default) and without `--no-cache`, a single-mode run serves a mutant from `<cache.directory>/results/` when its whole key matches, including the project hash over every workspace input above, and runs only the rest. Multi-mode runs compute keys but do not reuse results.
+
+The report's `diagnostics.cache` counts the mutants served from the store as `hits` and every mutant run fresh as `misses`, whatever its verdict (a timeout or a crash is run, and is never stored). Its `mode` is `read_write` whenever the store is read and written (a single-mode run with the cache enabled), also in a report whose baseline failed, where both counts are zero.
+
+Only a `killed`, `survived` or `compile_error` verdict is stored, with every command result behind it. An entry is served only if it is one zentinel could have stored for that mutant: the current entry schema, the run's mode, the mutant's own id, mutant-phase command results with a non-empty argv and consistent status, failure kind, timeout flag and skip reason, and a verdict equal to the one those command results classify to (the verdict is recomputed, never taken from the entry). Any other entry, including an unparseable or truncated one, is a miss: the mutant runs, and the entry is deleted (or replaced by the fresh verdict).
+
+The store is bounded. At the end of each run it keeps every entry that run read or wrote, and of the other entries the 4096 most recently used; it deletes the rest. Serving an entry counts as a use (it updates the entry's modification time), so a project whose mutants outnumber the bound keeps all of its current entries and is fully served on the next unchanged run; only entries no recent run has touched age out. The bound is fixed (not configurable); removing `<cache.directory>/results` clears the store.
 
 ## Parallel Worker Architecture
 

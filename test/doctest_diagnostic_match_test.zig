@@ -20,8 +20,8 @@ const FixedExec = struct {
     exit_code: ?i64,
     stdout: []const u8,
     stderr: []const u8,
-    fn run(ctx: *anyopaque, argv: []const []const u8) proc.RawOutcome {
-        _ = argv;
+    fn run(ctx: *anyopaque, inv: zentinel.doctest.runner.Invocation) proc.RawOutcome {
+        _ = inv;
         const self: *FixedExec = @ptrCast(@alignCast(ctx));
         return .{ .exit_code = self.exit_code, .timed_out = false, .crashed = false, .duration_ms = 0, .stdout = self.stdout, .stderr = self.stderr };
     }

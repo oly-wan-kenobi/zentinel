@@ -7,6 +7,7 @@
 const std = @import("std");
 const toml = @import("config_toml.zig");
 const zig_policy = @import("zig_version.zig");
+const redaction = @import("ai/redaction.zig");
 
 pub const Code = enum {
     parse_error,
@@ -15,6 +16,7 @@ pub const Code = enum {
     invalid_command,
     experimental_backend,
     not_found,
+    io_failed,
 
     pub fn token(self: Code) []const u8 {
         return switch (self) {
@@ -24,6 +26,7 @@ pub const Code = enum {
             .invalid_command => "ZNTL_CONFIG_INVALID_COMMAND",
             .experimental_backend => "ZNTL_CONFIG_EXPERIMENTAL_BACKEND",
             .not_found => "ZNTL_CONFIG_NOT_FOUND",
+            .io_failed => "ZNTL_CONFIG_IO_FAILED",
         };
     }
 };
@@ -38,8 +41,63 @@ pub const Diagnostic = struct {
 
 pub const Error = error{Invalid} || std.mem.Allocator.Error;
 
+/// The one-line rendering every command prints for a config diagnostic
+/// (docs/CONFIG_SPEC.md: validation errors include the config path and key):
+/// `<path>[:<line>]: <message>[ [<section>.<key>]]`.
+pub fn formatDiagnostic(arena: std.mem.Allocator, config_path: []const u8, diag: Diagnostic) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, config_path);
+    if (diag.line > 0) try out.print(arena, ":{d}", .{diag.line});
+    try out.print(arena, ": {s}", .{diag.message});
+    if (diag.section.len > 0 and diag.key.len > 0) {
+        try out.print(arena, " [{s}.{s}]", .{ diag.section, diag.key });
+    } else if (diag.section.len > 0) {
+        try out.print(arena, " [{s}]", .{diag.section});
+    } else if (diag.key.len > 0) {
+        try out.print(arena, " [{s}]", .{diag.key});
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Render a diagnostic about `[section] key` of the config `source` read from
+/// `config_path`, for a check made after loading (the filesystem checks, the
+/// test command grammar), in the same shape as a load error: the path, the line
+/// the file defines the key on (none when the value is a default), the message
+/// and the key.
+pub fn formatValueDiagnostic(
+    arena: std.mem.Allocator,
+    config_path: []const u8,
+    source: []const u8,
+    section: []const u8,
+    key: []const u8,
+    message: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return formatDiagnostic(arena, config_path, .{
+        .section = section,
+        .key = key,
+        .message = message,
+        .line = try keyLine(arena, source, section, key),
+    });
+}
+
+/// Line `source` defines `[section] key` on, or 0 when it does not (a default)
+/// or does not parse.
+pub fn keyLine(arena: std.mem.Allocator, source: []const u8, section: []const u8, key: []const u8) std.mem.Allocator.Error!usize {
+    var diag: toml.Diagnostic = .{};
+    const doc = toml.parse(arena, source, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseError => return 0,
+    };
+    return definitionLine(doc, section, key);
+}
+
 pub const Config = struct {
+    /// `project.name`, or `default_project_name` when the config omits it.
     project_name: []const u8,
+    /// Whether the config set `project.name`. When false the documented default
+    /// is the project root directory's name (docs/CONFIG_SPEC.md), which only an
+    /// adapter with a filesystem can know: see `effectiveProjectName`.
+    project_name_set: bool = false,
     project_root: []const u8,
     include: []const []const u8,
     exclude: []const []const u8,
@@ -147,6 +205,48 @@ fn inList(list: []const []const u8, value: []const u8) bool {
     return false;
 }
 
+/// A `report.formats` entry as the artifact `run` writes into
+/// `report.output_dir` (docs/CONFIG_SPEC.md, Report Section).
+pub const ReportArtifact = enum {
+    text,
+    json,
+    jsonl,
+    junit,
+
+    pub fn fileName(self: ReportArtifact) []const u8 {
+        return switch (self) {
+            .text => "report.txt",
+            .json => "report.json",
+            .jsonl => "report.jsonl",
+            .junit => "report.junit.xml",
+        };
+    }
+};
+
+/// The artifact a validated `report.formats` entry names; null for a string
+/// that is not a report format.
+pub fn reportArtifact(format: []const u8) ?ReportArtifact {
+    return std.meta.stringToEnum(ReportArtifact, format);
+}
+
+/// `project.name` when the config omits it and no directory name is available.
+pub const default_project_name = "example";
+
+/// The project name a command should use: the configured `project.name`, else
+/// the project root directory's basename, else `default_project_name`.
+pub fn effectiveProjectName(cfg: Config, root_basename: ?[]const u8) []const u8 {
+    if (cfg.project_name_set) return cfg.project_name;
+    const base = root_basename orelse return cfg.project_name;
+    return if (base.len == 0) cfg.project_name else base;
+}
+
+fn knownSection(section: []const u8) bool {
+    for (known_keys) |kk| {
+        if (std.mem.eql(u8, kk.section, section)) return true;
+    }
+    return false;
+}
+
 fn knownKey(section: []const u8, key: []const u8) bool {
     for (known_keys) |kk| {
         if (std.mem.eql(u8, kk.section, section) and std.mem.eql(u8, kk.key, key)) return true;
@@ -166,6 +266,21 @@ fn findOperator(name: []const u8) ?OperatorInfo {
 /// `--operator` value up front instead of silently matching no candidate.
 pub fn isKnownOperator(name: []const u8) bool {
     return findOperator(name) != null;
+}
+
+/// True if `name` is a registered operator with a collector wired into the
+/// pipeline. A `preview` operator is documented but never emitted, so an
+/// `--operator` filter naming one can only ever match nothing.
+pub fn isStableOperator(name: []const u8) bool {
+    const op = findOperator(name) orelse return false;
+    return op.stability == .stable;
+}
+
+/// True if `name` is in the config's expanded `[mutators] enabled` set. An
+/// `--operator` filter for a known operator the config does not enable matches
+/// no candidate; callers reject it instead of reporting 0 mutants with exit 0.
+pub fn operatorEnabled(cfg: Config, name: []const u8) bool {
+    return inList(cfg.mutators_enabled, name);
 }
 
 fn fail(diag: *Diagnostic, code: Code, section: []const u8, key: []const u8, message: []const u8) Error {
@@ -216,16 +331,22 @@ const Lookup = struct {
     }
 };
 
-fn windowsAbsolute(path: []const u8) bool {
-    if (path.len >= 2 and path[0] == '\\' and path[1] == '\\') return true;
-    if (path.len < 3) return false;
+/// Whether Windows would resolve `path` against anything but the directory it is
+/// opened relative to: a leading `\` or `/` (the root of the current drive, a
+/// UNC share, a `\\?\` device path), or any `<letter>:` prefix. That includes
+/// the drive-relative `C:out`, which Windows resolves against drive C's own
+/// current directory, ignoring the directory handle. Applied on every platform,
+/// so a config `check` accepts anywhere is contained on Windows too.
+fn windowsRooted(path: []const u8) bool {
+    if (path.len >= 1 and (path[0] == '\\' or path[0] == '/')) return true;
+    if (path.len < 2) return false;
     const drive = path[0];
     const is_drive = (drive >= 'a' and drive <= 'z') or (drive >= 'A' and drive <= 'Z');
-    return is_drive and path[1] == ':' and (path[2] == '/' or path[2] == '\\');
+    return is_drive and path[1] == ':';
 }
 
 fn outsideRoot(path: []const u8) bool {
-    if (std.Io.Dir.path.isAbsolute(path) or windowsAbsolute(path)) return true;
+    if (std.Io.Dir.path.isAbsolute(path) or windowsRooted(path)) return true;
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return true;
@@ -234,8 +355,12 @@ fn outsideRoot(path: []const u8) bool {
 }
 
 /// Public form of the project-root containment check. A path is outside the
-/// project root when it is absolute or contains a `..` segment. Used by
-/// `zentinel check` to validate include/exclude paths (docs/CONFIG_SPEC.md).
+/// project root when it is absolute, starts with `\` or `/`, starts with a
+/// `<letter>:` drive prefix (including drive-relative `C:x`), or contains a `..`
+/// segment. Every root-relative path zentinel accepts goes through it:
+/// `report.output_dir`, `cache.directory`, `project.root`, include/exclude
+/// (`zentinel check`), `--config`, `--output`, `--input-report`, doctest
+/// `--file`, and `pathEscapesRoot` (docs/CONFIG_SPEC.md, docs/CLI_SPEC.md).
 pub fn isOutsideRoot(path: []const u8) bool {
     return outsideRoot(path);
 }
@@ -305,8 +430,60 @@ pub fn pathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool 
     return isOutsideRoot(path) or outputPathHasSymlink(io, root_dir, path);
 }
 
-// Paths are normalized to forward slashes per docs/CONFIG_SPEC.md.
+/// Read-side containment for the config file and `project.root`. The path must
+/// be inside the root lexically (`isOutsideRoot`), and each symlinked component
+/// must resolve inside the root's real path: an in-root link such as
+/// `zentinel.toml -> ci/zentinel.toml` or `pkg -> packages/core` is followed,
+/// while one that leads outside the root, or that cannot be resolved (dangling,
+/// a loop), is refused. Writes keep the stricter `pathEscapesRoot`, which
+/// refuses every symlinked component (docs/SANDBOX_SECURITY.md).
+pub fn readPathEscapesRoot(io: std.Io, root_dir: std.Io.Dir, path: []const u8) bool {
+    if (isOutsideRoot(path)) return true;
+    if (!outputPathHasSymlink(io, root_dir, path)) return false;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // "." relative to the handle: the process-cwd handle has no path of its own.
+    const root_len = root_dir.realPathFile(io, ".", &root_buf) catch return true;
+    const root_real = root_buf[0..root_len];
+    var start: usize = 0;
+    while (start < path.len) {
+        // The same components `outputPathHasSymlink` checks.
+        const slash = std.mem.findAnyPos(u8, path, start, "/\\") orelse path.len;
+        if (slash > start) {
+            const prefix = path[0..slash];
+            const is_link = if (root_dir.statFile(io, prefix, .{ .follow_symlinks = false })) |st| st.kind == .sym_link else |_| false;
+            if (is_link) {
+                var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const target_len = root_dir.realPathFile(io, prefix, &target_buf) catch return true;
+                if (!isWithinRealPath(root_real, target_buf[0..target_len])) return true;
+            }
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
+/// Whether resolved path `target` is `root` or lies below it.
+fn isWithinRealPath(root: []const u8, target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, root)) return false;
+    if (target.len == root.len) return true;
+    if (root.len > 0 and isSeparator(root[root.len - 1])) return true;
+    return isSeparator(target[root.len]);
+}
+
+fn isSeparator(c: u8) bool {
+    return c == '/' or c == std.Io.Dir.path.sep;
+}
+
+/// Whether `\` separates path components on the platform zentinel runs on.
+const native_backslash_separator = std.Io.Dir.path.sep == '\\';
+
+// Paths are normalized to forward slashes per docs/CONFIG_SPEC.md. A backslash
+// is rewritten only where it is the platform's separator: on POSIX it is an
+// ordinary file-name character, and discovery keeps it in the paths it lists
+// (project_model.normalizeSlashes), so rewriting it here would make a pattern
+// or directory name a file the project does not have.
 fn normalizePath(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
+    if (!native_backslash_separator) return s;
     if (std.mem.findScalar(u8, s, '\\') == null) return s;
     const out = try arena.dupe(u8, s);
     for (out) |*c| {
@@ -315,10 +492,68 @@ fn normalizePath(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
     return out;
 }
 
+/// Canonical form of a project-relative path or glob: forward slashes, no `.`
+/// segments, no empty segments (`./x`, `x//y`, `x/` all become `x`). Returns ""
+/// when nothing but the root itself remains (`.`, `./`, ``). A leading `/` is
+/// preserved so an absolute path is still recognized as outside the root. The
+/// run's cache-skip list and include/exclude matching compare these strings
+/// byte for byte, so two spellings of one directory must not differ.
+fn canonicalPath(arena: std.mem.Allocator, raw: []const u8) Error![]const u8 {
+    const s = try normalizePath(arena, raw);
+    var out: std.ArrayList(u8) = .empty;
+    if (s.len > 0 and s[0] == '/') try out.append(arena, '/');
+    var first = true;
+    var it = std.mem.tokenizeScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (!first) try out.append(arena, '/');
+        try out.appendSlice(arena, seg);
+        first = false;
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn canonicalPaths(arena: std.mem.Allocator, list: []const []const u8) Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, list.len);
+    for (list, 0..) |p, idx| out[idx] = try canonicalPath(arena, p);
+    return out;
+}
+
 fn normalizePaths(arena: std.mem.Allocator, list: []const []const u8) Error![]const []const u8 {
     const out = try arena.alloc([]const u8, list.len);
     for (list, 0..) |p, idx| out[idx] = try normalizePath(arena, p);
     return out;
+}
+
+/// Glob syntax zentinel does not implement. `*` and `**` are the only
+/// wildcards (src/project_model.zig); a pattern using `?`, a character class
+/// or a brace group would be matched literally and silently select nothing.
+fn unsupportedGlobChar(pattern: []const u8) ?u8 {
+    for (pattern) |c| {
+        switch (c) {
+            '?', '[', ']', '{', '}' => return c,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn validatePatterns(arena: std.mem.Allocator, key: []const u8, patterns: []const []const u8, diag: *Diagnostic) Error!void {
+    for (patterns) |pattern| {
+        if (pattern.len == 0) {
+            return fail(diag, .invalid_value, "project", key, "pattern must not be empty or name the project root itself");
+        }
+        if (unsupportedGlobChar(pattern)) |c| {
+            return fail(diag, .invalid_value, "project", key, try arena.print("unsupported glob syntax '{c}' in pattern '{s}': only * and ** are wildcards", .{ c, pattern }));
+        }
+    }
+}
+
+fn hasControlByte(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
 }
 
 fn expandMutators(arena: std.mem.Allocator, enabled: []const []const u8, diag: *Diagnostic) Error![]const []const u8 {
@@ -360,14 +595,51 @@ fn appendUnique(arena: std.mem.Allocator, list: *std.ArrayList([]const u8), name
 
 pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Error!Config {
     var pdiag: toml.Diagnostic = .{};
-    const doc = toml.parse(arena, source, &pdiag) catch {
-        diag.* = .{ .code = .parse_error, .message = pdiag.message, .line = pdiag.line };
-        return error.Invalid;
+    const doc = toml.parse(arena, source, &pdiag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseError => {
+            diag.* = .{ .code = .parse_error, .message = pdiag.message, .line = pdiag.line };
+            return error.Invalid;
+        },
     };
+    return validate(arena, doc, diag) catch |err| {
+        // A validation diagnostic names a section and key; add the line the
+        // file defines it on so every config error points at a location.
+        if (err == error.Invalid and diag.line == 0) diag.line = definitionLine(doc, diag.section, diag.key);
+        return err;
+    };
+}
+
+/// Line of `[section] key` in the parsed file, the section header's line when
+/// only the section is named, or 0 when the file defines neither.
+fn definitionLine(doc: toml.Document, section: []const u8, key: []const u8) usize {
+    if (key.len > 0) {
+        for (doc.entries) |e| {
+            if (std.mem.eql(u8, e.section, section) and std.mem.eql(u8, e.key, key)) return e.line;
+        }
+    }
+    if (section.len > 0) {
+        for (doc.sections) |sec| {
+            if (std.mem.eql(u8, sec.name, section)) return sec.line;
+        }
+    }
+    return 0;
+}
+
+fn validate(arena: std.mem.Allocator, doc: toml.Document, diag: *Diagnostic) Error!Config {
     const look = Lookup{ .doc = doc };
 
-    // Reject unknown sections/keys.
+    // Reject unknown sections/keys. Sections are checked from the headers
+    // themselves, so an unknown table is rejected even when it holds no key.
+    for (doc.sections) |sec| {
+        if (!knownSection(sec.name)) {
+            return fail(diag, .unknown_key, sec.name, "", "unknown config section");
+        }
+    }
     for (doc.entries) |e| {
+        if (e.section.len == 0) {
+            return fail(diag, .unknown_key, "", e.key, "key is outside any [section] table");
+        }
         if (!knownKey(e.section, e.key)) {
             return fail(diag, .unknown_key, e.section, e.key, "unknown config section or key");
         }
@@ -422,7 +694,7 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     for (test_env_passthrough) |name| {
         // A name, never an assignment: the config says WHICH parent variables cross,
         // and the parent holds their values.
-        if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null) {
+        if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null or hasControlByte(name)) {
             return fail(diag, .invalid_value, "test", "env_passthrough", "each entry is an environment variable NAME (non-empty, no '=')");
         }
     }
@@ -449,16 +721,26 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     if (run_jobs < 1) return fail(diag, .invalid_value, "run", "jobs", "worker count must be a positive integer");
 
     // [report]
-    const report_output_dir = try normalizePath(arena, try look.getString("report", "output_dir", "zig-out/zentinel", diag));
-    if (outsideRoot(report_output_dir)) {
+    const report_output_dir_raw = try normalizePath(arena, try look.getString("report", "output_dir", "zig-out/zentinel", diag));
+    if (outsideRoot(report_output_dir_raw)) {
         return fail(diag, .invalid_value, "report", "output_dir", "output directory must stay within the project root");
+    }
+    const report_output_dir = try canonicalPath(arena, report_output_dir_raw);
+    // The project root itself (``, `.`, `./`) is not an artifact directory:
+    // reports would land beside the sources they describe.
+    if (report_output_dir.len == 0) {
+        return fail(diag, .invalid_value, "report", "output_dir", "output directory must name a directory below the project root");
     }
     // The result store writes AND prunes (deletes) entries under
     // `<cache.directory>/results`, so the cache directory gets the same
     // containment rule as the report output directory.
-    const cache_directory = try normalizePath(arena, try look.getString("cache", "directory", ".zig-cache/zentinel", diag));
-    if (outsideRoot(cache_directory)) {
+    const cache_directory_raw = try normalizePath(arena, try look.getString("cache", "directory", ".zig-cache/zentinel", diag));
+    if (outsideRoot(cache_directory_raw)) {
         return fail(diag, .invalid_value, "cache", "directory", "cache directory must stay within the project root");
+    }
+    const cache_directory = try canonicalPath(arena, cache_directory_raw);
+    if (cache_directory.len == 0) {
+        return fail(diag, .invalid_value, "cache", "directory", "cache directory must name a directory below the project root");
     }
     const report_formats = try look.getArray("report", "formats", &.{ "text", "json" }, diag);
     for (report_formats) |fmt| {
@@ -466,6 +748,10 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
             return fail(diag, .invalid_value, "report", "formats", "report format must be text, json, jsonl, or junit");
         }
     }
+    // An explicit `formats = []` asks for no report at all, which `run` cannot
+    // honor (the canonical JSON is always written); reject it like the other
+    // empty-list guards. Omitting `formats` keeps the default.
+    if (report_formats.len == 0) return fail(diag, .invalid_value, "report", "formats", "formats must not be empty");
 
     // [ai]
     const ai_provider = try look.getString("ai", "provider", "disabled", diag);
@@ -478,17 +764,37 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     }
     const ai_context_lines = try look.getInt("ai", "source_context_lines", 4, diag);
     if (ai_context_lines < 0) return fail(diag, .invalid_value, "ai", "source_context_lines", "context lines must not be negative");
+    // Compile every redaction pattern now, with the matcher the AI commands use
+    // (ai/redaction.zig is the single definition of the supported syntax). A
+    // pattern the matcher cannot use would otherwise pass `zentinel check` and
+    // only surface later as a failed AI command; rejecting it here keeps the
+    // privacy control fail-closed and names the offending key.
+    const ai_redact_patterns = try look.getArray("ai", "redact_patterns", &default_redact, diag);
+    for (ai_redact_patterns) |pattern| {
+        _ = redaction.compilePattern(arena, pattern) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.RedactionFailed => return fail(diag, .invalid_value, "ai", "redact_patterns", "unsupported redaction pattern: use an optional (?i) prefix, then letters, digits, _ or -, with [_-]? as the only operator"),
+        };
+    }
 
-    const project_root = try normalizePath(arena, try look.getString("project", "root", ".", diag));
-    if (outsideRoot(project_root)) {
+    const project_root_raw = try normalizePath(arena, try look.getString("project", "root", ".", diag));
+    if (project_root_raw.len == 0) {
+        return fail(diag, .invalid_value, "project", "root", "project root must not be empty; use \".\" for the selected root");
+    }
+    if (outsideRoot(project_root_raw)) {
         return fail(diag, .invalid_value, "project", "root", "project root must stay within the selected root");
     }
+    const project_root_canonical = try canonicalPath(arena, project_root_raw);
+    const project_root: []const u8 = if (project_root_canonical.len == 0) "." else project_root_canonical;
 
     // An explicit `include = []` validates clean but selects no files to mutate;
     // reject it as meaningless intent (omitting `include` keeps the default glob),
     // mirroring the empty-list guards for zig.modes and mutators.enabled.
-    const include = try look.getArray("project", "include", &.{"src/**/*.zig"}, diag);
+    const include = try canonicalPaths(arena, try look.getArray("project", "include", &.{"src/**/*.zig"}, diag));
     if (include.len == 0) return fail(diag, .invalid_value, "project", "include", "include must not be empty");
+    try validatePatterns(arena, "include", include, diag);
+    const exclude = try canonicalPaths(arena, try look.getArray("project", "exclude", &default_exclude, diag));
+    try validatePatterns(arena, "exclude", exclude, diag);
 
     const workspace_siblings = try normalizePaths(arena, try look.getArray("project", "workspace_siblings", &.{}, diag));
     for (workspace_siblings) |entry| {
@@ -498,10 +804,11 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
     }
 
     return Config{
-        .project_name = try look.getString("project", "name", "example", diag),
+        .project_name = try look.getString("project", "name", default_project_name, diag),
+        .project_name_set = look.find("project", "name") != null,
         .project_root = project_root,
-        .include = try normalizePaths(arena, include),
-        .exclude = try normalizePaths(arena, try look.getArray("project", "exclude", &default_exclude, diag)),
+        .include = include,
+        .exclude = exclude,
         .workspace_siblings = workspace_siblings,
         .zig_version = zig_version,
         .zig_modes = zig_modes,
@@ -522,6 +829,6 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Err
         .ai_provider = ai_provider,
         .ai_remote_allowed = ai_remote_allowed,
         .ai_source_context_lines = ai_context_lines,
-        .ai_redact_patterns = try look.getArray("ai", "redact_patterns", &default_redact, diag),
+        .ai_redact_patterns = ai_redact_patterns,
     };
 }

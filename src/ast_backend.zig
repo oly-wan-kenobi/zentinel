@@ -11,9 +11,12 @@
 //     (0.17 replaced the bare `Mode` argument with `ParseOptions{ recover, mode }`;
 //     `recover` keeps its default `true` so diagnostics match 0.16 behavior)
 //   - Ast.deinit(gpa); Ast.source: [:0]const u8; Ast.errors: []const Ast.Error
-//   - Ast.errorOffset(Error) u32; Ast.Error.tag (@tagName for a stable label)
+//   - Ast.errorOffset(Error) u32 (offset within the error's token; add
+//     Ast.tokenStart(Error.token) for a file offset); Ast.Error.tag (@tagName
+//     for a stable label)
 //   - Ast.nodes: MultiArrayList(Node).Slice; nodes.items(.tag) -> []Node.Tag
 const std = @import("std");
+const builtin = @import("builtin");
 const source_map = @import("source_map.zig");
 const mutant = @import("mutant.zig");
 
@@ -35,6 +38,10 @@ pub const Parsed = struct {
     file: []u8,
     diags: []Diagnostic,
     gpa: std.mem.Allocator,
+    /// The source's expression depth bound (`scanDepth`); 0 for a refused file.
+    /// Lowering the tree needs as much stack as parsing it: pass this to
+    /// `runOnLargeStack`.
+    depth_bound: u32 = 0,
 
     pub fn ok(self: Parsed) bool {
         return self.diags.len == 0;
@@ -70,22 +77,273 @@ pub const Parsed = struct {
     }
 };
 
+/// Deepest `(` / `[` / `{` nesting a source file may have. `std.zig.Ast.parse`
+/// (and AstGen after it) recurse once per nesting level. Real Zig nests a few
+/// dozen levels; 256 leaves a wide margin and keeps the bracket stack of
+/// `depthLimitHit` small.
+pub const max_nesting_depth = 256;
+
+/// Largest expression depth bound (`scanDepth`) a source file may have.
+/// The parser, AstRlAnnotate and AstGen recurse once per level of an
+/// expression (`a + a + ... + a`, `!!...!a`, `if (c) x else if ...`), so a
+/// long enough chain overflows any stack. Parsing and lowering run on a thread
+/// whose stack grows with the bound (`stackSizeFor`); a deeper file is refused
+/// with `expression_too_deep` before it reaches the parser. `zig ast-check`
+/// itself overflows its stack near 16,000 chained operators, so no file the
+/// compiler accepts comes close to this limit.
+pub const max_expression_depth = 32 * 1024;
+
+/// Stack reserved per level of the expression depth bound. The costliest level
+/// measured, one link of an `orelse` or `catch` chain parsed and lowered,
+/// takes about 15 KiB in a Debug build and 7 KiB in ReleaseSafe; 32 KiB leaves
+/// a 2x margin in Debug.
+pub const stack_per_level: usize = 32 * 1024;
+
+/// Stack of the parse-and-lower thread before any per-level share: the
+/// default thread stack size.
+const base_stack_size: usize = 16 * 1024 * 1024;
+
+/// Largest depth bound that is lowered on the caller's own stack when the
+/// thread cannot be started: 256 levels fit an 8 MiB stack with room to spare
+/// in a Debug build.
+const max_depth_on_caller_stack = 256;
+
+/// Stack size of the thread that parses and lowers a file with expression
+/// depth bound `depth_bound`: 16 MiB plus `stack_per_level` per level, about
+/// 1 GiB at `max_expression_depth`. Only the pages a file actually uses are
+/// touched; ordinary code stays near the base.
+pub fn stackSizeFor(depth_bound: u32) usize {
+    return base_stack_size + @as(usize, @min(depth_bound, max_expression_depth)) * stack_per_level;
+}
+
+/// Why a file is refused before parsing, and where.
+pub const DepthLimitHit = struct {
+    offset: u32,
+    /// `nesting_too_deep` (brackets, `max_nesting_depth`) or
+    /// `expression_too_deep` (`max_expression_depth`).
+    message: []const u8,
+};
+
+/// Result of `scanDepth`: the first limit `source` exceeds, or its depth bound.
+pub const DepthScan = union(enum) {
+    hit: DepthLimitHit,
+    bound: u32,
+};
+
+/// The first point at which `source` exceeds the bracket limit or the
+/// expression depth limit, or null. See `scanDepth`.
+pub fn depthLimitHit(source: [:0]const u8) ?DepthLimitHit {
+    return switch (scanDepth(source)) {
+        .hit => |hit| hit,
+        .bound => null,
+    };
+}
+
+/// The expression depth bound of `source`, or `max_expression_depth + 1` for a
+/// file over either limit. See `scanDepth`.
+pub fn depthBound(source: [:0]const u8) u32 {
+    return switch (scanDepth(source)) {
+        .hit => max_expression_depth + 1,
+        .bound => |bound| bound,
+    };
+}
+
+/// Scan `source` once for the bracket limit and the expression depth limit.
+/// Token-based, so brackets and operators in string literals and comments do
+/// not count. Iterative: safe on any input.
+///
+/// The expression depth bound is an upper bound on the AST depth computed from
+/// tokens alone, before anything recursive runs. Every token that can be the
+/// main token of a node with operands counts one level: operators, keywords,
+/// `.`, and each opening bracket (a call, index, group, block or initializer).
+/// Identifiers, literals, separators and closing brackets count nothing. A
+/// bracket's contents are a frame of their own whose depth adds to the
+/// enclosing count; inside a frame, `;` and `,` end one element or statement
+/// and start the next at zero, except for the `,` of a capture `|x, i|`. The
+/// bound of a file is the largest sum along any chain of frames. A long
+/// operator chain counts one per operator; a 100,000-element table counts
+/// almost nothing, since its commas separate siblings.
+pub fn scanDepth(source: [:0]const u8) DepthScan {
+    const Frame = struct {
+        /// Counted tokens of the current element.
+        count: u32 = 0,
+        /// Deepest bracket frame inside the current element, plus one.
+        child: u32 = 0,
+        /// Deepest finished element of this frame.
+        max: u32 = 0,
+        /// Byte offset of the current element's first token.
+        start: ?u32 = null,
+        /// A `(` right after `if` / `while` / `for`: a capture may follow it.
+        condition: bool = false,
+        /// Inside a `|...|` capture, where `,` does not end the element.
+        capture: bool = false,
+
+        fn endElement(f: *@This()) void {
+            f.max = @max(f.max, f.count + f.child);
+            f.count = 0;
+            f.child = 0;
+            f.start = null;
+            f.capture = false;
+        }
+    };
+    var frames: [max_nesting_depth + 1]Frame = undefined;
+    var top: usize = 0;
+    frames[0] = .{};
+    // Counted tokens of every enclosing element, plus one per open bracket.
+    var outer: u32 = 0;
+    var bound: u32 = 0;
+    var prev: std.zig.Token.Tag = .invalid;
+    var closed_condition = false;
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) {
+        const token = tokenizer.next();
+        const offset: u32 = @intCast(token.loc.start);
+        const f = &frames[top];
+        var closes_condition = false;
+        switch (token.tag) {
+            .eof => return .{ .bound = bound },
+            .l_paren, .l_bracket, .l_brace => {
+                if (top == max_nesting_depth) return .{ .hit = .{ .offset = offset, .message = "nesting_too_deep" } };
+                if (f.start == null) f.start = offset;
+                f.count += 1;
+                outer += f.count + 1;
+                top += 1;
+                frames[top] = .{ .condition = token.tag == .l_paren and switch (prev) {
+                    .keyword_if, .keyword_while, .keyword_for => true,
+                    else => false,
+                } };
+            },
+            .r_paren, .r_bracket, .r_brace => if (top > 0) {
+                const inner = frames[top];
+                top -= 1;
+                const parent = &frames[top];
+                outer -= parent.count + 1;
+                parent.child = @max(parent.child, @max(inner.max, inner.count + inner.child) + 1);
+                closes_condition = inner.condition;
+            },
+            .semicolon => f.endElement(),
+            .comma => if (!f.capture) f.endElement(),
+            .identifier,
+            .number_literal,
+            .char_literal,
+            .string_literal,
+            .multiline_string_literal_line,
+            .doc_comment,
+            .container_doc_comment,
+            => if (f.start == null) {
+                f.start = offset;
+            },
+            else => {
+                if (f.start == null) f.start = offset;
+                if (token.tag == .pipe and f.capture) {
+                    f.capture = false;
+                } else if (token.tag == .pipe and opensCapture(prev, closed_condition)) {
+                    f.capture = true;
+                } else {
+                    f.count += 1;
+                }
+            },
+        }
+        // The depth of the current element so far is a lower bound of the
+        // file's final bound, and the final bound is the largest of them.
+        const g = &frames[top];
+        bound = @max(bound, outer + g.count + g.child);
+        if (bound > max_expression_depth) {
+            return .{ .hit = .{ .offset = g.start orelse offset, .message = "expression_too_deep" } };
+        }
+        closed_condition = closes_condition;
+        prev = token.tag;
+    }
+}
+
+/// Whether a `|` after `prev` opens a capture (`catch |e|`, `=> |v, i|`,
+/// `else |e|`, `errdefer |e|`, `if (x) |v|`) rather than being a bitwise or.
+fn opensCapture(prev: std.zig.Token.Tag, after_condition: bool) bool {
+    return switch (prev) {
+        .equal_angle_bracket_right, .keyword_catch, .keyword_else, .keyword_errdefer => true,
+        .r_paren => after_condition,
+        else => false,
+    };
+}
+
+fn ReturnOf(comptime function: anytype) type {
+    return @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+}
+
+/// Call `function` with `args` on a thread with `stackSizeFor(depth_bound)`
+/// bytes of stack and return its result: the parser and AstGen recurse once
+/// per expression level, and the caller's stack (8 MiB on a typical main
+/// thread) holds only a few hundred levels in a Debug build. `depth_bound` is
+/// the input's `scanDepth` bound; when the thread cannot be started, an input
+/// shallow enough for the caller's stack is handled there and a deeper one is
+/// `error.OutOfMemory`, so the result never depends on where it ran.
+pub fn runOnLargeStack(depth_bound: u32, comptime function: anytype, args: anytype) ReturnOf(function) {
+    if (builtin.single_threaded) {
+        if (depth_bound > max_depth_on_caller_stack) return error.OutOfMemory;
+        return @call(.auto, function, args);
+    }
+    const Context = struct {
+        args: @TypeOf(args),
+        result: ReturnOf(function) = undefined,
+
+        fn run(ctx: *@This()) void {
+            ctx.result = @call(.auto, function, ctx.args);
+        }
+    };
+    var ctx: Context = .{ .args = args };
+    const thread = std.Thread.spawn(.{ .stack_size = stackSizeFor(depth_bound) }, Context.run, .{&ctx}) catch {
+        if (depth_bound > max_depth_on_caller_stack) return error.OutOfMemory;
+        return @call(.auto, function, args);
+    };
+    thread.join();
+    return ctx.result;
+}
+
+fn parseTree(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!std.zig.Ast {
+    return std.zig.Ast.parse(gpa, source, .{ .mode = .zig });
+}
+
 /// Parse Zig `source` for project-relative `file`. The adapter owns a
 /// null-terminated copy of the source that the returned tree references.
+/// A file over `max_nesting_depth` or `max_expression_depth` is not handed to
+/// the parser: the result has the single diagnostic `nesting_too_deep` or
+/// `expression_too_deep` and an empty tree. Parsing runs on a large stack
+/// (`runOnLargeStack`).
 pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Parsed {
     const owned_source = try gpa.dupeSentinel(u8, source, 0);
     errdefer gpa.free(owned_source);
     const file_owned = try gpa.dupe(u8, file);
     errdefer gpa.free(file_owned);
 
-    var tree = try std.zig.Ast.parse(gpa, owned_source, .{ .mode = .zig });
+    const bound = switch (scanDepth(owned_source)) {
+        .bound => |bound| bound,
+        .hit => |hit| {
+            var empty_tree = try std.zig.Ast.parse(gpa, "", .{ .mode = .zig });
+            errdefer empty_tree.deinit(gpa);
+            const pos = source_map.locate(owned_source, hit.offset) orelse source_map.Position{ .line = 1, .column = 1 };
+            const diags = try gpa.alloc(Diagnostic, 1);
+            diags[0] = .{
+                .file = file_owned,
+                .byte_offset = hit.offset,
+                .line = pos.line,
+                .column = pos.column,
+                .message = hit.message,
+            };
+            return .{ .tree = empty_tree, .owned_source = owned_source, .file = file_owned, .diags = diags, .gpa = gpa };
+        },
+    };
+
+    var tree = try runOnLargeStack(bound, parseTree, .{ gpa, owned_source });
     errdefer tree.deinit(gpa);
 
     var diags: std.ArrayList(Diagnostic) = .empty;
     errdefer diags.deinit(gpa);
     for (tree.errors) |parse_error| {
         if (parse_error.is_note) continue; // primary errors carry the location
-        const offset = tree.errorOffset(parse_error);
+        // `errorOffset` is relative to the error's token (non-zero only when
+        // the error sits just after the previous token), so the file offset is
+        // the token's start plus it.
+        const offset = tree.tokenStart(parse_error.token) + tree.errorOffset(parse_error);
         const pos = source_map.locate(owned_source, offset) orelse source_map.Position{ .line = 1, .column = 1 };
         try diags.append(gpa, .{
             .file = file_owned,
@@ -103,7 +361,73 @@ pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8) !Pars
         .file = file_owned,
         .diags = diags_owned,
         .gpa = gpa,
+        .depth_bound = bound,
     };
+}
+
+/// Whether tokens `first` through `last` of `tree` are exactly the tokens of
+/// `canonical`, once any parentheses wrapping the whole range are dropped.
+/// Comments and whitespace are not tokens, so `( // why` + newline +
+/// `unreachable)` spells `unreachable` and `errdefer { // none }` spells
+/// `errdefer {}`. Mutators use this to skip a site that already is their
+/// replacement: re-mutating it would emit a mutant that changes nothing.
+pub fn tokensSpell(tree: std.zig.Ast, first: std.zig.Ast.TokenIndex, last: std.zig.Ast.TokenIndex, canonical: [:0]const u8) bool {
+    const tags = tree.tokens.items(.tag);
+    var lo = first;
+    var hi = last;
+    while (lo < hi and tags[lo] == .l_paren and tags[hi] == .r_paren and parenMatches(tags, lo, hi)) {
+        lo += 1;
+        hi -= 1;
+    }
+    var tokenizer = std.zig.Tokenizer.init(canonical);
+    var t = lo;
+    while (true) : (t += 1) {
+        const want = tokenizer.next();
+        if (want.tag == .eof) return t == hi + 1;
+        if (t > hi or tags[t] != want.tag) return false;
+        if (!std.mem.eql(u8, tree.tokenSlice(t), canonical[want.loc.start..want.loc.end])) return false;
+    }
+}
+
+/// Whether the `(` at token `open` is closed by the `)` at token `close`.
+fn parenMatches(tags: []const std.zig.Token.Tag, open: u32, close: u32) bool {
+    var depth: u32 = 0;
+    var t = open;
+    while (t <= close) : (t += 1) {
+        switch (tags[t]) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) return t == close;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn isIdentifierByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The expression `expr` as a replacement for the source bytes `[start, end)`:
+/// parenthesized where it would otherwise fuse with a neighbouring keyword or
+/// name into one token. In code that never went through `zig fmt`,
+/// `(x)orelse(0)` must become `(x)orelse(unreachable)`: `(x)orelseunreachable`
+/// is one identifier, and a space would leave `orelse` with whitespace on one
+/// side only, which Zig rejects.
+pub fn separatedExpression(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    start: usize,
+    end: usize,
+    expr: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (expr.len == 0) return expr;
+    const fuses_before = start > 0 and isIdentifierByte(source[start - 1]) and isIdentifierByte(expr[0]);
+    const fuses_after = end < source.len and isIdentifierByte(source[end]) and isIdentifierByte(expr[expr.len - 1]);
+    if (!fuses_before and !fuses_after) return expr;
+    return std.mem.concat(arena, u8, &.{ "(", expr, ")" });
 }
 
 /// A candidate is a shared mutant whose durable id is assigned during collection.

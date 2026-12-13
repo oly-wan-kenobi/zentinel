@@ -135,21 +135,28 @@
           }
         },
         "mutation": {
-          "comment": "Optional additive task-061 extension. Present only for case.kind = \"mutation\" entries; absent for ordinary doctest cases so existing reports are unchanged.",
+          "comment": "Optional additive task-061 extension. Present only for mutation-aware entries (case.kind = \"mutation\" with a dm_ id); absent for ordinary doctest cases so existing reports are unchanged.",
           "$ref": "#/$defs/case_mutation"
         }
       },
       "allOf": [
         {
-          "if": { "properties": { "kind": { "const": "mutation" } }, "required": ["kind"] },
+          "comment": "A mutation-aware entry is kind = \"mutation\" with a dm_ id; it requires the mutation object and uses the mutation statuses. Every other entry is an ordinary doctest case: ordinary statuses, no mutation object. That includes a `zig before` + `zig after` example, which is kind = \"mutation\" but keeps its dt_ id.",
+          "if": {
+            "properties": {
+              "kind": { "const": "mutation" },
+              "id": { "pattern": "^dm_[0-9a-hjkmnp-tv-z]{26}$" }
+            },
+            "required": ["kind", "id"]
+          },
           "then": {
             "required": ["mutation"],
             "properties": {
-              "id": { "pattern": "^dm_[0-9a-hjkmnp-tv-z]{26}$" },
               "status": { "enum": ["killed", "survived", "compile_error", "compiler_crash", "timeout", "skipped", "invalid"] }
             }
           },
           "else": {
+            "not": { "required": ["mutation"] },
             "properties": {
               "status": { "enum": ["passed", "failed", "compile_error", "expected_compile_error", "timeout", "skipped", "invalid"] }
             }
