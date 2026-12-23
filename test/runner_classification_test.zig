@@ -446,3 +446,39 @@ test "a diagnostic-shaped line of a failing test that the build runner prints un
         \\
     ), .failed, .test_failure);
 }
+
+test "regression: a script's own `N/M` line does not hide the compile error after it" {
+    // `1/2 building the tests` used to open a test binary's output region, so
+    // the compile error counted as something a test printed: a kill.
+    const compile_error =
+        \\src/a.zig:3:5: error: expected type 'u8', found 'bool'
+        \\error: 1 compilation errors
+        \\failed command: zig test
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "1/2 building the tests\n", "1/2 building the tests...\n", "2/2 a.test_x...\n", "1/2 .test.x...\n", "1/2 \n" }) |line| {
+        const text = try std.mem.concat(arena.allocator(), u8, &.{ line, compile_error });
+        try expectVerdict("sh test.sh", exited(1, text), .failed, .compile_error);
+    }
+}
+
+test "every form of the test runner's progress line starts a test binary's output" {
+    // A named test, one in a container, an unnamed one, a decltest, and a name
+    // that holds the `...` that ends the line.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "main.test.adds two", "main.S.test.in struct", "main.test_0", "main.decltest.add", "sub dir/main.test.a...b" }) |name| {
+        const text = try arena.allocator().print(
+            \\1/1 {s}...input rejected:
+            \\src/input.zig:1:1: error: expected identifier
+            \\FAIL (TestUnexpectedResult)
+            \\0 passed; 0 skipped; 1 failed.
+            \\error: the following test command failed with exit code 1:
+            \\.zig-cache/o/0123456789abcdef0123456789abcdef/test --seed=0x1
+            \\
+        , .{name});
+        try expectVerdict("sh test.sh", exited(1, text), .failed, .test_failure);
+    }
+}

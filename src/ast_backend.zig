@@ -159,10 +159,13 @@ pub fn depthBound(source: [:0]const u8) u32 {
 /// Identifiers, literals, separators and closing brackets count nothing. A
 /// bracket's contents are a frame of their own whose depth adds to the
 /// enclosing count; inside a frame, `;` and `,` end one element or statement
-/// and start the next at zero, except for the `,` of a capture `|x, i|`. The
-/// bound of a file is the largest sum along any chain of frames. A long
-/// operator chain counts one per operator; a 100,000-element table counts
-/// almost nothing, since its commas separate siblings.
+/// and start the next at zero, except for the `,` of a capture `|x, i|`. So does
+/// a `}` followed by a token that cannot continue what the brace closed
+/// (`startsElement`): functions, tests and block statements end without a
+/// separator. The bound of a file is the largest sum along any chain of frames.
+/// A long operator chain counts one per operator; a 100,000-element table or a
+/// file of 100,000 functions counts almost nothing, since its elements are
+/// siblings.
 pub fn scanDepth(source: [:0]const u8) DepthScan {
     const Frame = struct {
         /// Counted tokens of the current element.
@@ -199,6 +202,7 @@ pub fn scanDepth(source: [:0]const u8) DepthScan {
         const token = tokenizer.next();
         const offset: u32 = @intCast(token.loc.start);
         const f = &frames[top];
+        if (prev == .r_brace and startsElement(token.tag)) f.endElement();
         var closes_condition = false;
         switch (token.tag) {
             .eof => return .{ .bound = bound },
@@ -256,6 +260,58 @@ pub fn scanDepth(source: [:0]const u8) DepthScan {
     }
 }
 
+/// Whether `tag` right after a `}` begins the next declaration, field or
+/// statement. Only tokens that can never continue the expression, type or
+/// statement the brace belongs to: no `else`, `catch`, `orelse`, `and`, `or`, no
+/// operator or type modifier, and none of `.` `(` `[` `{`, which may go either
+/// way. Those are still counted as one element, so the bound stays an upper one.
+fn startsElement(tag: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .identifier,
+        .builtin,
+        .number_literal,
+        .char_literal,
+        .string_literal,
+        .multiline_string_literal_line,
+        .doc_comment,
+        .container_doc_comment,
+        .keyword_asm,
+        .keyword_break,
+        .keyword_comptime,
+        .keyword_const,
+        .keyword_continue,
+        .keyword_defer,
+        .keyword_enum,
+        .keyword_errdefer,
+        .keyword_error,
+        .keyword_export,
+        .keyword_extern,
+        .keyword_fn,
+        .keyword_for,
+        .keyword_if,
+        .keyword_inline,
+        .keyword_noinline,
+        .keyword_nosuspend,
+        .keyword_opaque,
+        .keyword_packed,
+        .keyword_pub,
+        .keyword_resume,
+        .keyword_return,
+        .keyword_struct,
+        .keyword_suspend,
+        .keyword_switch,
+        .keyword_test,
+        .keyword_threadlocal,
+        .keyword_try,
+        .keyword_union,
+        .keyword_unreachable,
+        .keyword_var,
+        .keyword_while,
+        => true,
+        else => false,
+    };
+}
+
 /// Whether a `|` after `prev` opens a capture (`catch |e|`, `=> |v, i|`,
 /// `else |e|`, `errdefer |e|`, `if (x) |v|`) rather than being a bitwise or.
 fn opensCapture(prev: std.zig.Token.Tag, after_condition: bool) bool {
@@ -301,6 +357,16 @@ pub fn runOnLargeStack(depth_bound: u32, comptime function: anytype, args: anyty
 
 fn parseTree(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!std.zig.Ast {
     return std.zig.Ast.parse(gpa, source, .{ .mode = .zig });
+}
+
+/// The tree of `source`, parsed on a large stack, or null for a file over
+/// `max_nesting_depth` or `max_expression_depth`, which the parser may not
+/// survive. The tree references `source`.
+pub fn parseWithinLimits(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!?std.zig.Ast {
+    return switch (scanDepth(source)) {
+        .hit => null,
+        .bound => |bound| try runOnLargeStack(bound, parseTree, .{ gpa, source }),
+    };
 }
 
 /// Parse Zig `source` for project-relative `file`. The adapter owns a

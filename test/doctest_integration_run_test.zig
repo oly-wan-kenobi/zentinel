@@ -309,8 +309,13 @@ test "a run removes only its own workspaces" {
     ;
     var proj = try writeProject(io, tmp, "one.md", doc, a);
     defer proj.close(io);
-    // A concurrent run's workspace, as this run would see it.
-    const other = ".zig-cache/zentinel/doctest/doctest_run_other";
+    // A concurrent run's workspace, as this run would see it: its container is
+    // locked by the process that owns it, here this one.
+    const parent = zentinel.doctest.workspace.root;
+    const other = parent ++ "/doctest_run_other";
+    var container = try zentinel.worker_pool.RunContainer.acquire(io, a, proj, parent, "doctest_run_other");
+    defer _ = container.release(io, proj);
+    if (container.lock == null) return error.SkipZigTest; // no file locks on this filesystem
     try proj.createDirPath(io, other ++ "/case/src");
     try proj.writeFile(io, .{ .sub_path = other ++ "/case/src/doctest.zig", .data = "// in use\n" });
     var env = try childEnv(a, null);
@@ -318,16 +323,55 @@ test "a run removes only its own workspaces" {
     const result = try runDoctest(a, io, proj, &env, &.{ "--file", "docs/one.md", "--format", "json" });
     try expectExit(result, 0);
     try expect(exists(io, proj, other ++ "/case/src/doctest.zig"));
-    // This run's own container is gone: the other run's is the only entry left.
+    // This run's own container is gone: only the other run's is left.
     var root = try proj.openDir(io, ".zig-cache/zentinel/doctest", .{ .iterate = true });
     defer root.close(io);
     var it = root.iterate();
     var entries: usize = 0;
     while (try it.next(io)) |entry| {
-        try expectEqualStrings("doctest_run_other", entry.name);
+        try expect(std.mem.startsWith(u8, entry.name, "doctest_run_other"));
         entries += 1;
     }
-    try expectEqual(@as(usize, 1), entries);
+    try expectEqual(@as(usize, 2), entries); // the container and its lock file
+}
+
+test "regression: a doctest run removes what an interrupted doctest run left behind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var proj = try writeProject(io, tmp, "one.md", "# One case\n\n```zig\npub const answer: u8 = 42;\n```\n", a);
+    defer proj.close(io);
+    var env = try childEnv(a, null);
+    const parent = zentinel.doctest.workspace.root;
+
+    // Ended by a signal: the lock file is there and no process holds it. Such a
+    // directory, a whole project copy for a CLI example, used to stay for good.
+    var stale = try zentinel.worker_pool.RunContainer.acquire(io, a, proj, parent, "doctest_run_stale");
+    if (stale.lock == null) return error.SkipZigTest; // no file locks on this filesystem
+    try proj.createDirPath(io, parent ++ "/doctest_run_stale/case/src");
+    stale.lock.?.close(io);
+    stale.lock = null;
+    // Left by a zentinel that did not lock its container yet.
+    try proj.createDirPath(io, parent ++ "/doctest_run_old/case/src");
+    // Not a doctest run's.
+    try proj.createDirPath(io, parent ++ "/notes");
+
+    for ([_][]const []const u8{ &.{ "--file", "docs/one.md" }, &.{ "--mutate", "--file", "docs/one.md" } }) |args| {
+        try expectExit(try runDoctest(a, io, proj, &env, args), 0);
+        try expect(!exists(io, proj, parent ++ "/doctest_run_stale"));
+        try expect(!exists(io, proj, parent ++ "/doctest_run_stale.lock"));
+        try expect(!exists(io, proj, parent ++ "/doctest_run_old"));
+        try expect(exists(io, proj, parent ++ "/notes"));
+        var root = try proj.openDir(io, parent, .{ .iterate = true });
+        defer root.close(io);
+        var it = root.iterate();
+        while (try it.next(io)) |entry| try expectEqualStrings("notes", entry.name);
+        try proj.createDirPath(io, parent ++ "/doctest_run_old/case/src");
+    }
 }
 
 test "a CLI doctest cannot modify the project it documents" {

@@ -268,14 +268,14 @@ test "regression: the stale-workspace sweep keeps a live run's container and rem
 
     // A run in progress: its container is locked (another zentinel process in
     // the same project, in practice).
-    var live = try wp.RunContainer.acquire(io, a, tmp.dir, "run_live0000000000000000");
+    var live = try wp.RunContainer.acquire(io, a, tmp.dir, parent, "run_live0000000000000000");
     if (live.lock == null) return error.SkipZigTest; // no file locks on this filesystem
     try tmp.dir.createDirPath(io, parent ++ "/run_live0000000000000000/baseline");
     try tmp.dir.writeFile(io, .{ .sub_path = parent ++ "/run_live0000000000000000/baseline/main.zig", .data = "x" });
 
     // A run that ended without cleaning up (SIGKILL, a crash): the lock file is
     // there, but no process holds it any more.
-    var stale = try wp.RunContainer.acquire(io, a, tmp.dir, "run_stale000000000000000");
+    var stale = try wp.RunContainer.acquire(io, a, tmp.dir, parent, "run_stale000000000000000");
     try tmp.dir.createDirPath(io, parent ++ "/run_stale000000000000000/baseline");
     stale.lock.?.close(io);
     stale.lock = null;
@@ -287,7 +287,7 @@ test "regression: the stale-workspace sweep keeps a live run's container and rem
     try tmp.dir.createDirPath(io, parent ++ "/keep_me");
     try tmp.dir.writeFile(io, .{ .sub_path = parent ++ "/run_not_a_dir", .data = "x" });
 
-    wp.sweepStaleRunContainers(io, a, tmp.dir, "run_current0000000000000");
+    wp.sweepStaleRunContainers(io, a, tmp.dir, parent, "run_", "run_current0000000000000");
 
     // The live run's workspaces are intact; previously the sweep deleted every
     // `run_*` directory but the current one, so a concurrent run lost its

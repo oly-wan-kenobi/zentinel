@@ -1366,6 +1366,99 @@ test "regression: SIGTERM to zentinel gives the running command SIGTERM first an
     return error.DescendantSurvivedTerm;
 }
 
+// The handler runs on one thread and waits for the running commands to exit; the
+// workers of a `--jobs` run used to go on meanwhile. They reported the commands
+// the signal had ended as `killed` and started the next ones, which never saw
+// SIGTERM, only the final SIGKILL.
+test "regression: an interrupted run with several jobs starts no further command and reports no false result" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Six mutants for two workers.
+    try tmp.dir.writeFile(io, .{ .sub_path = "calc.zig", .data = "pub fn f(a: i32, b: i32) i32 {\n    return a + b + a + b + a + b + a;\n}\n" });
+    const baseline = try absTmpPath(a, tmp, "baseline");
+    const log = try absTmpPath(a, tmp, "log");
+    // The first command is the baseline and passes. Every later one runs until
+    // SIGTERM, on which it exits 1, like a failing test. It ends by itself after
+    // about 30 s, so a broken build fails here instead of leaving it behind.
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.sh", .data = try std.fmt.allocPrint(a,
+        \\mkdir "{s}" 2>/dev/null && exit 0
+        \\trap 'exit 1' TERM
+        \\echo start >> "{s}"
+        \\i=0
+        \\while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+        \\
+    , .{ baseline, log }) });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zentinel.toml",
+        .data = "[project]\nname = \"p\"\ninclude = [\"calc.zig\"]\n\n[mutators]\nenabled = [\"arithmetic_add_sub\"]\n\n[test]\ncommands = [\"sh t.sh\"]\ntimeout_ms = 120000\n",
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec \"$1\" run --jobs 2 2>err.txt", "sh", try exePath(a) },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) {
+        std.posix.kill(child.id.?, .KILL) catch {};
+        _ = child.wait(io) catch {};
+    };
+
+    // Both workers are running a command.
+    var waited: u32 = 0;
+    while (true) : (waited += 50) {
+        if (waited >= 20_000) return error.CommandsNeverStarted;
+        const seen = tmp.dir.readFileAlloc(io, "log", a, .limited(4096)) catch "";
+        if (std.mem.count(u8, seen, "start\n") == 2) break;
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    try std.posix.kill(child.id.?, .TERM);
+    const term = try child.wait(io);
+    reaped = true;
+    try std.testing.expect(term == .signal and term.signal == .TERM);
+
+    const started = try tmp.dir.readFileAlloc(io, "log", a, .limited(4096));
+    try expectEqualStrings("start\nstart\n", started);
+    const err = try tmp.dir.readFileAlloc(io, "err.txt", a, .limited(1 << 16));
+    try expect(std.mem.find(u8, err, "killed") == null);
+}
+
+// On Linux zentinel adopts what escapes a command's process group and ends it. A
+// process that a wrapper starts before it `exec`s zentinel is zentinel's child
+// too, and it was ended with the first command.
+test "regression: a background process of the wrapper that execs zentinel is left alone" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ "sh", "-c", "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > pid; exec \"$1\" version", "sh", try exePath(a) },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = read_limit,
+        .stderr_limit = read_limit,
+    });
+    const raw = try tmp.dir.readFileAlloc(io, "pid", a, .limited(64));
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    defer std.posix.kill(pid, .KILL) catch {};
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    // `version` ran one command (`zig version`), after which nothing else runs.
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
+}
+
 // A doctest can run zentinel itself as its command. When that command times
 // out, the outer zentinel tears it down; the nested zentinel must get to end its
 // own children's process groups, which the outer group signal does not reach.

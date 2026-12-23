@@ -59,6 +59,22 @@ test "case.parseRef splits file, line, and label for a path containing a colon" 
     try expectEqual(@as(?dcase.Ref, null), dcase.parseRef("docs/x.md"));
 }
 
+test "regression: a label of digits only is a label, not the line" {
+    // Labels match ^[a-z0-9][a-z0-9_-]*$, so `34` is one. The ref used to be
+    // read as line 34 of a file named `docs/x.md:3`.
+    const r = dcase.parseRef("docs/x.md:3:34").?;
+    try expectEqualStrings("docs/x.md", r.file);
+    try expectEqual(@as(u32, 3), r.line);
+    try expectEqualStrings("34", r.label.?);
+    // The other reading stays available for a file whose name ends that way.
+    const other = dcase.unlabeledRef("docs/x.md:3:34").?;
+    try expectEqualStrings("docs/x.md:3", other.file);
+    try expectEqual(@as(u32, 34), other.line);
+    try expectEqual(@as(?[]const u8, null), other.label);
+    // No file name is left for the labeled reading of `:3:34`.
+    try expectEqualStrings(":3", dcase.parseRef(":3:34").?.file);
+}
+
 test "mutator_doctest.lineOfRef delegates to the shared helper (same results)" {
     const md = zentinel.doctest.mutator_doctest;
     try expectEqual(dcase.lineOfRef("docs/x.md:42"), md.lineOfRef("docs/x.md:42"));
@@ -158,4 +174,26 @@ test "[C10] --case file:line:label resolves the case only when the label matches
     const by_bare = try runWith(a, .{ .file = labeled_fixture, .case_ref = bare_ref });
     try expectEqual(@as(usize, 1), by_bare.report.cases.len);
     try expectEqualStrings(beta.?.id, by_bare.report.cases[0].id);
+}
+
+test "regression: --case selects a case whose label is a number" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src = "# T\n\n```zig test case:34\ntest \"a\" {}\n```\n\n```zig test case:35\ntest \"b\" {}\n```\n";
+    const all = try dc.run(a, .{ .file = "docs/x.md" }, "docs/x.md", src, obs(), deps());
+    try expectEqual(@as(usize, 2), all.report.cases.len);
+    try expectEqualStrings("docs/x.md:3:34", all.report.cases[0].source_ref);
+    // The ref the report prints used to be CaseNotFound.
+    const one = try dc.run(a, .{ .file = "docs/x.md", .case_ref = "docs/x.md:3:34" }, "docs/x.md", src, obs(), deps());
+    try expectEqual(@as(usize, 1), one.report.cases.len);
+    try expectEqualStrings(all.report.cases[0].id, one.report.cases[0].id);
+    // Another case's number does not select this one.
+    try std.testing.expectError(error.CaseNotFound, dc.run(a, .{ .file = "docs/x.md", .case_ref = "docs/x.md:3:35" }, "docs/x.md", src, obs(), deps()));
+
+    // `docs/x.md:7` is also a file name: its line 3 is still selected by ref.
+    const odd = "docs/x.md:7";
+    const picked = try dc.run(a, .{ .file = odd, .case_ref = "docs/x.md:7:3" }, odd, src, obs(), deps());
+    try expectEqual(@as(usize, 1), picked.report.cases.len);
 }

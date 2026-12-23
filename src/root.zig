@@ -803,8 +803,8 @@ fn dispatchInit(rest: []const []const u8, config_exists: bool) Outcome {
             if (name != null) return initUsage(arg, duplicate_option_reason);
             i += 1;
             if (i >= rest.len or isOption(rest[i])) return initUsage("--name", missing_value_reason);
-            // A name the TOML writer cannot represent (empty, or carrying a
-            // control byte) is rejected; `"` and `\` are escaped on write.
+            // A name the TOML writer cannot represent is rejected: empty, or
+            // holding a double quote or a control byte. A `\` is escaped on write.
             if (!projectNameEmbeddable(rest[i])) return initUsage("--name", "must be non-empty and contain no double quote or control character");
             name = rest[i];
         } else if (eq(arg, "--test-command")) {

@@ -70,17 +70,31 @@ fn isDigits(s: []const u8) bool {
 /// Split a ref into file, line, and optional label, or null when it has no
 /// `:line` component. An out-of-range / overlong line number resolves to line 0
 /// -- which matches no real 1-based anchor -- rather than overflowing.
+///
+/// A label may consist of digits only, so `docs/x.md:3:34` is the case labeled
+/// `34` at line 3, the way zentinel itself writes such a ref. It could also be
+/// line 34 of a file named `docs/x.md:3`: `unlabeledRef` gives that reading.
 pub fn parseRef(ref: []const u8) ?Ref {
+    return labeledRef(ref) orelse unlabeledRef(ref);
+}
+
+/// `ref` read as `file:line`, or null when its last segment is no number.
+pub fn unlabeledRef(ref: []const u8) ?Ref {
     const last = std.mem.findScalarLast(u8, ref, ':') orelse return null;
     const tail = ref[last + 1 ..];
-    if (isDigits(tail)) {
-        return .{ .file = ref[0..last], .line = std.fmt.parseInt(u32, tail, 10) catch 0, .label = null };
-    }
-    // `file:line:label` (an empty trailing segment means no label).
+    if (!isDigits(tail)) return null;
+    return .{ .file = ref[0..last], .line = std.fmt.parseInt(u32, tail, 10) catch 0, .label = null };
+}
+
+/// `ref` read as `file:line:label` (an empty trailing segment means no label),
+/// or null when it does not have that shape.
+fn labeledRef(ref: []const u8) ?Ref {
+    const last = std.mem.findScalarLast(u8, ref, ':') orelse return null;
+    const tail = ref[last + 1 ..];
     const head = ref[0..last];
     const prev = std.mem.findScalarLast(u8, head, ':') orelse return null;
     const digits = head[prev + 1 ..];
-    if (!isDigits(digits)) return null;
+    if (prev == 0 or !isDigits(digits)) return null;
     return .{
         .file = head[0..prev],
         .line = std.fmt.parseInt(u32, digits, 10) catch 0,
@@ -95,6 +109,12 @@ pub fn parseRef(ref: []const u8) ?Ref {
 pub fn lineOfRef(ref: []const u8) u32 {
     const parsed = parseRef(ref) orelse return 0;
     return parsed.line;
+}
+
+/// The opening line of the grouped block `c.block_refs[index]`: the recorded
+/// one, or the ref's for a hand-built case that records none.
+pub fn blockLine(c: Case, index: usize) u32 {
+    return if (index < c.block_lines.len) c.block_lines[index] else lineOfRef(c.block_refs[index]);
 }
 
 /// The optional `:label` suffix of a `file:line[:label]` ref, or null when the

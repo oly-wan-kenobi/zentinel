@@ -53,7 +53,8 @@
 //! 7. On Linux zentinel is a child subreaper, so a descendant that left its
 //!    command's process group (`setsid`) and outlived it is re-parented to
 //!    zentinel instead of to init, and is ended the next time no command is
-//!    running (`endEscapedDescendants`).
+//!    running (`endEscapedDescendants`). It does not take that role when it was
+//!    started with children of its own (`adoptOrphans`).
 //!
 //! 8. On Windows, which has no process groups, each child runs in its own Job
 //!    Object: teardown ends every process in the job, the timeout bounds the
@@ -160,7 +161,7 @@ var registry: [registry_capacity]std.atomic.Value(i32) = @splat(.init(0));
 /// Record `group` as live; returns its slot, or null when the registry is full.
 fn track(group: i32) ?usize {
     for (&registry, 0..) |*slot, i| {
-        if (slot.cmpxchgStrong(0, group, .acq_rel, .monotonic) == null) return i;
+        if (slot.cmpxchgStrong(0, group, .seq_cst, .monotonic) == null) return i;
     }
     return null;
 }
@@ -225,7 +226,8 @@ fn reapGroup(gid: posix.pid_t, leader: ?*Running) void {
 
 fn signalLiveGroups(sig: posix.SIG) void {
     for (&registry) |*slot| {
-        const group = slot.load(.acquire);
+        // Sequentially consistent with `interrupted`: see `run`.
+        const group = slot.load(.seq_cst);
         if (group > 0) sendSignal(-group, sig);
     }
 }
@@ -252,7 +254,21 @@ const forwarded_signals = [_]posix.SIG{ .INT, .TERM, .HUP };
 /// Poll step while a signal handler waits for the command groups to exit.
 const interrupt_poll_ms = 10;
 
+/// Set first thing by `forwardInterrupt`: zentinel is about to end. The handler
+/// runs on one thread while the workers of a `--jobs` run carry on, so without
+/// it they start further commands and report the ones the interrupt ended as
+/// results. `run` stops there instead (`parkIfInterrupted`).
+var interrupted: std.atomic.Value(bool) = .init(false);
+
+/// Once zentinel has been interrupted, never return: the process ends, by the
+/// signal it received, as soon as the handler is done with the running commands.
+fn parkIfInterrupted() void {
+    if (!process_groups_supported) return;
+    while (interrupted.load(.seq_cst)) sleepMsUnsafe(100);
+}
+
 fn forwardInterrupt(sig: posix.SIG) callconv(.c) void {
+    interrupted.store(true, .seq_cst);
     // Ask first, then insist: a command that ends cleanly on SIGTERM (a nested
     // zentinel tearing down its own children's groups) gets the chance to.
     signalLiveGroups(.TERM);
@@ -306,8 +322,11 @@ pub fn installInterruptForwarding() void {
 // subreaper, it becomes zentinel's child instead, so it can be found (by listing
 // zentinel's children) and ended. It is ended when no command is running: then
 // every child of zentinel is such a descendant, and none belongs to a command
-// in flight. Every process zentinel starts goes through `run`, except the
-// `zig version` probe at startup, which runs before any command.
+// in flight. Two facts make that true: every process zentinel starts goes
+// through `run`, and zentinel had no child when it took the role. A process can
+// have children it never started: they are kept across `exec`, so in
+// `server & exec zentinel run` the server is zentinel's child from the start.
+// zentinel does not take the role then (`adoptOrphans`).
 
 var orphans_adopted: std.atomic.Value(bool) = .init(false);
 /// Whether the kernel lists each thread's children in
@@ -321,16 +340,22 @@ var activity_lock: Io.Mutex = .init;
 var commands_running: usize = 0;
 
 /// Make zentinel the child subreaper for its descendants (Linux only). Returns
-/// whether it is one. Called by `installInterruptForwarding`; public so tests
-/// can enable it in the test process.
+/// whether it is one. It is not when the process already has a child, which it
+/// then inherited across `exec`: such a child belongs to whoever started it, and
+/// could not be told from an escaped descendant later. Called by
+/// `installInterruptForwarding` before any command runs; public so tests can
+/// enable it in the test process.
 pub fn adoptOrphans() bool {
     if (is_linux) {
-        const rc = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
-        if (linux.errno(rc) != .SUCCESS) return false;
+        if (orphans_adopted.load(.acquire)) return true;
         if (openRaw("/proc/thread-self/children", .{ .CLOEXEC = true })) |fd| {
             _ = linux.close(fd);
             children_files.store(true, .release);
         }
+        var inherited: [1]linux.pid_t = undefined;
+        if (listChildren(&inherited) != 0) return false;
+        const rc = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
         orphans_adopted.store(true, .release);
         return true;
     } else {
@@ -1027,6 +1052,8 @@ fn collect(
 /// closed its pipes, teardown reaches the whole process group (the Job Object on
 /// Windows), the group is registered for interrupt forwarding while it runs, and
 /// neither a timeout nor oversized output loses the result (see `RunResult`).
+/// Once zentinel has been interrupted no command is started, and the result of
+/// one that was running is not returned: it may only show the interrupt.
 /// Caller owns `stdout`/`stderr` on success.
 pub fn run(gpa: Allocator, io: Io, options: RunOptions) RunError!RunResult {
     // Counted from before the spawn to after the teardown, so descendants that
@@ -1034,6 +1061,13 @@ pub fn run(gpa: Allocator, io: Io, options: RunOptions) RunError!RunResult {
     beginCommand(io);
     defer endCommand(io);
 
+    parkIfInterrupted();
+    const result = runCommand(gpa, io, options);
+    parkIfInterrupted();
+    return result;
+}
+
+fn runCommand(gpa: Allocator, io: Io, options: RunOptions) RunError!RunResult {
     var child = try std.process.spawn(io, .{
         .argv = options.argv,
         .cwd = options.cwd,
@@ -1069,6 +1103,10 @@ pub fn run(gpa: Allocator, io: Io, options: RunOptions) RunError!RunResult {
     const slot: ?usize = if (running.group) |gid| track(gid) else null;
     defer untrack(slot);
     defer running.teardown(io);
+    // The handler sets `interrupted` and then signals every recorded group, so
+    // an interrupt that arrived between the check in `run` and `track` missed
+    // this one. Ask it to end here; the handler is waiting for it by now.
+    if (process_groups_supported and interrupted.load(.seq_cst)) sendSignal(-running.pid, .TERM);
 
     // THE FIX FOR (1). Resolve the timeout to an absolute timestamp ONCE, here,
     // rather than letting each read below re-resolve a duration from "now".

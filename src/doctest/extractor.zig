@@ -266,7 +266,12 @@ pub fn extract(
                 }
             }
             if (target == null) {
-                try bld.invalidBlock(idx, invalid_code, "block label does not match a preceding producer case", true);
+                // The label may name a producer that is itself rejected; saying
+                // that it matches nothing would send the reader to the wrong block.
+                const message = for (invalid_holder_labels.items) |held| {
+                    if (std.mem.eql(u8, held, label)) break "the producer case with this block label is invalid";
+                } else "block label does not match a preceding producer case";
+                try bld.invalidBlock(idx, invalid_code, message, true);
                 continue;
             }
         } else {
@@ -341,12 +346,14 @@ pub fn extract(
                 if (std.mem.eql(u8, label, held)) duplicate_label = true;
             }
         }
-        if (duplicate_id) {
-            const message = "duplicate unlabeled identical doctest cases; add explicit case labels";
+        // The label is part of the durable id, so identical cases with the same
+        // label are duplicates both ways: the label is what the reader can fix.
+        if (duplicate_label) {
+            const message = "duplicate case label in one file";
             try bld.diag(invalid_code, message, c.anchor_line);
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
-        } else if (duplicate_label) {
-            const message = "duplicate case label in one file";
+        } else if (duplicate_id) {
+            const message = "duplicate unlabeled identical doctest cases; add explicit case labels";
             try bld.diag(invalid_code, message, c.anchor_line);
             try bld.invalid.append(arena, .{ .case = c, .code = invalid_code, .message = message });
         } else {

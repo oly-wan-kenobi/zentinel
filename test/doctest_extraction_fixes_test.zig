@@ -672,3 +672,39 @@ test "an expectation after toml config or after a mutation pair is an invalid ca
     try expectEqual(@as(usize, 0), pair.cases.len);
     try expect(hasInvalidMessage(pair, "mutation example cannot take an expected-output block"));
 }
+
+// --- diagnostics that name the actual problem --------------------------------
+
+fn extractFrom(a: std.mem.Allocator, src: []const u8) !extractor.Extracted {
+    const p = try parser.parse(a, "doc.md", src);
+    return extractor.extract(a, "doc.md", p.blocks, p.diagnostics);
+}
+
+test "regression: identical cases that share a label are reported as duplicate labels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const case_a = "```zig test case:a\ntest \"t\" {}\n```\n\n";
+    const labeled = try extractFrom(a, case_a ++ case_a);
+    try expectEqual(@as(usize, 0), labeled.cases.len);
+    try expect(hasInvalidMessage(labeled, "duplicate case label in one file"));
+    // The advice for unlabeled duplicates was "add explicit case labels".
+    try expect(!hasInvalidMessage(labeled, "unlabeled"));
+
+    const plain = "```zig test\ntest \"t\" {}\n```\n\n";
+    const unlabeled = try extractFrom(a, plain ++ plain);
+    try expect(hasInvalidMessage(unlabeled, "duplicate unlabeled identical doctest cases"));
+}
+
+test "regression: an expectation for a rejected producer says the producer is invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rejected = try extractFrom(a, "```bash cli case:a bogus\nzentinel version\n```\n\n```text output case:a\nx\n```\n");
+    try expectEqual(@as(usize, 2), rejected.invalid.len);
+    try expect(hasInvalidMessage(rejected, "the producer case with this block label is invalid"));
+    try expect(!hasInvalidMessage(rejected, "does not match a preceding producer"));
+
+    const unknown = try extractFrom(a, "```text output case:b\nx\n```\n");
+    try expect(hasInvalidMessage(unknown, "block label does not match a preceding producer case"));
+}

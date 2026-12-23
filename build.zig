@@ -171,8 +171,10 @@ fn addDiscoveredTests(
         if (!std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
         // The real-binary integration tests are wired explicitly (addIntegrationTest)
         // so they can receive the built binary's path; keep them out of generic discovery.
-        if (std.mem.endsWith(u8, entry.basename, "integration_run_test.zig")) continue;
+        // Exact names: a new test file is discovered until it is wired by hand.
+        if (std.mem.eql(u8, entry.basename, "integration_run_test.zig")) continue;
         if (std.mem.eql(u8, entry.basename, "integration_cli_test.zig")) continue;
+        if (std.mem.eql(u8, entry.basename, "doctest_integration_run_test.zig")) continue;
         if (count >= paths_buf.len) @panic("too many test/**/*_test.zig files");
         paths_buf[count] = b.dupe(entry.path);
         count += 1;

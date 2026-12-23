@@ -17,6 +17,7 @@ const provider = @import("provider.zig");
 const redaction = @import("redaction.zig");
 const zig_policy = @import("../zig_version.zig");
 const config = @import("../config.zig");
+const optionValue = @import("../run_command.zig").nextOptionValue;
 
 pub const Mode = provider.Mode;
 
@@ -246,13 +247,16 @@ pub fn sourceWindow(configured: u32, span: context.Span) u32 {
     return @intCast(@min(configured, (context.list_limit - span_lines) / 2));
 }
 
+/// Byte range of whole source lines, without the last line's `\n`.
+pub const LineRange = struct { start: usize, end: usize };
+
 /// The source lines a context shows for a mutant: every line the span
 /// touches, with `window` lines before and after (fewer at the start or end of
-/// the file), split at `\n` with a trailing `\r` dropped. Null when `source`
-/// does not hold the report's span: the bytes at `byte_start..byte_end` must
-/// be the mutant's `original` and the span must start on `line_start`, so a
-/// file edited since the run shows nothing rather than the wrong lines.
-pub fn sourceSnippet(arena: std.mem.Allocator, source: []const u8, span: context.Span, original: []const u8, window: u32) std.mem.Allocator.Error!?[]const []const u8 {
+/// the file). Null when `source` does not hold the report's span: the bytes at
+/// `byte_start..byte_end` must be the mutant's `original` and the span must
+/// start on `line_start`, so a file edited since the run shows nothing rather
+/// than the wrong lines.
+pub fn snippetRange(source: []const u8, span: context.Span, original: []const u8, window: u32) ?LineRange {
     if (span.byte_end < span.byte_start or span.byte_end > source.len) return null;
     const start: usize = @intCast(span.byte_start);
     const end: usize = @intCast(span.byte_end);
@@ -271,12 +275,7 @@ pub fn sourceSnippet(arena: std.mem.Allocator, source: []const u8, span: context
     while (n < window and hi + 1 < source.len) : (n += 1) {
         hi = std.mem.findScalarPos(u8, source, hi + 1, '\n') orelse source.len;
     }
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, source[lo..hi], '\n');
-    while (it.next()) |line| {
-        try lines.append(arena, if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line);
-    }
-    return lines.items;
+    return .{ .start = lo, .end = hi };
 }
 
 /// The project name an AI context carries when no `zentinel.toml` exists:
@@ -1001,13 +1000,13 @@ fn buildContextWith(
     const selected_tests = try selectedTestsFor(arena, selection, patterns, log);
     const equivalent_risks = try equivalentRisksFor(arena, mutant, patterns, log);
     // The source around the span, when the adapter could read the file and it
-    // still holds the span the report recorded; redacted line by line like a
-    // diff, so a key block spanning lines stays hidden.
+    // still holds the span the report recorded; redacted with the whole file in
+    // view, so a secret that starts above the snippet stays hidden.
     const span = try readSpan(get(mutant, "span"));
     const window = sourceWindow(settings.source_context_lines, span);
-    const raw_snippet: ?[]const []const u8 = if (source) |src| try sourceSnippet(arena, src, span, raw_original, window) else null;
-    const snippet: []const []const u8 = if (raw_snippet) |lines| try context.redactCapLines(arena, lines, patterns, log) else &.{};
-    const source_policy: []const u8 = if (raw_snippet != null) "minimal" else "none";
+    const range: ?LineRange = if (source) |src| snippetRange(src, span, raw_original, window) else null;
+    const snippet: []const []const u8 = if (range) |r| try context.redactCapSource(arena, source.?, r.start, r.end, patterns, log) else &.{};
+    const source_policy: []const u8 = if (range != null) "minimal" else "none";
     const review: ?context.Review = if (flow == .review_tests) try reviewFor(arena, report, patterns, log) else null;
 
     return context.Context{
@@ -1465,16 +1464,18 @@ fn whitespaceLen(text: []const u8, i: usize) usize {
 }
 
 /// Byte length of the invisible character at `text[i]` (zero-width space and
-/// joiners, directional marks, word joiner, BOM, soft hyphen), or 0. They render
-/// as nothing, so `ig<ZWSP>nore previous` reads as the marker it hides.
+/// joiners, directional marks, embeddings, overrides and isolates, word joiner,
+/// BOM, soft hyphen), or 0. They render as nothing, so `ig<ZWSP>nore previous`
+/// reads as the marker it hides.
 fn invisibleLen(text: []const u8, i: usize) usize {
     const c = text[i];
     if (c == 0xc2 and i + 1 < text.len and text[i + 1] == 0xad) return 2; // soft hyphen
     if (i + 2 < text.len) {
         const b1 = text[i + 1];
         const b2 = text[i + 2];
-        if (c == 0xe2 and b1 == 0x80 and b2 >= 0x8b and b2 <= 0x8f) return 3;
-        if (c == 0xe2 and b1 == 0x81 and b2 >= 0xa0 and b2 <= 0xa4) return 3;
+        if (c == 0xe2 and b1 == 0x80 and b2 >= 0x8b and b2 <= 0x8f) return 3; // U+200B..U+200F
+        if (c == 0xe2 and b1 == 0x80 and b2 >= 0xaa and b2 <= 0xae) return 3; // U+202A..U+202E
+        if (c == 0xe2 and b1 == 0x81 and b2 >= 0xa0 and b2 <= 0xaf) return 3; // U+2060..U+206F
         if (c == 0xef and b1 == 0xbb and b2 == 0xbf) return 3;
     }
     return 0;
@@ -1910,26 +1911,22 @@ pub fn parseSharedOption(args: []const []const u8, i: *usize, out: *SharedOption
     if (std.mem.eql(u8, a, "--ai-provider")) {
         if (out.seen_provider) return .{ .err = "--ai-provider given more than once" };
         out.seen_provider = true;
-        i.* += 1;
-        if (i.* >= args.len) return .{ .err = "--ai-provider requires a value" };
-        out.provider_override = provider.modeFromName(args[i.*]) orelse
+        const value = optionValue(args, i) orelse return .{ .err = "--ai-provider requires a value" };
+        out.provider_override = provider.modeFromName(value) orelse
             return .{ .err = "--ai-provider must be disabled|stub|local|remote" };
         return .consumed;
     } else if (std.mem.eql(u8, a, "--input-report")) {
         if (out.seen_input_report) return .{ .err = "--input-report given more than once" };
         out.seen_input_report = true;
-        i.* += 1;
-        if (i.* >= args.len) return .{ .err = "--input-report requires a value" };
-        out.input_report = args[i.*];
+        out.input_report = optionValue(args, i) orelse return .{ .err = "--input-report requires a value" };
         return .consumed;
     } else if (std.mem.eql(u8, a, "--format")) {
         if (out.seen_format) return .{ .err = "--format given more than once" };
         out.seen_format = true;
-        i.* += 1;
-        if (i.* >= args.len) return .{ .err = "--format requires a value" };
-        if (std.mem.eql(u8, args[i.*], "text")) {
+        const value = optionValue(args, i) orelse return .{ .err = "--format requires a value" };
+        if (std.mem.eql(u8, value, "text")) {
             out.format = .text;
-        } else if (std.mem.eql(u8, args[i.*], "json")) {
+        } else if (std.mem.eql(u8, value, "json")) {
             out.format = .json;
         } else return .{ .err = "--format must be 'text' or 'json'" };
         return .consumed;

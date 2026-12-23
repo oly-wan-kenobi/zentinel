@@ -163,11 +163,6 @@ pub const DiskResultStore = struct {
     }
 };
 
-/// Best-effort LRU bound on the disk store: when entries exceed `max`, delete the
-/// oldest (by mtime) back down to `max`. Run once per invocation, AFTER the run
-/// has persisted this run's entries. Fully catch-ignored: a prune failure must
-/// never affect the run. `gpa` is a scratch allocator for the listing (caller
-/// owns its lifetime / reset).
 /// Set the modification time of the file at `path`. Through an open handle:
 /// `Dir.setTimestamps` panics on Windows in Zig 0.17.1 ("TODO implement
 /// dirSetTimestamps windows"), while `File.setTimestamps` is implemented on
@@ -178,6 +173,11 @@ pub fn setModifiedTime(io: std.Io, dir: std.Io.Dir, path: []const u8, time: std.
     try file.setTimestamps(io, .{ .modify_timestamp = time });
 }
 
+/// Best-effort LRU bound on the disk store: when entries exceed `max`, delete the
+/// oldest (by mtime) back down to `max`. Run once per invocation, AFTER the run
+/// has persisted this run's entries. Fully catch-ignored: a prune failure must
+/// never affect the run. `gpa` is a scratch allocator for the listing (caller
+/// owns its lifetime / reset).
 pub fn prune(io: std.Io, root_dir: std.Io.Dir, dir_path: []const u8, gpa: std.mem.Allocator, max: usize) void {
     pruneKeeping(io, root_dir, dir_path, gpa, max, null);
 }

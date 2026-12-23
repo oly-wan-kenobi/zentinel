@@ -272,6 +272,60 @@ test "a compile-pass snippet is generated so every top-level declaration is anal
     try expectEqualStrings("fn (", try workspace.analyzedSource(a, "fn ("));
 }
 
+/// Whether `source` parses as a Zig file.
+fn parses(a: std.mem.Allocator, source: []const u8) !bool {
+    const tree = try std.zig.Ast.parse(a, try a.dupeSentinel(u8, source, 0), .{ .mode = .zig });
+    return tree.errors.len == 0;
+}
+
+test "regression: a snippet that ends in a field without a comma still compiles with the generated block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Zig wants a comma between the last field and the generated `test` block:
+    // these valid examples were reported as compile_error.
+    const plain = try workspace.analyzedSource(a, "name: []const u8,\nage: u8\n");
+    try expect(std.mem.startsWith(u8, plain, "name: []const u8,\nage: u8,\n"));
+    try expect(try parses(a, plain));
+    // The comma goes after the field, not into a comment behind it or into a
+    // multiline string.
+    const commented = try workspace.analyzedSource(a, "age: u8 = 1 // years\n");
+    try expect(std.mem.startsWith(u8, commented, "age: u8 = 1, // years\n"));
+    try expect(try parses(a, commented));
+    try expect(try parses(a, try workspace.analyzedSource(a, "text: []const u8 =\n    \\\\hello\n")));
+    try expect(try parses(a, try workspace.analyzedSource(a, "age: u8")));
+    // A field that has its comma, or that is not last, gets none.
+    const complete = "age: u8,\n";
+    try expect(std.mem.startsWith(u8, try workspace.analyzedSource(a, complete), complete ++ "\n"));
+    const fn_last = "age: u8,\npub fn f() void {}\n";
+    try expect(std.mem.startsWith(u8, try workspace.analyzedSource(a, fn_last), fn_last ++ "\n"));
+}
+
+test "regression: a deeply nested snippet is left to the compiler instead of overflowing the stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 2,000 parentheses ended the whole doctest run with a segmentation fault.
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(a, "const a = ");
+    try deep.appendNTimes(a, '(', 2_000);
+    try deep.append(a, '1');
+    try deep.appendNTimes(a, ')', 2_000);
+    try deep.appendSlice(a, ";\n");
+    try expectEqualStrings(deep.items, try workspace.analyzedSource(a, deep.items));
+
+    // A long operator chain is within the limits, and needs the large stack.
+    var chain: std.ArrayList(u8) = .empty;
+    try chain.appendSlice(a, "const a = 1");
+    for (0..8_000) |_| try chain.appendSlice(a, " + 1");
+    try chain.appendSlice(a, ";\n");
+    const generated = try workspace.analyzedSource(a, chain.items);
+    try expect(std.mem.startsWith(u8, generated, chain.items));
+    try expect(std.mem.endsWith(u8, generated, "test {\n    _ = &a;\n}\n"));
+}
+
 test "a compile-fail snippet is compiled without running it and needs a compiler diagnostic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

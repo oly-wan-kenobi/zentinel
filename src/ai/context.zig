@@ -11,6 +11,7 @@
 // enforces the nested object shapes the schema requires.
 const std = @import("std");
 const redaction = @import("redaction.zig");
+const report = @import("../report.zig");
 
 /// Primary excerpt bound: stdout/stderr excerpts are capped to this many UTF-8
 /// bytes on a safe character boundary before validation; the schema `maxLength`
@@ -412,6 +413,51 @@ pub fn redactCapLines(arena: std.mem.Allocator, lines: []const []const u8, patte
     const out = try arena.alloc([]const u8, redacted.len);
     for (redacted, out) |line, *o| o.* = try capText(arena, line);
     return out;
+}
+
+/// The lines of `source[start..end]` as a source snippet shows them (split at
+/// `\n`, a trailing `\r` dropped, at most `list_limit`), redacted with the whole
+/// `source` in view: a value whose key is on the line before it, or a private
+/// key whose header is further up, is recognized wherever the snippet starts.
+/// Each line a secret touches keeps its own marker. Only what the snippet shows
+/// is recorded in `log`. Invalid UTF-8 becomes U+FFFD, as in the reports: a
+/// context string must be valid text. Then `capText` on each line.
+pub fn redactCapSource(arena: std.mem.Allocator, source: []const u8, start: usize, end: usize, patterns: []const []const u8, log: *RedactionLog) redaction.Error![]const []const u8 {
+    const spans = try redaction.replacedSpans(arena, source, patterns);
+    var next: usize = 0;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var line_start = start;
+    while (lines.items.len < list_limit) {
+        const line_break = std.mem.findScalarPos(u8, source[0..end], line_start, '\n') orelse end;
+        const line_end = if (line_break > line_start and source[line_break - 1] == '\r') line_break - 1 else line_break;
+        var out: std.ArrayList(u8) = .empty;
+        var values: std.ArrayList(redaction.KnownValue) = .empty;
+        var at = line_start;
+        while (next < spans.len and spans[next].end <= line_start) next += 1;
+        var k = next;
+        while (k < spans.len and spans[k].start < line_end) : (k += 1) {
+            const span = spans[k];
+            if (span.start > at) try out.appendSlice(arena, source[at..span.start]);
+            try out.appendSlice(arena, redaction.marker);
+            at = @min(span.end, line_end);
+            const pattern: ?[]const u8 = if (span.applied.len > 0) span.applied[0] else null;
+            if (span.is_value) try values.append(arena, .{ .text = try report.sanitizeUtf8(arena, source[span.start..span.end]), .pattern = pattern });
+            for (span.applied) |label| try log.add(label);
+            if (span.applied.len == 0) try log.add(label_secret_value);
+        }
+        try out.appendSlice(arena, source[at..line_end]);
+        const line = try logRedacted(arena, .{
+            .text = try report.sanitizeUtf8(arena, out.items),
+            .applied = &.{},
+            .builtin_matched = false,
+            .open_pem = false,
+            .values = values.items,
+        }, log, .text);
+        try lines.append(arena, try capText(arena, line.text));
+        if (line_break == end) break;
+        line_start = line_break + 1;
+    }
+    return lines.items;
 }
 
 /// Redact + cap one evidence excerpt while recording the redactions into `log`,

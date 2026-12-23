@@ -13,6 +13,7 @@
 // under the workspace directory, so running a doctest can never touch
 // repository sources.
 const std = @import("std");
+const ast_backend = @import("../ast_backend.zig");
 
 /// Doctest engine version; participates in the workspace path so a future engine
 /// change cannot reuse a stale workspace. Derives from the single version source
@@ -135,16 +136,25 @@ pub const analysis_marker = "// zentinel doctest: force semantic analysis of eve
 /// unused function with a type error compiles cleanly and a broken example
 /// passes (or a `zig compile_fail` example "fails to fail"). Extern
 /// declarations are skipped (referencing them would require linking the
-/// symbol). A snippet that does not parse is returned unchanged; the compiler
-/// reports its syntax error.
+/// symbol). A container field that ends the snippet without a comma gets one:
+/// Zig requires it before the generated block. A snippet that does not parse,
+/// or that is nested deeper than the AST backend's limits, is returned
+/// unchanged; the compiler reports its syntax error.
 pub fn analyzedSource(arena: std.mem.Allocator, snippet: []const u8) std.mem.Allocator.Error![]const u8 {
     const source_z = try arena.dupeSentinel(u8, snippet, 0);
-    var tree = try std.zig.Ast.parse(arena, source_z, .{ .mode = .zig });
+    var tree = (try ast_backend.parseWithinLimits(arena, source_z)) orelse return snippet;
     defer tree.deinit(arena);
     if (tree.errors.len != 0) return snippet;
 
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, snippet);
+    if (fieldEndWithoutComma(tree)) |field| {
+        try out.appendSlice(arena, snippet[0..field.end]);
+        // On the line of a multiline string the comma would be part of it.
+        try out.appendSlice(arena, if (field.multiline_string) "\n," else ",");
+        try out.appendSlice(arena, snippet[field.end..]);
+    } else {
+        try out.appendSlice(arena, snippet);
+    }
     if (snippet.len > 0 and snippet[snippet.len - 1] != '\n') try out.append(arena, '\n');
     try out.appendSlice(arena, "\n" ++ analysis_marker ++ "\ntest {\n");
     var buf: [1]std.zig.Ast.Node.Index = undefined;
@@ -165,6 +175,26 @@ pub fn analyzedSource(arena: std.mem.Allocator, snippet: []const u8) std.mem.All
     }
     try out.appendSlice(arena, "}\n");
     return out.toOwnedSlice(arena);
+}
+
+const FieldEnd = struct { end: usize, multiline_string: bool };
+
+/// Where the snippet's last member ends when it is a container field with no
+/// comma after it, else null.
+fn fieldEndWithoutComma(tree: std.zig.Ast) ?FieldEnd {
+    const decls = tree.rootDecls();
+    if (decls.len == 0) return null;
+    const node = decls[decls.len - 1];
+    switch (tree.nodeTag(node)) {
+        .container_field, .container_field_init, .container_field_align => {},
+        else => return null,
+    }
+    const last = tree.lastToken(node);
+    if (tree.tokenTag(last + 1) == .comma) return null;
+    return .{
+        .end = tree.tokenStart(last) + tree.tokenSlice(last).len,
+        .multiline_string = tree.tokenTag(last) == .multiline_string_literal_line,
+    };
 }
 
 /// True only if every planned file path is confined under `plan.dir` (and so can
