@@ -24,6 +24,7 @@ const mutation = @import("doctest/mutation_experiment.zig");
 const mutator_doctest = @import("doctest/mutator_doctest.zig");
 const error_codes = @import("error_codes.zig");
 const core_report = @import("report.zig");
+const optionValue = @import("run_command.zig").nextOptionValue;
 
 pub const Format = enum { text, json };
 
@@ -49,25 +50,20 @@ pub fn parseArgs(args: []const []const u8) ParseError!Options {
         if (std.mem.eql(u8, a, "--file")) {
             if (seen_file) return error.DuplicateOption;
             seen_file = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.file = args[i];
+            opts.file = optionValue(args, &i) orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--format")) {
             if (seen_format) return error.DuplicateOption;
             seen_format = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            if (std.mem.eql(u8, args[i], "text")) {
+            const format = optionValue(args, &i) orelse return error.MissingValue;
+            if (std.mem.eql(u8, format, "text")) {
                 opts.format = .text;
-            } else if (std.mem.eql(u8, args[i], "json")) {
+            } else if (std.mem.eql(u8, format, "json")) {
                 opts.format = .json;
             } else return error.InvalidFormat;
         } else if (std.mem.eql(u8, a, "--case")) {
             if (seen_case) return error.DuplicateOption;
             seen_case = true;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.case_ref = args[i];
+            opts.case_ref = optionValue(args, &i) orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--no-color")) {
             // Accepted for CLI uniformity (root.zig accepts `--no-color` globally
             // too), but a pure no-op: doctest renderers never emit ANSI color, so
@@ -104,9 +100,7 @@ pub fn parseMutateArgs(args: []const []const u8, bad: *[]const u8) MutateParseEr
         if (std.mem.eql(u8, a, "--file")) {
             bad.* = a;
             if (opts.file != null) return error.DuplicateOption;
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.file = args[i];
+            opts.file = optionValue(args, &i) orelse return error.MissingValue;
         } else {
             bad.* = a;
             return error.UnknownOption;
@@ -676,8 +670,6 @@ fn failureSummary(status: doc_report.Status) []const u8 {
     };
 }
 
-/// Derive a matcher mode from an expectation block's tags. text output defaults
-/// to exact; json expected defaults to json; subset/contains/unordered refine it.
 /// The match mode an expectation block declares (snapshot.matchModeFor).
 pub const matchModeFor = snap.matchModeFor;
 
@@ -706,13 +698,17 @@ fn selectByRef(arena: std.mem.Allocator, extracted: extractor.Extracted, ref: []
         }
         return error.CaseNotFound;
     }
-    var want = case_mod.parseRef(ref) orelse return error.CaseNotFound;
-    want.file = try normalizeDocPath(arena, want.file);
-    for (extracted.cases) |c| {
-        if (refSelects(want, c)) return .{ .valid = c };
-    }
-    for (extracted.invalid) |ic| {
-        if (refSelects(want, ic.case)) return .{ .invalid = ic };
+    // `a.md:3:34` is label `34` at line 3 of `a.md`; when no such case exists it
+    // may still be line 34 of a file named `a.md:3`.
+    for ([_]?case_mod.Ref{ case_mod.parseRef(ref), case_mod.unlabeledRef(ref) }) |reading| {
+        var want = reading orelse continue;
+        want.file = try normalizeDocPath(arena, want.file);
+        for (extracted.cases) |c| {
+            if (refSelects(want, c)) return .{ .valid = c };
+        }
+        for (extracted.invalid) |ic| {
+            if (refSelects(want, ic.case)) return .{ .invalid = ic };
+        }
     }
     return error.CaseNotFound;
 }

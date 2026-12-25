@@ -356,3 +356,19 @@ test "regression: doctest --mutate rejects a repeated --file and accepts --no-co
     try expectEqualStrings("--format", bad);
     try expect((try dc.parseMutateArgs(&.{"--mutate"}, &bad)).file == null);
 }
+
+test "regression: an option is never taken as the value of a doctest option" {
+    // `doctest --file $DOC --no-color` with an empty variable looked for a file
+    // named `--no-color`.
+    for ([_][]const []const u8{
+        &.{ "--file", "--no-color" },
+        &.{ "--file", "docs/a.md", "--case", "--no-color" },
+        &.{ "--format", "--no-color" },
+        &.{ "--case", "-x" },
+    }) |args| try std.testing.expectError(error.MissingValue, dc.parseArgs(args));
+    var bad: []const u8 = "";
+    try std.testing.expectError(error.MissingValue, dc.parseMutateArgs(&.{ "--mutate", "--file", "--no-color" }, &bad));
+    try std.testing.expectEqualStrings("--file", bad);
+    // A path that begins with a dash can still be named.
+    try std.testing.expectEqualStrings("./-x.md", (try dc.parseArgs(&.{ "--file", "./-x.md" })).file.?);
+}

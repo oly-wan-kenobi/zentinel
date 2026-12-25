@@ -11,6 +11,7 @@ const std = @import("std");
 const parser = @import("../doctest/parser.zig");
 const extractor = @import("../doctest/extractor.zig");
 const block = @import("../doctest/block.zig");
+const report = @import("../report.zig");
 
 /// One documentation file the adapter read: its project-relative path as the
 /// user gave it, its bytes, and whether it is in the public-docs set (the
@@ -222,9 +223,10 @@ fn atxText(trimmed: []const u8, level: u8) []const u8 {
     return text;
 }
 
-/// `text` with control bytes as spaces, cut to `heading_limit` bytes at a UTF-8
-/// boundary.
-fn headingText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+/// `text` with control bytes as spaces and invalid UTF-8 as U+FFFD (a context
+/// string must be valid UTF-8), cut to `heading_limit` bytes at a UTF-8 boundary.
+fn headingText(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]const u8 {
+    const text = try report.sanitizeUtf8(arena, raw);
     var end = @min(text.len, heading_limit);
     if (end < text.len) {
         while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
@@ -254,6 +256,14 @@ fn scanHeadings(arena: std.mem.Allocator, source: []const u8, blocks: []const bl
         line_no += 1;
         const trimmed = trimLine(line);
 
+        // Fenced blocks first, as the parser found them: a `<!--` inside one is
+        // example text, and the parser reports no block inside a comment.
+        while (next_block < blocks.len and blocks[next_block].line_end < line_no) next_block += 1;
+        if (next_block < blocks.len and blocks[next_block].line_start <= line_no) {
+            in_comment = false;
+            prev_text = null;
+            continue;
+        }
         if (in_comment) {
             if (std.mem.find(u8, line, "-->") != null) in_comment = false;
             prev_text = null;
@@ -261,11 +271,6 @@ fn scanHeadings(arena: std.mem.Allocator, source: []const u8, blocks: []const bl
         }
         if (std.mem.startsWith(u8, trimmed, "<!--")) {
             if (std.mem.find(u8, trimmed["<!--".len..], "-->") == null) in_comment = true;
-            prev_text = null;
-            continue;
-        }
-        while (next_block < blocks.len and blocks[next_block].line_end < line_no) next_block += 1;
-        if (next_block < blocks.len and blocks[next_block].line_start <= line_no) {
             prev_text = null;
             continue;
         }

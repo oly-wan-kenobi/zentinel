@@ -1039,6 +1039,41 @@ test "regression: progress lines and the text report escape a file name's contro
     try expectEqualStrings(out.stdout, text_artifact);
 }
 
+test "regression: stderr messages escape the project file names they print" {
+    if (!is_posix) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    // A symlink source discovery skips and the workspace copy leaves out; the
+    // baseline passes only in the project root, so the note lists what was left
+    // out. Its name forged an error line and drove the terminal.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(tmp.dir, ".", a, try std.mem.replaceOwned(u8, a, true_config, "\"true\"", "\"test -d .git\""));
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.symLink(io, "/nonexistent", "src/abs\x1b[31m\nerror: forged.zig", .{});
+    const failed = try zentinel(a, tmp.dir, &.{"run"});
+    const shown = "src/abs\\x1b[31m\\nerror: forged.zig";
+    try expectContains(failed.stderr, "note: skipped symlink " ++ shown ++ ": source discovery does not follow symbolic links\n");
+    try expectContains(failed.stderr, "note:   " ++ shown ++ " (");
+    try expect(std.mem.findScalar(u8, failed.stderr, 0x1b) == null);
+    try expectAbsent(failed.stderr, "\nerror: forged");
+
+    // A source file that does not parse.
+    var broken = std.testing.tmpDir(.{});
+    defer broken.cleanup();
+    try writeProject(broken.dir, ".", a, true_config);
+    try broken.dir.writeFile(io, .{ .sub_path = "src/b\x1b[31m\nforged.zig", .data = "const x = ;\n" });
+    for ([_][]const []const u8{ &.{"list-mutants"}, &.{"run"} }) |args| {
+        const out = try zentinel(a, broken.dir, args);
+        try expectCoded(out, 2, "ZNTL_BACKEND_PARSE_ERROR");
+        try expectContains(out.stderr, "could not parse source file src/b\\x1b[31m\\nforged.zig:1:11: expected_expr\n");
+        try expect(std.mem.findScalar(u8, out.stderr, 0x1b) == null);
+    }
+}
+
 test "regression: run names an unknown option and rejects an unusable --output before running" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1491,6 +1526,10 @@ test "regression: option errors name the option, and an option is never taken as
         .{ .argv = &.{ "--root", "." }, .needle = "--root: given without a command" },
         .{ .argv = &.{ "doctest", "frob" }, .needle = "unknown doctest subcommand or option" },
         .{ .argv = &.{ "doctest", "-x" }, .needle = "unknown doctest subcommand or option" },
+        .{ .argv = &.{ "doctest", "--file", "--no-color" }, .needle = "missing option value" },
+        .{ .argv = &.{ "doctest", "--mutate", "--file", "--no-color" }, .needle = "--file requires a value" },
+        .{ .argv = &.{ "doctest", "suggest-missing", "--file", "--no-color" }, .needle = "--file requires a value" },
+        .{ .argv = &.{ "explain", "1", "--input-report", "--no-color" }, .needle = "--input-report requires a value" },
     }) |case| {
         const out = try zentinel(a, tmp.dir, case.argv);
         try expectCoded(out, 2, "ZNTL_CLI_INVALID_OPTION");

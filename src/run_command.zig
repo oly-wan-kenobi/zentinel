@@ -452,16 +452,21 @@ pub fn looksLikeOption(arg: []const u8) bool {
     return arg.len > 1 and arg[0] == '-';
 }
 
-/// Advance `i` to the value of the option at `args[i]` and return it, or
-/// report the option's value as missing.
+/// Advance `i` to the value of the option at `args[i]` and return it, or null
+/// when it has none: nothing follows, or another option does.
+pub fn nextOptionValue(args: []const []const u8, i: *usize) ?[]const u8 {
+    i.* += 1;
+    if (i.* >= args.len or looksLikeOption(args[i.*])) return null;
+    return args[i.*];
+}
+
+/// `nextOptionValue`, reporting the option's value as missing.
 fn optionValue(args: []const []const u8, i: *usize, problem: *ParseProblem) error{MissingValue}![]const u8 {
     const opt = args[i.*];
-    i.* += 1;
-    if (i.* >= args.len or looksLikeOption(args[i.*])) {
+    return nextOptionValue(args, i) orelse {
         problem.missing_value_for = opt;
         return error.MissingValue;
-    }
-    return args[i.*];
+    };
 }
 
 /// `parseArgs`, recording in `problem` the argument an error is about.

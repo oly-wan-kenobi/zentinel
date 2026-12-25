@@ -153,7 +153,7 @@ pub fn validateDoc(arena: std.mem.Allocator, file: []const u8, source: []const u
         if (c.kind != .mutation) continue;
         const before_blk = block.findByLine(parsed.blocks, c.anchor_line) orelse continue;
         if (c.block_refs.len < 2) continue;
-        const after_blk = block.findByLine(parsed.blocks, case_mod.lineOfRef(c.block_refs[1])) orelse continue;
+        const after_blk = block.findByLine(parsed.blocks, case_mod.blockLine(c, 1)) orelse continue;
         const res = try validatePair(arena, before_blk.content, after_blk.content);
         try pairs.append(arena, .{
             .case_id = c.id,

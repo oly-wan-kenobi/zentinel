@@ -129,12 +129,17 @@ change between minor versions; breaking changes are called out here.
   grace period. A nested zentinel (a CLI doctest running `zentinel run`) that
   is torn down therefore ends its own commands' process trees instead of
   leaving them running. zentinel then ends by the same signal, so a shell sees
-  `130`, `143` or `129`.
+  `130`, `143` or `129`. From the signal on it starts no further command and
+  reports no result: a run with several jobs went on for the grace period and
+  printed the mutants whose commands the signal had ended as `killed`.
 - **On Linux, descendants that leave their command's process group no longer
   survive it.** A descendant that called `setsid` (a daemonizing test server)
   escaped the group teardown and outlived the run. zentinel is now a child
-  subreaper and ends such descendants once no command is running. Other POSIX
-  systems still cannot reach them (documented in `docs/SANDBOX_SECURITY.md`).
+  subreaper and ends such descendants once no command is running. A process
+  zentinel did not start is never ended: when it already has a child as it
+  starts (`sh -c 'server & exec zentinel run'`), it does not take that role.
+  Other POSIX systems still cannot reach escaped descendants (documented in
+  `docs/SANDBOX_SECURITY.md`).
 - **On Windows, timeouts and teardown reach the whole command.** A command
   that closed its output and kept running was waited for without a bound, and
   teardown ended only the direct process. Each command now runs in a Job
@@ -174,7 +179,9 @@ change between minor versions; breaking changes are called out here.
   `zig test a.zig` and then `zig test b.zig`, a passing step's test summary
   hid the other step's compile error, so a mutant that did not compile was
   counted as killed when the passing step came first or the script ran every
-  step. Compile evidence outside every test binary's output now decides.
+  step. Compile evidence outside every test binary's output now decides. A
+  test binary's output starts at a progress line of Zig's test runner
+  (`1/2 main.test.name...`), not at any line such as `1/2 building`.
 - **A long operator chain no longer crashes zentinel.** The parser,
   AstRlAnnotate and AstGen recurse once per level of an expression, so a few
   thousand `+`, `and`, `orelse` or `else if` links, all of which
@@ -183,7 +190,8 @@ change between minor versions; breaking changes are called out here.
   thread whose stack is sized from a token-level bound on the file's
   expression depth, and a file whose bound exceeds 32768 levels (past where
   `zig ast-check` itself overflows) is refused with `ZNTL_BACKEND_PARSE_ERROR`
-  (`expression_too_deep`, exit `2`) instead of being parsed.
+  (`expression_too_deep`, exit `2`) instead of being parsed. Only nesting
+  counts: a file is never refused for holding many declarations or statements.
 - **The AstGen filter no longer re-lowers the whole file per candidate.**
   Generation cost (checked candidates x file size): 42 s for a 1.25 MB file
   with 2,000 `orelse` fallbacks, almost 8 minutes in a Debug build. A
@@ -272,8 +280,9 @@ change between minor versions; breaking changes are called out here.
 - **An option never takes another option as its value.** `run --config
   --quiet` read a config file named `--quiet` (`check` already reported a
   missing value), and `init --name -h` printed help instead of reporting the
-  missing name. A value-taking option of `init`, `check`, `run` or
-  `list-mutants` followed by an argument that begins with `-` now fails with
+  missing name; `doctest --file $DOC --no-color` with an empty variable looked
+  for a document named `--no-color`. A value-taking option of any command
+  followed by an argument that begins with `-` now fails with
   `ZNTL_CLI_INVALID_OPTION` (`--config: missing option value`).
 - **`zentinel --config ci.toml` with no command is a usage error.** It printed
   help and exited `0`, silently ignoring the option; it now exits `2` with
@@ -358,7 +367,9 @@ change between minor versions; breaking changes are called out here.
   Control characters are now written as escapes (`\n`, `\t`, `\x1b`,
   `\u{9b}`) and invalid UTF-8 as U+FFFD, the same rules the `list-mutants`
   text listing now follows (it used to pass C1 controls and invalid UTF-8
-  through).
+  through). The stderr messages that name a project file (parse and read
+  errors, skipped symlinks, entries left out of the workspace copy) follow
+  them too.
 - **An unusable report destination is refused before the baseline, not after
   every mutant has run.** Only an explicit `--output` was checked up front. A
   `report.output_dir` naming a file, or an artifact path that is a directory,
@@ -636,6 +647,13 @@ change between minor versions; breaking changes are called out here.
   Only valid cases were compared, so a label shared with an invalid producer
   (an unsupported tag, a `zig` block given an expectation) went unnoticed
   and the valid holder ran. It is now reported as a duplicate label too.
+- **Doctest label diagnostics name the actual problem.** Two identical cases
+  with one label were told to "add explicit case labels" and are now a
+  duplicate label. An expectation whose producer was rejected was told that
+  its label matches no producer; it now says that the producer is invalid.
+- **`doctest --case` finds a case whose label is a number.** The ref a report
+  prints for `case:34` (`docs/x.md:3:34`) was read as line 34 of a file named
+  `docs/x.md:3` and not found.
 - **`doctest --mutate` mutates examples that check with `std.debug.assert`
   or `return error.X`.** Only `try` and `expect*` calls counted as
   behavioral assertions, so such examples were skipped as
@@ -664,7 +682,9 @@ change between minor versions; breaking changes are called out here.
   one whose commands were still running, so the earlier run's baseline failed
   or its mutants were reported (and cached) as `killed`. Each run now holds an
   OS file lock on its container for its whole life, and a run removes only
-  containers whose lock it can take or that have no lock file.
+  containers whose lock it can take or that have no lock file. `doctest` does
+  the same with its own containers, so what an interrupted `doctest` leaves in
+  `.zig-cache/zentinel/doctest` is removed by the next one.
 - **Editing the project during a run no longer leaks into it or into the
   cache.** Each mutant workspace was copied from the live project when it was
   created, while the cache key was computed once at the start: a file saved
@@ -680,6 +700,9 @@ change between minor versions; breaking changes are called out here.
   (`--output ci.json`, the CLI spec's own example). zentinel's own outputs are
   now neither copied nor hashed, and the key is computed in the same walk as
   the copy. It also covers each file's executable bit, which the copy keeps.
+  Beside an `--output` file only its temporary files
+  (`<output>.<hex digits>.tmp`) are left out, so `--output report` keeps
+  `report.txt`.
 - **An unreadable file or directory no longer stops a run.** One entry the
   process may not read anywhere in the project stopped `run` with exit `4` and
   a bare `AccessDenied`. Outside the sources it is now left out of every
@@ -756,7 +779,9 @@ change between minor versions; breaking changes are called out here.
   `eyJ-eyJ-...`) rescanned the run at every word start, and a mutant file
   name holding a long run of zero-width spaces made the response screen
   rescan the run at every byte: a 120 KB excerpt took 37 s, a 60 KB file name
-  over two minutes. Each run is now scanned once.
+  over two minutes. Each run is now scanned once. The screen also looks past
+  bidirectional control characters, which render as nothing like a zero-width
+  space.
 - **A secret cut by a report excerpt's bound no longer leaks into AI
   context.** The runner cuts excerpts before the AI commands redact them, so
   a token cut after a few bytes of its body (`ghp_ABCDEFGHIJK` at the end of a
@@ -775,7 +800,8 @@ change between minor versions; breaking changes are called out here.
   `token: value, user: bob`, a tab-separated `TOKEN value` and a quoted value
   on the line after `=` were never redacted. Each is now (the exact shapes are
   in AI_CONTEXT_SCHEMA.md), an `Authorization`/`Proxy-Authorization` header
-  is redacted whatever patterns are configured, and a context is built in two
+  is redacted whatever its scheme (`ApiKey`, `Digest`, `AWS4-HMAC-SHA256`, ...)
+  and whatever patterns are configured, and a context is built in two
   passes so a value redacted in one field is redacted wherever else it
   appears, including the report fields the stub echoes.
 - **AI commands validate every report value they read instead of
@@ -840,7 +866,9 @@ change between minor versions; breaking changes are called out here.
   excerpts unbounded. It now carries the selected tests (sorted, anonymous
   tests by their empty name) and the mutant's equivalent risks; the
   redacted lines around the mutant, read from the project when the file
-  still holds the reported span (`policy` `minimal`, else `none`); and, for
+  still holds the reported span (`policy` `minimal`, else `none`), redacted
+  with the whole file in view and with U+FFFD for a byte that is not UTF-8;
+  and, for
   `review-tests`, a `review` part with every survivor, a killed example of
   each survivor operator, and the counts. Every string is cut to 4096 bytes
   after redaction and every list to 256 items; the gate and the schema

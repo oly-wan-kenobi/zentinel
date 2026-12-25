@@ -25,6 +25,11 @@ const source_read_limit_bytes: usize = 64 << 20;
 /// exceeded, so the reader's limit sits one byte above the inclusive bound.
 const source_read_limit = std.Io.Limit.limited(source_read_limit_bytes + 1);
 
+/// A project file name for a diagnostic: it comes from the checkout and may
+/// hold a newline or an escape sequence (docs/REPORT_FORMAT.md, Text Output
+/// Style).
+const shownName = zentinel.report_text.escaped;
+
 /// Print `ZNTL_BACKEND_PARSE_ERROR` for the first source file the backend
 /// refused, with the location and label of its first diagnostic. A file nested
 /// deeper than one of the backend's limits gets the limit spelled out: unlike a
@@ -34,7 +39,7 @@ fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_c
         try stderr.writeAll("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse one or more source files\n");
         return;
     };
-    try stderr.print("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse source file {s}:{d}:{d}: {s}", .{ failure.path, failure.line, failure.column, failure.message });
+    try stderr.print("error[ZNTL_BACKEND_PARSE_ERROR]: could not parse source file {f}:{d}:{d}: {s}", .{ shownName(failure.path), failure.line, failure.column, failure.message });
     if (std.mem.eql(u8, failure.message, "nesting_too_deep")) {
         try stderr.print(" (brackets nested deeper than {d} levels; list the file under `project.exclude` to skip it)", .{zentinel.ast_backend.max_nesting_depth});
     } else if (std.mem.eql(u8, failure.message, "expression_too_deep")) {
@@ -49,9 +54,9 @@ fn reportBackendParseError(gpa: std.mem.Allocator, files: []const zentinel.run_c
 fn readSourceFile(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, rel: []const u8, stderr: *std.Io.Writer) !?[]u8 {
     return root_dir.readFileAlloc(io, rel, gpa, source_read_limit) catch |err| {
         if (err == error.StreamTooLong) {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source file {s} is larger than the {d} MiB limit; list it under `project.exclude` in zentinel.toml\n", .{ rel, source_read_limit_bytes >> 20 });
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source file {f} is larger than the {d} MiB limit; list it under `project.exclude` in zentinel.toml\n", .{ shownName(rel), source_read_limit_bytes >> 20 });
         } else {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ rel, @errorName(err) });
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {f}: {s}\n", .{ shownName(rel), @errorName(err) });
         }
         return null;
     };
@@ -782,7 +787,7 @@ fn explainWorkspaceOnlyFailure(
     } else {
         try stderr.print("note: {d} project {s} not copied into workspaces:\n", .{ skips.total, if (skips.total == 1) "entry is" else "entries are" });
         for (skips.sorted()) |entry| {
-            try stderr.print("note:   {s} ({s})\n", .{ entry.path, entry.reason.describe() });
+            try stderr.print("note:   {f} ({s})\n", .{ shownName(entry.path), entry.reason.describe() });
         }
         if (skips.total > skips.entries.items.len) {
             try stderr.print("note:   ... and {d} more\n", .{skips.total - skips.entries.items.len});
@@ -852,7 +857,7 @@ const workspaces_parent = zentinel.worker_pool.workspaces_parent;
 /// exited -- so a run in progress in the same project (another shell, another
 /// CI job) keeps its workspaces. See `worker_pool.sweepStaleRunContainers`.
 fn sweepStaleRunWorkspaces(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, current_run_id: []const u8) void {
-    zentinel.worker_pool.sweepStaleRunContainers(io, gpa, root_dir, current_run_id);
+    zentinel.worker_pool.sweepStaleRunContainers(io, gpa, root_dir, workspaces_parent, "run_", current_run_id);
 }
 
 /// Terminal `.invalid` result for a single mutant when this worker hits OOM
@@ -1420,15 +1425,15 @@ fn discoverSources(
         error.OutOfMemory => return error.OutOfMemory,
         error.WalkFailed => {
             const where: []const u8 = if (failure.path.len == 0) "a directory under the project root" else try zentinel.project_model.displayPath(gpa, failure.path);
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read directory {s}: {s}\n", .{ where, @errorName(failure.cause) });
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read directory {f}: {s}\n", .{ shownName(where), @errorName(failure.cause) });
             return null;
         },
     };
     for (found.skipped) |skip| {
         const shown = try zentinel.project_model.displayPath(gpa, skip.path);
         switch (skip.reason) {
-            .symlink => try stderr.print("note: skipped symlink {s}: source discovery does not follow symbolic links\n", .{shown}),
-            .not_utf8 => try stderr.print("note: skipped {s}: the path is not valid UTF-8\n", .{shown}),
+            .symlink => try stderr.print("note: skipped symlink {f}: source discovery does not follow symbolic links\n", .{shownName(shown)}),
+            .not_utf8 => try stderr.print("note: skipped {f}: the path is not valid UTF-8\n", .{shownName(shown)}),
         }
     }
     if (found.skipped.len > 0) try stderr.flush();
@@ -1534,7 +1539,7 @@ fn runRun(
     }
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {f}\n", .{shownName(rel)});
             return 2;
         }
     }
@@ -1588,7 +1593,7 @@ fn runRun(
     // exists and held until the end of the run: a concurrent run's sweep sees
     // the lock and leaves every workspace in it alone. Without it no workspace
     // can be made, so a failure stops the run (docs/FAILURE_MODES.md F-010).
-    var container = zentinel.worker_pool.RunContainer.acquire(io, gpa, root_dir, rt.run_id) catch |err| {
+    var container = zentinel.worker_pool.RunContainer.acquire(io, gpa, root_dir, workspaces_parent, rt.run_id) catch |err| {
         // Workspaces are never created through a symlink that leaves the project
         // (an untrusted checkout must not direct writes elsewhere), and for the
         // same reason nothing is cleaned up through one. Name that cause: the
@@ -1640,11 +1645,11 @@ fn runRun(
     }) catch |err| {
         const at = snapshot_failure.path();
         if (at.len != 0 and holdsPath(discovered, at)) {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {s}: {s}\n", .{ at, @errorName(snapshot_failure.cause) });
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: could not read {f}: {s}\n", .{ shownName(at), @errorName(snapshot_failure.cause) });
             return 2;
         }
         if (at.len != 0) {
-            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not copy the project for this run: {s}: {s}\n", .{ at, @errorName(snapshot_failure.cause) });
+            try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not copy the project for this run: {f}: {s}\n", .{ shownName(at), @errorName(snapshot_failure.cause) });
         } else {
             try stderr.print("error[ZNTL_SANDBOX_CREATE_FAILED]: could not copy the project for this run ({s})\n", .{@errorName(err)});
         }
@@ -1654,7 +1659,7 @@ fn runRun(
     // Left out of every workspace: a test that needs one fails the baseline,
     // whose note then lists it again (docs/SANDBOX_SECURITY.md).
     for (unreadable.sorted()) |entry| {
-        try stderr.print("warning: {s} is not readable; it is left out of every workspace copy\n", .{entry.path});
+        try stderr.print("warning: {f} is not readable; it is left out of every workspace copy\n", .{shownName(entry.path)});
     }
     if (unreadable.total > unreadable.entries.items.len) {
         try stderr.print("warning: ... and {d} more unreadable project entries are left out\n", .{unreadable.total - unreadable.entries.items.len});
@@ -2189,7 +2194,7 @@ fn runListMutants(
     var files: std.ArrayList(zentinel.list_mutants_command.FileSource) = .empty;
     for (discovered) |rel| {
         if (zentinel.config.pathEscapesRoot(io, root_dir, rel)) {
-            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {s}\n", .{rel});
+            try stderr.print("error[ZNTL_SOURCE_READ_FAILED]: source path must stay within the project root: {f}\n", .{shownName(rel)});
             return 2;
         }
         const bytes = (try readSourceFile(gpa, io, root_dir, rel, stderr)) orelse return 2;
@@ -2355,6 +2360,39 @@ fn doctestWsReleaseFn(ctx: *anyopaque, plan: zentinel.doctest.workspace.Plan) vo
     const w: *DoctestWsCtx = @ptrCast(@alignCast(ctx));
     doctestDeleteGenerated(w.io, w.root_dir, plan.dir);
 }
+
+/// The container of one doctest run, `.zig-cache/zentinel/doctest/<run_id>`:
+/// everything the run generates lives in it (the Zig compiler also writes a
+/// `.zig-cache` inside each workspace). Locked like the container of a `run`, so
+/// that a later doctest run can tell an interrupted run's leftovers, which it
+/// removes here, from the workspaces of a run in progress, which it keeps.
+const DoctestContainer = struct {
+    dir: []const u8,
+    /// Null when the container could not be created: every workspace in it then
+    /// fails too, and each case reports that itself.
+    held: ?zentinel.worker_pool.RunContainer,
+
+    fn open(gpa: std.mem.Allocator, io: std.Io, root_dir: std.Io.Dir, run_id: []const u8) !DoctestContainer {
+        const parent = zentinel.doctest.workspace.root;
+        const held: ?zentinel.worker_pool.RunContainer = zentinel.worker_pool.RunContainer.acquire(io, gpa, root_dir, parent, run_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        zentinel.worker_pool.sweepStaleRunContainers(io, gpa, root_dir, parent, "doctest_run_", run_id);
+        return .{ .dir = try zentinel.doctest.workspace.runDir(gpa, run_id), .held = held };
+    }
+
+    /// Remove exactly this container, never the shared parent, which a
+    /// concurrent run is using. Best-effort: a cleanup failure must not change
+    /// the exit code.
+    fn close(self: *DoctestContainer, io: std.Io, root_dir: std.Io.Dir) void {
+        if (self.held) |*held| {
+            _ = held.release(io, root_dir);
+        } else {
+            doctestDeleteGenerated(io, root_dir, self.dir);
+        }
+    }
+};
 
 /// Best-effort removal of a directory a doctest run generated, refusing any
 /// path that leaves the project root lexically or through a symlink.
@@ -2651,10 +2689,8 @@ fn runDoctestAi(
         const a = inv.args[i];
         // `--file` is doctest-specific; the rest are the shared AI options.
         if (std.mem.eql(u8, a, "--file")) {
-            i += 1;
-            if (i >= inv.args.len) return aiOptionError(stderr, "--file requires a value");
             if (file_opt != null) return aiOptionError(stderr, "--file may be given only once");
-            file_opt = inv.args[i];
+            file_opt = zentinel.run_command.nextOptionValue(inv.args, &i) orelse return aiOptionError(stderr, "--file requires a value");
             continue;
         }
         switch (zentinel.ai.command.parseSharedOption(inv.args, &i, &ai_opts)) {
@@ -3023,14 +3059,8 @@ fn runDoctest(
         .project_root_abs = doctestRootPath(gpa, io, root_dir),
     };
 
-    // Per-run cleanup: everything this run generates lives under its own
-    // `.zig-cache/zentinel/doctest/<run_id>` container (the Zig compiler also
-    // writes a `.zig-cache` inside each workspace). Remove exactly that
-    // container -- never the shared parent, which a concurrent run is using --
-    // and only when the path does not escape the project root through a
-    // symlink. Best-effort: a cleanup failure must not change the exit code.
-    const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
-    defer doctestDeleteGenerated(io, root_dir, run_dir);
+    var container = try DoctestContainer.open(gpa, io, root_dir, run_id);
+    defer container.close(io, root_dir);
 
     const out = zentinel.doctest_command.runDocs(gpa, options, docs.items, obs, deps) catch |err| switch (err) {
         error.CaseNotFound => {
@@ -3228,8 +3258,8 @@ fn runDoctestMutate(
     const sr = zentinel.doctest.mutation_experiment.SnippetRunner{ .ctx = &ctx, .runFn = doctestMutateRunFn, .commandFn = doctestMutateCommandFn, .normalizeFn = doctestMutateNormalizeFn };
 
     // Everything either pass generates lives under this run's own container.
-    const run_dir = try zentinel.doctest.workspace.runDir(gpa, run_id);
-    defer doctestDeleteGenerated(io, root_dir, run_dir);
+    var container = try DoctestContainer.open(gpa, io, root_dir, run_id);
+    defer container.close(io, root_dir);
 
     // Normal doctests first, then the mutation pass over the `zig test` cases
     // that passed. The STABLE report (ordinary entries plus `dm_` mutation

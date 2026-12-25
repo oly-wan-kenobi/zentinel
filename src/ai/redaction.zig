@@ -486,7 +486,9 @@ fn quotedContents(text: []const u8, open_after: usize, char: u8, escaped: bool) 
 ///
 /// A quoted key needs only to contain the label (`"auth.token": "v"`). After any
 /// separator, an HTTP auth scheme word (`Bearer`, `Basic`, `Token`, `Digest`,
-/// `Negotiate`, `Bot`) is kept and the credential after it is the value.
+/// `Negotiate`, `Bot`) is kept and the credential after it is the value. An
+/// `Authorization` header's value can have any other scheme, or parameters
+/// (`authorizationValue`).
 ///
 /// Everything else is left alone: `token == other`, `const token = next();`,
 /// `const token = other;`, `token: Token,`, `expected token ';'`.
@@ -528,6 +530,9 @@ fn assignedValue(text: []const u8, key_start: usize, key_end: usize) ?Span {
         return null;
     }
 
+    if (isAuthorizationKey(text[key_start..key_end])) {
+        if (authorizationValue(text, key_start, v, sep)) |value| return value;
+    }
     if (sep == '=' and !spaced_before and !spaced_after) {
         var end = v;
         while (end < text.len and !isPathSpace(text[end]) and !isQuote(text[end]) and text[end] != '&') end += 1;
@@ -555,12 +560,88 @@ fn assignedValue(text: []const u8, key_start: usize, key_end: usize) ?Span {
     return .{ .start = v, .end = end };
 }
 
+/// The shortest second word of an `Authorization` value that is taken for a
+/// credential by its length alone.
+const credential_word_min = 16;
+
+/// The value of an `Authorization` header that `assignedValue`'s general rules
+/// would cut short, starting at `v`, or null when they apply:
+///
+///   * a listed scheme word (`auth_schemes`) and one token: the token, whatever
+///     the separator (`authorization=Bearer abc`);
+///   * a listed scheme word and parameters (`Digest username="u", response="r"`,
+///     `Token token="t"`): everything after the scheme word;
+///   * after `:`, any other first word and a second one that reads as a
+///     credential -- it ends the line or the enclosing string, or it is long, or
+///     it holds a digit or a `=`: everything, the first word included. It is
+///     probably a scheme (`ApiKey`, `AWS4-HMAC-SHA256`), but nothing shows that
+///     it is not a secret itself.
+///
+/// "Everything" is the rest of the line, or of the string the header is in. A
+/// second word that is an operator, a call or prose leaves the text alone:
+/// `authorization: Auth = .none,`, `authorization: the header is missing`.
+fn authorizationValue(text: []const u8, key_start: usize, v: usize, sep: u8) ?Span {
+    if (schemeCredential(text, v)) |cred| {
+        const token = text[cred.start..cred.end];
+        const assign = std.mem.findScalar(u8, std.mem.trimEnd(u8, token, "="), '=');
+        const opens_quote = token.len > 0 and token[token.len - 1] == '=' and quoteAt(text, cred.end) != null and
+            !closesHeader(text, key_start, cred.end);
+        if (assign == null and !opens_quote) return cred;
+        return .{ .start = cred.start, .end = headerValueEnd(text, key_start, cred.start) };
+    }
+    if (sep != ':' or isCodeStart(text[v])) return null;
+    const first_end = bareValueEnd(text, v);
+    if (first_end == v or first_end >= text.len) return null;
+    var c = first_end;
+    while (c < text.len and (text[c] == ' ' or text[c] == '\t')) c += 1;
+    if (c == first_end or c >= text.len or !std.ascii.isAlphanumeric(text[c])) return null;
+    const second_end = bareValueEnd(text, c);
+    if (second_end < text.len and isCodeOpener(text[second_end])) return null;
+    const second = text[c..second_end];
+    const credential = endsLineOrString(text, second_end) or second.len >= credential_word_min or
+        std.mem.findAny(u8, second, "0123456789=") != null;
+    return if (credential) .{ .start = v, .end = headerValueEnd(text, key_start, v) } else null;
+}
+
+/// Whether the quote at `text[at]` closes the string the header whose name
+/// starts at `key_start` opens (`"Authorization: Basic dQ=="`).
+fn closesHeader(text: []const u8, key_start: usize, at: usize) bool {
+    const q = quoteAt(text, at) orelse return false;
+    if (key_start == 0 or text[key_start - 1] != q.char) return false;
+    return q.escaped == (key_start > 1 and text[key_start - 2] == '\\');
+}
+
+/// The end of the header value at `v`: the end of its line, or the quote that
+/// ends the string it stands in. That is the quote right before the header
+/// name when there is one, and otherwise any quote that does not open the value
+/// of a parameter (`realm="x"`).
+fn headerValueEnd(text: []const u8, key_start: usize, v: usize) usize {
+    const quoted_header = key_start > 0 and isQuote(text[key_start - 1]);
+    var end = v;
+    while (end < text.len and !isLineBreak(text[end])) {
+        const q = quoteAt(text, end) orelse {
+            end += 1;
+            continue;
+        };
+        if (quoted_header) {
+            if (closesHeader(text, key_start, end)) break;
+            end = q.after;
+            continue;
+        }
+        if (text[end - 1] != '=') break;
+        end = quotedContents(text, q.after, q.char, q.escaped).end;
+        if (quoteAt(text, end)) |closing| end = closing.after;
+    }
+    while (end > v and (text[end - 1] == ' ' or text[end - 1] == '\t')) end -= 1;
+    return end;
+}
+
 /// The value of a quoted string whose opening quote is `q`, without an auth
 /// scheme word that starts it (`"Bearer abc"` keeps `Bearer`).
 fn quotedValue(text: []const u8, q: anytype) ?Span {
     const contents = quotedContents(text, q.after, q.char, q.escaped);
     if (contents.end <= contents.start) return null;
-    if (schemeCredential(text[0..contents.end], contents.start)) |cred| return cred;
+    if (schemeCredential(text[0..contents.end], contents.start)) |cred| return .{ .start = cred.start, .end = contents.end };
     return contents;
 }
 
@@ -945,7 +1026,27 @@ fn matchSecretValue(text: []const u8, start: usize, scan: *Scan, open_pem: *bool
 /// the configured patterns that matched. Fails closed when any configured
 /// pattern is unsupported or malformed.
 pub fn redact(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8) Error!Redacted {
-    return redactCut(arena, text, patterns, .{});
+    return redactCut(arena, text, patterns, .{}, null);
+}
+
+/// One stretch of a text that `redact` replaces with `marker`.
+pub const Replaced = struct {
+    start: usize,
+    end: usize,
+    /// The configured patterns its label matches; empty for a built-in rule.
+    applied: []const []const u8,
+    /// False for a private-key block, which is not a value to look for elsewhere.
+    is_value: bool,
+};
+
+/// The stretches of `text` that `redact` replaces, in order. For a caller that
+/// shows only part of a text: a rule may need what stands before that part to
+/// know a secret (the key on the line above its value, the header of a private
+/// key), so the whole text is scanned and the part is cut out of the result.
+pub fn replacedSpans(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8) Error![]const Replaced {
+    var spans: std.ArrayList(Replaced) = .empty;
+    _ = try redactCut(arena, text, patterns, .{}, &spans);
+    return spans.items;
 }
 
 // --- Excerpts cut by the report's bound --------------------------------------
@@ -1067,7 +1168,7 @@ pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []con
         }
         const seg_end = if (line) |l| l.start else text.len;
         const cut: Cut = .{ .at_start = after_omission, .at_end = line != null or text.len + 3 >= cap };
-        const r = try redactCut(arena, text[seg_start..seg_end], patterns, cut);
+        const r = try redactCut(arena, text[seg_start..seg_end], patterns, cut, null);
         try out.appendSlice(arena, r.text);
         for (r.applied) |a| {
             for (patterns, 0..) |p, pi| {
@@ -1096,8 +1197,9 @@ pub fn redactExcerpt(arena: std.mem.Allocator, text: []const u8, patterns: []con
     };
 }
 
-/// `redact` for one segment of a cut excerpt (`redactExcerpt`).
-fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, cut: Cut) Error!Redacted {
+/// `redact` for one segment of a cut excerpt (`redactExcerpt`). Each replaced
+/// stretch is appended to `spans` when given (`replacedSpans`, never cut).
+fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []const u8, cut: Cut, spans: ?*std.ArrayList(Replaced)) Error!Redacted {
     var compiled: std.ArrayList(Pattern) = .empty;
     for (patterns) |p| try compiled.append(arena, try compilePattern(arena, p));
 
@@ -1113,6 +1215,8 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
     // shape inside them is redacted as usual.
     var pending: ?Span = null;
     var pending_pattern: ?[]const u8 = null;
+    var pending_applied: []const []const u8 = &.{};
+    var pending_authorization = false;
     var values: std.ArrayList(Value) = .empty;
     // Every key run is analyzed once, at its first byte, so a long run with many
     // label matches stays linear.
@@ -1142,7 +1246,14 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
                 pending = null;
             } else if (i >= span.start) {
                 try out.appendSlice(arena, marker);
-                try values.append(arena, .{ .text = text[i..span.end], .pattern = pending_pattern });
+                const value = text[i..span.end];
+                try values.append(arena, .{ .text = value, .pattern = pending_pattern });
+                // `ApiKey abc`: the key may appear elsewhere without its scheme.
+                if (if (pending_authorization) std.mem.findAny(u8, value, " \t") else null) |gap| {
+                    const credential = std.mem.trimStart(u8, value[gap..], " \t");
+                    if (std.mem.findAny(u8, credential, " \t") == null) try values.append(arena, .{ .text = credential, .pattern = pending_pattern });
+                }
+                if (spans) |list| try list.append(arena, .{ .start = i, .end = span.end, .applied = pending_applied, .is_value = true });
                 if (pending_pattern == null) builtin_matched = true;
                 i = span.end;
                 last_marker_end = i;
@@ -1166,9 +1277,14 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
                 if (assignedValue(text, i, key_end)) |span| {
                     pending = span;
                     pending_pattern = if (first) |pi| patterns[pi] else null;
+                    var key_patterns: std.ArrayList([]const u8) = .empty;
                     for (compiled.items, 0..) |pat, pi| {
-                        if (matchesInKey(pat, key)) applied_flags[pi] = true;
+                        if (!matchesInKey(pat, key)) continue;
+                        applied_flags[pi] = true;
+                        if (spans != null) try key_patterns.append(arena, patterns[pi]);
                     }
+                    pending_applied = key_patterns.items;
+                    pending_authorization = isAuthorizationKey(key);
                 }
             }
         }
@@ -1176,7 +1292,9 @@ fn redactCut(arena: std.mem.Allocator, text: []const u8, patterns: []const []con
         if (matchSecretValue(text, i, &scan, &pem_open_here)) |end| {
             if (end > i) {
                 try out.appendSlice(arena, marker);
-                if (!std.mem.startsWith(u8, text[i..], pem_begin)) try values.append(arena, .{ .text = text[i..end], .pattern = null });
+                const is_value = !std.mem.startsWith(u8, text[i..], pem_begin);
+                if (is_value) try values.append(arena, .{ .text = text[i..end], .pattern = null });
+                if (spans) |list| try list.append(arena, .{ .start = i, .end = end, .applied = &.{}, .is_value = is_value });
                 i = end;
                 last_marker_end = i;
                 builtin_matched = true;

@@ -160,16 +160,16 @@ pub const workspaces_parent = ".zig-cache/zentinel/workspaces";
 /// Every `workspaceRoot` for the run is nested under it, so a single deleteTree
 /// reclaims all leaves.
 pub fn workspaceRunBase(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
-    return arena.print(workspaces_parent ++ "/{s}", .{run_id});
+    return arena.print("{s}/{s}", .{ workspaces_parent, run_id });
 }
 
-/// The lock file of run `run_id`'s container: `{workspaces_parent}/{run_id}.lock`,
+/// The lock file of run `run_id`'s container in `parent`: `{parent}/{run_id}.lock`,
 /// BESIDE the container rather than inside it, so it exists (and is held) before
 /// the container does. A container is never visible without its lock already
 /// held, which is what lets another run's sweep treat "lock can be taken" as
 /// "owner is gone".
-pub fn runLockPath(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
-    return arena.print(workspaces_parent ++ "/{s}.lock", .{run_id});
+pub fn runLockPath(arena: std.mem.Allocator, parent: []const u8, run_id: []const u8) std.mem.Allocator.Error![]const u8 {
+    return arena.print("{s}/{s}.lock", .{ parent, run_id });
 }
 
 /// One run's workspace container, held for the run's whole life through an
@@ -178,25 +178,27 @@ pub fn runLockPath(arena: std.mem.Allocator, run_id: []const u8) std.mem.Allocat
 /// in any way, a crash or SIGKILL included, so "the lock can be taken" means
 /// exactly "no live run owns this container". `sweepStaleRunContainers` relies
 /// on that to remove only abandoned containers, never a sibling run's live one.
+/// `run` keeps its containers in `workspaces_parent`, `doctest` in
+/// `doctest/workspace.zig`'s `root`.
 pub const RunContainer = struct {
-    /// `workspaceRunBase(run_id)`, project-relative.
+    /// `<parent>/<run_id>`, project-relative.
     rel: []const u8,
-    /// `runLockPath(run_id)`, project-relative.
+    /// `runLockPath(parent, run_id)`, project-relative.
     lock_rel: []const u8,
     /// The held lock, or null where the filesystem does not support file locks.
     /// Without a lock the container is still created and removed as usual;
     /// another run's sweep then cannot tell it is live and leaves it alone.
     lock: ?std.Io.File,
 
-    /// Create and lock run `run_id`'s container: first the lock file (taken
+    /// Create and lock run `run_id`'s container in `parent`: first the lock file (taken
     /// exclusively), then the container directory, so no other run can see the
     /// directory before it is locked. Refuses a workspace parent reached through
     /// a symlink (`config.pathEscapesRoot`), like every workspace path.
-    pub fn acquire(io: std.Io, arena: std.mem.Allocator, root_dir: std.Io.Dir, run_id: []const u8) !RunContainer {
-        if (config.pathEscapesRoot(io, root_dir, workspaces_parent)) return error.WorkspaceCreateFailed;
-        try root_dir.createDirPath(io, workspaces_parent);
-        const rel = try workspaceRunBase(arena, run_id);
-        const lock_rel = try runLockPath(arena, run_id);
+    pub fn acquire(io: std.Io, arena: std.mem.Allocator, root_dir: std.Io.Dir, parent: []const u8, run_id: []const u8) !RunContainer {
+        if (config.pathEscapesRoot(io, root_dir, parent)) return error.WorkspaceCreateFailed;
+        try root_dir.createDirPath(io, parent);
+        const rel = try arena.print("{s}/{s}", .{ parent, run_id });
+        const lock_rel = try runLockPath(arena, parent, run_id);
         if (config.pathEscapesRoot(io, root_dir, lock_rel)) return error.WorkspaceCreateFailed;
         const lock: ?std.Io.File = root_dir.createFile(io, lock_rel, .{
             .truncate = false,
@@ -241,10 +243,11 @@ pub const RunContainer = struct {
     }
 };
 
-/// Best-effort sweep of abandoned `run_*` workspace containers: those left by a
-/// run that was interrupted (SIGINT, a crash, SIGKILL) before it removed its
-/// own container, which otherwise accumulate one full-tree copy each. A
-/// container is removed only when its owner is gone:
+/// Best-effort sweep of abandoned run containers in `parent_rel`, the
+/// directories whose name starts with `prefix` (`run_`, `doctest_run_`): those
+/// left by a run that was interrupted (SIGINT, a crash, SIGKILL) before it
+/// removed its own container, which otherwise accumulate one full-tree copy
+/// each. A container is removed only when its owner is gone:
 ///
 /// - its lock file can be locked: the owning process has ended (the OS dropped
 ///   its lock), so the container and the lock file are removed, while holding
@@ -257,16 +260,16 @@ pub const RunContainer = struct {
 /// one whose lock state cannot be determined (an unsupported or failing lock
 /// call): leaking an abandoned copy is harmless, deleting a live one turns its
 /// survivors into false kills. `current_run_id` is skipped. Every step is
-/// catch-ignored, so a sweep failure never affects the run; only `run_*`
+/// catch-ignored, so a sweep failure never affects the run; only `prefix*`
 /// directories are considered, so unrelated entries stay intact.
 ///
 /// Deleting is all the sweep does, so it never follows a symlink: when any
 /// component of the workspace parent is a symlink (a `.zig-cache` linked to a
-/// shared cache outside the project), nothing is swept -- the `run_*` entries
+/// shared cache outside the project), nothing is swept -- the entries
 /// there belong to whatever the link points at, not to this project.
-pub fn sweepStaleRunContainers(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, current_run_id: []const u8) void {
-    if (config.pathEscapesRoot(io, root_dir, workspaces_parent)) return;
-    var parent = root_dir.openDir(io, workspaces_parent, .{ .iterate = true }) catch return;
+pub fn sweepStaleRunContainers(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, parent_rel: []const u8, prefix: []const u8, current_run_id: []const u8) void {
+    if (config.pathEscapesRoot(io, root_dir, parent_rel)) return;
+    var parent = root_dir.openDir(io, parent_rel, .{ .iterate = true }) catch return;
     defer parent.close(io);
 
     // Collect the candidates first: deleting while iterating would invalidate
@@ -278,7 +281,7 @@ pub fn sweepStaleRunContainers(io: std.Io, gpa: std.mem.Allocator, root_dir: std
     }
     var it = parent.iterate();
     while (it.next(io) catch null) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "run_")) continue;
+        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
         if (std.mem.eql(u8, entry.name, current_run_id)) continue;
         const kind = if (entry.kind == .unknown)
             (parent.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
@@ -460,6 +463,18 @@ fn failAt(failure: ?*CopyFailure, at: []const u8, err: anyerror) anyerror {
     return err;
 }
 
+/// Whether `path` names a temporary file of an atomic write to `out_file`:
+/// `<out_file>.<random hex>.tmp` (docs/REPORT_FORMAT.md, Report Types).
+fn isTemporaryOf(path: []const u8, out_file: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, out_file)) return false;
+    const rest = path[out_file.len..];
+    if (rest.len < ".0.tmp".len or rest[0] != '.' or !std.mem.endsWith(u8, rest, ".tmp")) return false;
+    for (rest[1 .. rest.len - ".tmp".len]) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 /// What a walk leaves out besides the `excluded_descent_dirs` (which it never
 /// enters) and the entries it cannot reproduce (`SkipReason`).
 pub const WalkRules = struct {
@@ -470,8 +485,9 @@ pub const WalkRules = struct {
     /// entered, so neither copied nor hashed, and not reported as skipped.
     output_dirs: []const []const u8 = &.{},
     /// zentinel's own output files (an explicit `--output`). Each is left out
-    /// together with the files beside it whose names extend it with a `.`
-    /// suffix (`ci.json.tmp`: the temporary files a write leaves behind).
+    /// together with the temporary files a killed write leaves beside it
+    /// (`isTemporaryOf`). Any other file whose name extends it (`report.txt`
+    /// beside `--output report`) is the project's.
     output_files: []const []const u8 = &.{},
     /// Paths an output rule never removes (the discovered sources). A
     /// directory holding one is entered even when it is an output directory.
@@ -487,9 +503,7 @@ pub const WalkRules = struct {
         }
         if (!is_dir) for (rules.output_files) |out_file| {
             if (out_file.len == 0) continue;
-            if (std.mem.eql(u8, path, out_file)) hit = true;
-            if (std.mem.startsWith(u8, path, out_file) and path.len > out_file.len and path[out_file.len] == '.' and
-                std.mem.findScalar(u8, path[out_file.len..], '/') == null) hit = true;
+            if (std.mem.eql(u8, path, out_file) or isTemporaryOf(path, out_file)) hit = true;
         };
         if (!hit) return false;
         const required = rules.required orelse return true;
@@ -1202,8 +1216,8 @@ pub const SnapshotOptions = struct {
     /// zentinel's own output directories (`cache.directory`,
     /// `report.output_dir`): left out of the snapshot and its digest.
     output_dirs: []const []const u8 = &.{},
-    /// zentinel's own output files (an explicit `--output`), with the files
-    /// beside them that extend their name with a `.` suffix.
+    /// zentinel's own output files (an explicit `--output`), with the temporary
+    /// files a killed write leaves beside them.
     output_files: []const []const u8 = &.{},
     /// Paths that must be in the snapshot (the discovered sources): no output
     /// rule removes one.

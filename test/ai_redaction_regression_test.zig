@@ -313,3 +313,104 @@ test "redaction stays fast on a text made only of PEM BEGIN markers" {
     const elapsed_ns = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
     try expect(elapsed_ns < 20 * std.time.ns_per_s);
 }
+
+// --- Authorization headers with any scheme --------------------------------------
+
+test "regression: the credential of an Authorization header is redacted whatever its scheme" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_][2][]const u8{
+        // Only six scheme words were known: the text came back unchanged.
+        .{ "Authorization: ApiKey VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybA==", "Authorization: [REDACTED]" },
+        .{ "authorization: Splunk abcdefabcdef", "authorization: [REDACTED]" },
+        .{ "Proxy-Authorization: NTLM TlRMTVNTUAAB\nnext", "Proxy-Authorization: [REDACTED]\nnext" },
+        .{ "Authorization:ApiKey abc123", "Authorization:[REDACTED]" },
+        .{ "Authorization: Custom abcdefghijklmnop trailing", "Authorization: [REDACTED]" },
+        // Parameters: every one of them, not only the first word.
+        .{ "Authorization: AWS4-HMAC-SHA256 Credential=AKID/2015/us, SignedHeaders=host, Signature=5d672d79", "Authorization: [REDACTED]" },
+        .{ "Authorization: Digest username=\"u\", realm=\"r\", response=\"6629fae\"\nnext", "Authorization: Digest [REDACTED]\nnext" },
+        .{ "Authorization: Token token=\"abc\", nonce=\"x\"", "Authorization: Token [REDACTED]" },
+        // The string the header stands in ends the value.
+        .{ "curl -H \"Authorization: ApiKey abc1\" https://x.y/z", "curl -H \"Authorization: [REDACTED]\" https://x.y/z" },
+        .{ "curl -H 'Authorization: AWS4 a=1, b=\"2\"' next", "curl -H 'Authorization: [REDACTED]' next" },
+        .{ "{\"Authorization\": \"ApiKey abc1\", \"x\": 1}", "{\"Authorization\": \"[REDACTED]\", \"x\": 1}" },
+        .{ "{\"Authorization\": \"Digest username=\\\"u\\\", response=\\\"66\\\"\"}", "{\"Authorization\": \"Digest [REDACTED]\"}" },
+        // A listed scheme and one token keep their exact shape.
+        .{ "Authorization: Bearer abc.def-1", "Authorization: Bearer [REDACTED]" },
+        .{ "\"Authorization: Basic dQ==\"; f(\"b\")", "\"Authorization: Basic [REDACTED]\"; f(\"b\")" },
+        .{ "authorization=Bearer abc.def x", "authorization=Bearer [REDACTED] x" },
+    };
+    for (cases) |c| {
+        const r = try redaction.redact(a, c[0], &command.default_redact_patterns);
+        try expectEqualStrings(c[1], r.text);
+        try expect(r.builtin_matched);
+    }
+
+    // Code and prose about the header are left alone.
+    for ([_][]const u8{
+        "authorization: Auth = .none,",
+        "authorization: ?[]const u8,",
+        "authorization: []const u8 = \"\",",
+        "// authorization: the header is missing here",
+        "const authorization = try next(x1);",
+    }) |text| try expectEqualStrings(text, (try redaction.redact(a, text, &command.default_redact_patterns)).text);
+}
+
+test "regression: a key redacted with its unlisted scheme is redacted where it stands alone too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var first = context.RedactionLog.init(a);
+    _ = try context.redactField(a, "Authorization: ApiKey s3cr3t-value", &command.default_redact_patterns, &first);
+    var second = context.RedactionLog.withKnown(a, try first.knownSet());
+    try expectEqualStrings("got [REDACTED] from the server", try context.redactField(a, "got s3cr3t-value from the server", &command.default_redact_patterns, &second));
+}
+
+// --- The source snippet is redacted with the whole file in view ------------------
+
+fn sourceLines(a: std.mem.Allocator, source: []const u8, first: []const u8, log: *context.RedactionLog) ![]const []const u8 {
+    return context.redactCapSource(a, source, std.mem.find(u8, source, first).?, source.len, &command.default_redact_patterns, log);
+}
+
+test "regression: a secret that starts above the source snippet is redacted in it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The key and its value on two lines: inside the window, and with only the
+    // value in it.
+    const two_lines = "const api_key =\r\n    \"hunter2hunter2\";\r\nconst b = 1;";
+    var log = context.RedactionLog.init(a);
+    var lines = try sourceLines(a, two_lines, "const api_key", &log);
+    try expectEqual(@as(usize, 3), lines.len);
+    try expectEqualStrings("const api_key =", lines[0]);
+    try expectEqualStrings("    \"[REDACTED]\";", lines[1]);
+    try expectEqualStrings("const b = 1;", lines[2]);
+    try expectEqual(@as(usize, 1), log.applied().len);
+    try expectEqualStrings("(?i)api[_-]?key", log.applied()[0]);
+    // The value is one the second pass looks for everywhere.
+    try expectEqual(@as(usize, 1), log.found.items.len);
+    try expectEqualStrings("hunter2hunter2", log.found.items[0].text);
+    log = context.RedactionLog.init(a);
+    lines = try sourceLines(a, two_lines, "    \"hunter2", &log);
+    try expectEqualStrings("    \"[REDACTED]\";", lines[0]);
+
+    // A window that starts inside a private key.
+    const pem = "const key =\n    \\\\-----BEGIN PRIVATE KEY-----\n    \\\\MIIEvQIBADANBgkq\n    \\\\hkiG9w0BAQEFAASC\n    \\\\-----END PRIVATE KEY-----\n;\n";
+    log = context.RedactionLog.init(a);
+    lines = try sourceLines(a, pem, "    \\\\MIIE", &log);
+    try expectEqualStrings("[REDACTED]", lines[0]);
+    try expectEqualStrings("[REDACTED]", lines[1]);
+    try expectEqualStrings("[REDACTED]", lines[2]);
+    try expectEqualStrings(";", lines[3]);
+    try expectEqualStrings(context.label_secret_value, log.applied()[0]);
+
+    // A secret elsewhere in the file is not one of the snippet's redactions.
+    log = context.RedactionLog.init(a);
+    lines = try sourceLines(a, "const token = \"abcdef1\";\nconst c = 2;", "const c", &log);
+    try expectEqualStrings("const c = 2;", lines[0]);
+    try expectEqual(@as(usize, 0), log.applied().len);
+    try expectEqual(@as(usize, 0), log.found.items.len);
+}

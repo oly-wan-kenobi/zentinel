@@ -415,12 +415,34 @@ fn firstCommandWord(cmd: []const u8) []const u8 {
 /// pipe; lib/compiler/test_runner.zig, `mainTerminal`). The test's own output
 /// follows on the same line, so everything from here to the binary's summary
 /// is the test binary's output, not the compiler's.
+///
+/// The name is the test's fully qualified one, `<file>.test.<name>`,
+/// `<file>.test_<n>` for an unnamed test or `<file>.decltest.<name>`, and it is
+/// required: a build script counts its own steps the same way (`1/2 building
+/// the tests...`), and what the compiler prints after such a line is still the
+/// compiler's.
 fn isTestProgressLine(line: []const u8) bool {
     const slash = skipDigits(line, 0);
     if (slash == 0 or slash >= line.len or line[slash] != '/') return false;
     const space = skipDigits(line, slash + 1);
-    if (space == slash + 1 or space + 1 >= line.len) return false;
-    return line[space] == ' ';
+    if (space == slash + 1 or space >= line.len or line[space] != ' ') return false;
+    const name = line[space + 1 ..];
+    const dots = std.mem.indexOf(u8, name, "...") orelse return false;
+    return isTestName(name[0..dots]);
+}
+
+/// Whether `name` starts as a fully qualified test name does. The file part may
+/// hold dots and spaces, the test's own name anything at all.
+fn isTestName(name: []const u8) bool {
+    for ([_][]const u8{ ".test.", ".decltest." }) |infix| {
+        if (std.mem.indexOf(u8, name, infix)) |at| {
+            if (at > 0) return true;
+        }
+    }
+    const unnamed = ".test_";
+    const at = std.mem.lastIndexOf(u8, name, unnamed) orelse return false;
+    const number = name[at + unnamed.len ..];
+    return at > 0 and number.len > 0 and skipDigits(number, 0) == number.len;
 }
 
 fn isTestSummaryLine(line: []const u8) bool {

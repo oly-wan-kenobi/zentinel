@@ -111,7 +111,7 @@ pub fn add(a: i32, b: i32) i32 {
 
 Execution:
 
-1. Write the snippet into the generated `src/doctest.zig`, followed by a generated `test` block that takes the address of every top-level function, constant and variable the snippet declares.
+1. Write the snippet into the generated `src/doctest.zig`, followed by a generated `test` block that takes the address of every top-level function, constant and variable the snippet declares. When the snippet ends in a struct field without a trailing comma, the comma Zig requires before the block is added.
 2. Run `zig test src/doctest.zig` in the generated workspace.
 3. Require successful compilation. A `test` block in the snippet is executed, and a failing one makes the case `failed`.
 
@@ -333,7 +333,7 @@ Duplicate unlabeled cases in the same file are invalid when they have the same c
 
 Each case has a canonical anchor line. The anchor line is the first executable or producer block in the group: `zig test`, `zig compile_fail`, `bash cli`, `toml config`, `toml config_fail`, `zig before`, or the producer block paired with `text output` or `json expected`. Expectation-only blocks such as `text output`, `json expected`, and `zig after` are secondary block refs, not source-ref anchors.
 
-Source refs have the form `docs/path.md:line[:label]`. The `line` component resolves only against the case anchor line. The path component is normalized like a `--file` path before it is compared, so `./docs/path.md:3`, `docs//path.md:3` and `docs/path.md:3` select the same case. They are accepted by CLI selectors such as `--case <case-ref>` and `doctest explain <case-ref>` when they resolve to exactly one case in the current extraction or selected doctest report. Examples in this file use illustrative line numbers; executable fixtures must derive source refs from current extraction metadata rather than copying example line numbers. A line pointing only to a secondary expectation block must fail with a case-ref diagnostic instead of guessing the producer case. Reports must store durable `id` values, the anchor `source_ref`, and may also store secondary `block_refs`, source location fields, and labels for display.
+Source refs have the form `docs/path.md:line[:label]`. The `line` component resolves only against the case anchor line. The path component is normalized like a `--file` path before it is compared, so `./docs/path.md:3`, `docs//path.md:3` and `docs/path.md:3` select the same case. A label may consist of digits only: `docs/path.md:3:34` is the case labeled `34` at line 3, and only when there is no such case line 34 of a file named `docs/path.md:3`. They are accepted by CLI selectors such as `--case <case-ref>` and `doctest explain <case-ref>` when they resolve to exactly one case in the current extraction or selected doctest report. Examples in this file use illustrative line numbers; executable fixtures must derive source refs from current extraction metadata rather than copying example line numbers. A line pointing only to a secondary expectation block must fail with a case-ref diagnostic instead of guessing the producer case. Reports must store durable `id` values, the anchor `source_ref`, and may also store secondary `block_refs`, source location fields, and labels for display.
 
 ### Doctest Mutation Entry IDs
 

@@ -139,8 +139,7 @@ pub fn actualOutputFor(kind: case_mod.CaseKind, mode: matcher.Mode, stdout: []co
 /// The block a grouped ref points at. Resolved through the case's recorded
 /// block lines; the ref text is only a fallback for hand-built cases.
 pub fn blockOfRef(blocks: []const block.Block, c: case_mod.Case, index: usize) ?block.Block {
-    const line = if (index < c.block_lines.len) c.block_lines[index] else case_mod.lineOfRef(c.block_refs[index]);
-    return block.findByLine(blocks, line);
+    return block.findByLine(blocks, case_mod.blockLine(c, index));
 }
 
 /// One expectation block's comparison.

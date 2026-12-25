@@ -299,3 +299,46 @@ test "the expression bound counts nesting, not length: a huge table and many sta
     try loops.appendSlice(a, "{ _ = c; _ = i; }\n}\n");
     try expect(ast_backend.depthBound(try a.dupeSentinel(u8, loops.items, 0)) >= 1000);
 }
+
+test "regression: a file of many functions is not counted as one deep expression" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Functions, tests and brace-ended statements follow each other without a
+    // separator. Their depths used to add up: 12,000 small functions were
+    // refused as `expression_too_deep`.
+    var src: std.ArrayList(u8) = .empty;
+    for (0..12_000) |i| try src.print(a, "pub fn f{d}(a: u32) bool {{\n    return a < 1;\n}}\n", .{i});
+    for (0..4_000) |i| try src.print(a, "/// Doc.\nconst S{d} = struct {{ x: u32 }};\ntest \"t{d}\" {{}}\ncomptime {{}}\n", .{ i, i });
+    try src.appendSlice(a, "fn g(x: u32) void {\n");
+    for (0..12_000) |_| try src.appendSlice(a, "    if (x > 1) {} else {}\n    while (x > 1) {}\n    {}\n    _ = x;\n");
+    try src.appendSlice(a, "}\n");
+    try expect(ast_backend.depthBound(try a.dupeSentinel(u8, src.items, 0)) < 32);
+    var parsed = try ast_backend.parse(a, "src/many.zig", src.items);
+    defer parsed.deinit();
+    try expect(parsed.ok());
+}
+
+test "a brace that the expression continues after does not hide the depth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Every link holds a brace, and the next one continues it: an `else if`
+    // chain, operators over initializers, error set unions, `catch` blocks.
+    const Chain = struct { head: []const u8, link: []const u8, tail: []const u8 };
+    for ([_]Chain{
+        .{ .head = "fn f(x: u32) void {\n    if (x == 0) {}", .link = " else if (x == 1) {}", .tail = "\n}\n" },
+        .{ .head = "const a = T{}", .link = " ++ T{}", .tail = ";\n" },
+        .{ .head = "const E = error{A}", .link = " || error{B}", .tail = ";\n" },
+        .{ .head = "const a = x", .link = " catch b: {} catch y", .tail = ";\n" },
+        .{ .head = "const a = T{}", .link = ".b", .tail = ";\n" },
+    }) |chain| {
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, chain.head);
+        for (0..1_000) |_| try src.appendSlice(a, chain.link);
+        try src.appendSlice(a, chain.tail);
+        try expect(ast_backend.depthBound(try a.dupeSentinel(u8, src.items, 0)) >= 1_000);
+    }
+}

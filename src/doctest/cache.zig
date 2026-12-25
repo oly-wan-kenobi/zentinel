@@ -98,8 +98,8 @@ fn normalizeLineEndings(arena: std.mem.Allocator, content: []const u8) std.mem.A
 fn hashExpectations(arena: std.mem.Allocator, index: std.AutoHashMap(u32, block.Block), c: case_mod.Case) std.mem.Allocator.Error![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     if (c.block_refs.len > 1) {
-        for (c.block_refs[1..]) |ref| {
-            if (index.get(case_mod.lineOfRef(ref))) |b| {
+        for (c.block_refs[1..], 1..) |_, i| {
+            if (index.get(case_mod.blockLine(c, i))) |b| {
                 // Include the block's kind, match mode, and language -- not just
                 // its content -- so two expectation blocks with identical text but
                 // different semantics (e.g. `text output contains` vs

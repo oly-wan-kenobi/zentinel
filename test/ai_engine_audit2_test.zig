@@ -542,6 +542,21 @@ test "the doc scan counts executable cases and finds headings outside fences and
     try expectEqual(docs.MissingKind.cli, sc.candidates[0].missing_kind);
 }
 
+test "regression: an unclosed comment opener inside a fence does not hide the headings after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "# One\n\n```html\n<!-- open\n```\n\n## Two\n\n<!--\n## Hidden\n-->\n\n## Caf\xe9\n";
+    const sc = try docs.scan(a, .{ .file = "docs/x.md", .source = source, .public = false });
+    try expectEqual(@as(usize, 3), sc.headings.len);
+    try expectEqualStrings("One", sc.headings[0].text);
+    try expectEqualStrings("Two", sc.headings[1].text);
+    try expectEqual(@as(u32, 7), sc.headings[1].line);
+    // Heading text goes into a context, so it is valid UTF-8.
+    try expectEqualStrings("Caf\u{FFFD}", sc.headings[2].text);
+}
+
 test "doctest suggest fills the docs-target context from the target document and the report" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -921,6 +936,48 @@ test "the context shows the redacted source around the mutant when it can be rea
     s.source_context_lines = 0;
     const narrow = itemsOf(obj((try mutationContext(a, .explain, report, "1", s)).get("source_context")).get("snippet"));
     try expectEqual(@as(usize, 1), narrow.len);
+}
+
+test "regression: a secret on the line after its key is redacted in the source snippet" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Line 10 holds only the key and line 11 only the value: redacted one line
+    // at a time, the value reached the context.
+    const one_line = "const api_key = \"abc123secretvalue\";\n// line 11\n";
+    const two_lines = "const api_key =\n    \"abc123secretvalue\";\n";
+    const source = try std.mem.replaceOwned(u8, a, try rangeSource(a), one_line, two_lines);
+    const report = try reportOnSource(a, source, "src/range.zig");
+    var fake = FakeSource{ .path = "src/range.zig", .bytes = source };
+    var s = settings();
+    s.source_reader = fake.reader();
+    for ([_]u32{ 1, 2 }) |window| {
+        s.source_context_lines = window;
+        const snippet = itemsOf(obj((try mutationContext(a, .explain, report, "1", s)).get("source_context")).get("snippet"));
+        try expectEqual(@as(usize, 2 * window + 1), snippet.len);
+        try expectEqualStrings("    \"[REDACTED]\";", snippet[window - 1].string);
+    }
+}
+
+test "regression: a source line that is not valid UTF-8 does not fail the AI command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A Latin-1 comment, which Zig accepts, next to the mutated line. The raw
+    // byte made the JSON writer emit the line as an array of numbers, and the
+    // context check then refused the whole context.
+    const source = try std.mem.replaceOwned(u8, a, try rangeSource(a), "// line 11", "// caf\xe9");
+    const report = try reportOnSource(a, source, "src/range.zig");
+    var fake = FakeSource{ .path = "src/range.zig", .bytes = source };
+    var s = settings();
+    s.source_reader = fake.reader();
+    s.source_context_lines = 1;
+    const ctx = try mutationContext(a, .explain, report, "1", s);
+    const snippet = itemsOf(obj(ctx.get("source_context")).get("snippet"));
+    try expectEqual(@as(usize, 3), snippet.len);
+    try expectEqualStrings("// caf\u{FFFD}", snippet[0].string);
 }
 
 test "the context shows no source when the file no longer holds the span or is not project source" {

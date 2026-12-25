@@ -377,6 +377,11 @@ test "regression: the run snapshot leaves zentinel's outputs out and its digest 
     try tmp.dir.writeFile(io, .{ .sub_path = "ci.json", .data = "{}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ci.json.1a2b.tmp", .data = "{" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ci.jsonl", .data = "not ours\n" });
+    // Names that extend the output's with a dot are the project's: `--output
+    // build` used to drop `build.zig` from every workspace.
+    for ([_][]const u8{ "ci.json.txt", "ci.json.tmp", "ci.json.notes.tmp", "ci.json.1a2b" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "not ours\n" });
+    }
     // A discovered source under an output directory is still copied.
     try tmp.dir.createDirPath(io, "gen");
     try tmp.dir.writeFile(io, .{ .sub_path = "gen/table.zig", .data = "pub const t = 0;\n" });
@@ -394,6 +399,9 @@ test "regression: the run snapshot leaves zentinel's outputs out and its digest 
     try expect(snapshotHas(io, first.dir, "src/main.zig"));
     try expect(snapshotHas(io, first.dir, "reports-old/keep.txt"));
     try expect(snapshotHas(io, first.dir, "ci.jsonl"));
+    for ([_][]const u8{ "ci.json.txt", "ci.json.tmp", "ci.json.notes.tmp", "ci.json.1a2b" }) |name| {
+        try expect(snapshotHas(io, first.dir, name));
+    }
     try expect(snapshotHas(io, first.dir, "gen/table.zig"));
     try expectEqual(@as(?std.Io.File.Kind, .directory), kindOf(io, first.dir, "scratch"));
     try expect(!snapshotHas(io, first.dir, "reports"));

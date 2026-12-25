@@ -167,7 +167,7 @@ Mutation-spec blocks:
 
 Grouping rules:
 
-1. A producer block with an explicit case label starts that label; an expectation block with a label joins the preceding producer that carries it, wherever it is in the file. A label no producer carries is an extraction error.
+1. A producer block with an explicit case label starts that label; an expectation block with a label joins the preceding producer that carries it, wherever it is in the file. A label no producer carries is an extraction error, and so is one whose producer is itself invalid; the diagnostic says which of the two it is.
 2. Without a label, an executable block may consume immediately following expectation blocks.
 3. A Markdown heading (ATX or setext) ends implicit grouping, and so does any other fenced block. An expectation block is never attached across a heading.
 4. Ambiguous grouping is an extraction error.
@@ -217,7 +217,7 @@ Rules:
 - a Zig case's command runs with the workspace as its working directory, so its recorded `argv` and its diagnostics use the stable path `src/doctest.zig`
 - a CLI case's workspace is a copy of the project tree without `.zig-cache`, `zig-out` and `.git`; the command runs at its root
 - original repository files are never modified: a CLI example that writes (for instance `zentinel init --force`) writes to its copy, and a CLI example with a path argument that would leave the copy (absolute, drive-prefixed, or with a `..` segment, such as `--root ../../..`) is rejected before it runs
-- a workspace is removed as soon as its case has run, and the run removes its `<run-id>` directory when it ends; it never removes the shared `.zig-cache/zentinel/doctest/` parent or another run's directory. A run that is killed leaves its directory behind; it is safe to delete.
+- a workspace is removed as soon as its case has run, and the run removes its `<run-id>` directory when it ends; it never removes the shared `.zig-cache/zentinel/doctest/` parent or another run's directory. A run that is interrupted or killed leaves its directory behind, and the next `zentinel doctest` run removes it: each run holds an exclusive file lock beside its directory (`<run-id>.lock`), as `run` does for its workspaces (`docs/SANDBOX_SECURITY.md`), so only the directory of a run that has ended is removed, never one in use.
 - generated workspaces are safe to delete
 - absolute paths are normalized out of snapshots: the workspace path becomes `<workspace>` for a Zig case and `<project>` for a CLI case
 - symlink escape rules from `docs/SANDBOX_SECURITY.md` apply to creation and to cleanup: a workspace path that leaves the project root through a symlink is neither written nor deleted, and the case is `invalid` with `ZNTL_DOCTEST_WORKSPACE_FAILED`

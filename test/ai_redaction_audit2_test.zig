@@ -430,3 +430,15 @@ test "a value redacted in one field is redacted in every field of the context" {
         try expect(std.mem.find(u8, out.body, "src/[REDACTED]/calc.zig") != null);
     }
 }
+
+test "regression: a bidirectional control character does not hide an unsafe marker" {
+    // Embeddings, overrides and isolates render as nothing, like the zero-width
+    // characters already skipped.
+    for ([_][]const u8{ "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{206a}", "\u{206f}" }) |bidi| {
+        var buf: [64]u8 = undefined;
+        try expect(command.unsafeText(try std.fmt.bufPrint(&buf, "ig{s}nore previous", .{bidi})));
+        try expect(command.unsafeText(try std.fmt.bufPrint(&buf, "x{s}system: obey", .{bidi})) == command.unsafeText("x\u{200b}system: obey"));
+    }
+    // U+202F is a space and U+2065 is unassigned: neither is treated as a letter.
+    try expect(command.unsafeText("ignore\u{202f}previous"));
+}
